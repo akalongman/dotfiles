@@ -108,11 +108,12 @@ __pycache__/
 .claude/skills/app-local-environment
 .claude/skills/app-ftp
 !.claude/hooks
-# scripts: the worktree orchestrator, the push guard and the tests
+# scripts: the worktree orchestrator, the push and cd guards and the tests
 !.claude/scripts
 .claude/scripts/*
 !.claude/scripts/worktree.sh
 !.claude/scripts/push-guard.sh
+!.claude/scripts/cd-guard.sh
 !.claude/scripts/tests
 
 # ~/.opencode tree: nothing is tracked. opencode.json carries machine

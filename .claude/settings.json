@@ -205,6 +205,10 @@
           {
             "type": "command",
             "command": "~/.claude/scripts/push-guard.sh hook"
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/scripts/cd-guard.sh hook"
           }
         ]
       }
