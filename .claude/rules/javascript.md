@@ -174,3 +174,7 @@ Use the strongest tool that can express the check. Strongest and most permanent 
 | L3 | strict ESLint rules (`no-explicit-any`, `no-restricted-imports`, `consistent-type-assertions`), custom module-boundary rules, schema validation at build time |
 | L4 | Vitest with property-based testing (`fast-check`) and unit tests |
 | L5 | Playwright or integration tests with a real browser, no mocks |
+
+## Package scripts
+
+Before stating a dev server's port, read the `package.json` script that starts it; CLI flags override the config file (2026-10-16, a Slack reply said Vite served 8081 from `vite.config.ts` while `npm run dev` passes `--port 3000`).

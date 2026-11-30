@@ -55,12 +55,12 @@ Why it is the default, not dogma: the framework versions are usually multibyte-s
 
 ### Docblock Rules
 - Don't use docblocks for fully type-hinted methods (unless description needed)
-- **Always use fully qualified names in docblocks**
+- **Always use fully qualified names in docblocks**, unless the project's formatter imports them. Pint's Laravel preset, the default when a project has no `pint.json`, runs `fully_qualified_strict_types`, which turns the FQCNs in `@param`, `@return`, `@property`, `@var`, `@throws`, `@mixin` and `@phpstan-use` tags into an import plus the short name and leaves `@method` lines fully qualified; in such a project write those tags with the short name and its import, keep `@method` lines fully qualified, and let the formatter's output stand (2026-11-11, probed tag by tag on Pint 1.30.5).
   ```php
   /** @return \Longman\Url\Url */
   ```
 - Use one-line docblocks when possible: `/** @var string */`
-- Add inline `/** @var \FQCN $variable */` annotations for variable assignments where the IDE / static analysis cannot infer the concrete type. Common triggers: `Collection::first()` / `firstOrFail()` returning generic `mixed`, factory `create()` / `make()` returning the base `Model` class, `app(Contract::class)` container resolutions, partial Mockery mocks. Place the annotation as a one-line block on its own line, immediately above the assignment, using a fully-qualified class name. Skip the annotation when the right-hand side is already typed (method return-type declared, constructor `new ConcreteClass()`, fully-typed factory call).
+- Add inline `/** @var \FQCN $variable */` annotations for variable assignments where the IDE / static analysis cannot infer the concrete type. Common triggers: `Collection::first()` / `firstOrFail()` returning generic `mixed`, factory `create()` / `make()` returning the base `Model` class, `app(Contract::class)` container resolutions, partial Mockery mocks. Place the annotation as a one-line block on its own line, immediately above the assignment, using a fully-qualified class name (the imported short name where the formatter imports docblock names, as above). Skip the annotation when the right-hand side is already typed (method return-type declared, constructor `new ConcreteClass()`, fully-typed factory call).
   ```php
   // Add: return type is generic mixed
   /** @var \App\Models\Courses\Course $course */
@@ -181,6 +181,7 @@ return static::applyRelationTree(static::$structure, $tree);
 
 - **String concatenation** use concatenation over interpolation
 - **String quotes** use single quotes where possible
+- **Case functions on user input** before choosing one, probe it on every script the product accepts: `mb_strtoupper`/`Str::upper` turns Georgian Mkhedruli into Mtavruli, while `strtoupper` is ASCII-only and leaves Cyrillic unfolded (2026-11-11, a code-uniqueness fix stopped folding Cyrillic)
 
 ## Enums
 
