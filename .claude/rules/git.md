@@ -154,6 +154,11 @@ branch, branch first" behavior.
   (`glab api --hostname <host>`, `-R <full repo URL>` for the other
   commands) (2026-11-18, merge request updates run from the session
   scratchpad went to gitlab.com).
+- On a GitLab project whose workflow drops push pipelines while a merge
+  request is open, push a new branch with `-o ci.skip` and then open the
+  merge request, so its first commit runs one pipeline instead of two
+  (2026-12-02, a duplicate pipeline doubled the runner's load and timed
+  out a load-sensitive test).
 - Never mention Claude Code in PR or MR descriptions, PR or MR comments, or
   issue comments.
 - Do not include a "Test plan" section in PR or MR descriptions.
