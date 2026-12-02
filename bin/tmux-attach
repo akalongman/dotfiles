@@ -13,10 +13,14 @@
 # When tmux cannot be used, the terminal gets a plain shell with NO_TMUX=1
 # set, so the shell's own startup does not try again.
 #
-# Design: ~/.claude/docs/specs/2026-10-10-tmux-attach-design.md.
+# Design: ~/.claude/docs/specs/2026-10-10-tmux-attach-design.md, and for the
+# window a terminal returns to, 2026-12-01-tmux-attach-shown-windows-design.md.
 #
 # Usage: tmux-attach              attach this terminal (replaces the process)
 #        tmux-attach --key [dir]  print the session key of dir (default: .)
+#        tmux-attach --saved      record the window each terminal shows
+#        tmux-attach --snapshot   the same, and note each window's index
+#        tmux-attach --restored   fit the record to the restored windows
 
 set -u
 
@@ -57,10 +61,270 @@ key_for() {
     printf '%s\n' "$key"
 }
 
+# The window each terminal shows, kept across a restore and across a restart
+# of the terminal emulator. tmux-resurrect brings every restored view back on
+# its session's first window when no client is attached (it sets the saved
+# window with switch-client), and no user option survives a restore, so
+# nothing in tmux says which window a returning terminal showed.
+#
+# One file (state) holds it all, replaced as a whole under a lock:
+#
+#   w  key  window-id  server  owner  seen     a window a terminal showed
+#   i  key  window-id  index   server           the index a window had in the
+#                                               layout the plugin last saved
+#   l  sum  directory  server                   that layout: its checksum and
+#                                               the plugin's directory
+#
+# The owner of a w line is a slot, v<n> for the attached view with session
+# id $<n> that has no slot, or - for a window whose terminal without a slot
+# has gone. seen is when a terminal was last seen on the window.
+#
+# --saved writes the w lines; tmux runs it when a client attaches and when a
+# session changes its window (hooks in .tmux.conf). A w line stays while its
+# window is in the key and no attached terminal shows that window: a slot's
+# line until the slot is seen elsewhere, a view's line until that view is
+# seen elsewhere (when the view is gone the line waits as -), for 30 days.
+# So a tab that is closed, with Zed or alone, keeps its window until it
+# returns, the window goes or another terminal is switched to it.
+#
+# A window id means nothing in the next server, and an index shifts whenever
+# a window closes, while a restore brings back the layout the plugin last
+# saved. So --snapshot, run by the plugin right after it has written a
+# layout, also writes the i lines and the l line for that layout, and
+# --restored, run by the plugin after a restore, takes each w line of the
+# server that took the snapshot through the i lines to the window's id in
+# the new server, if the layout restored (the plugin's "last") is the one
+# the l line names. Until then such w lines are kept as they are.
+#
+# A slot names one terminal tab. It is the directory
+# slots/<slot>/<name of the terminal's directory>, and slots/<slot>.dir
+# holds the terminal's directory. A terminal that Zed started moves into its
+# slot directory before it attaches; Zed saves a tab's directory and starts
+# the restored tab there, which is the one thing that tells a returning tab
+# from its neighbours (Zed starts them in no fixed order). Slot directories
+# are never removed: Zed opens a tab whose directory is gone in its own
+# start directory, which belongs to another key.
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-attach"
+state_file="$state_dir/state"
+legacy_file="$state_dir/shown"
+slots_dir="$state_dir/slots"
+slot_re='^[0-9]+-[0-9]+$'
+
+# with_state_lock seconds command: one writer of the state at a time.
+with_state_lock() {
+    local wait=$1
+    shift
+    mkdir -p "$state_dir" || return 1
+    (
+        flock -w "$wait" 8 || exit 1
+        "$@"
+    ) 8>"$state_dir/lock"
+}
+
+# replace_state command: the command's output becomes the state, through a
+# rename, and only when the command succeeded. Writers hold the lock, so
+# the one temporary name is enough.
+replace_state() { "$@" > "$state_file.new" && mv "$state_file.new" "$state_file"; }
+
+# read_server: the server (start time and pid, so that two servers never
+# share a name; joined by a dash, so that awk compares names as text and not
+# as numbers it would round), its sessions and every session's windows.
+read_server() {
+    gen=$(tmux display -p '#{start_time}-#{pid}' 2>/dev/null) || return 1
+    [[ $gen =~ ^[0-9]+-[0-9]+$ ]] || return 1
+    views=$(tmux list-sessions -F '#{session_name}|#{session_attached}|#{window_id}|#{@attach_slot}|#{session_id}' 2>/dev/null) || return 1
+    windows=$(tmux list-windows -a -F '#{session_name}|#{window_id}|#{window_index}' 2>/dev/null) || return 1
+}
+
+# read_state: the file the next state is made from. It is the state; the
+# first time, what the version before this one left (shown); or nothing.
+# A state that is there but is not a readable regular file is an error.
+read_state() {
+    legacy=0
+    if [ -e "$state_file" ]; then
+        [ -f "$state_file" ] && [ -r "$state_file" ] || return 1
+        input=$state_file
+    elif [ -f "$legacy_file" ] && [ -r "$legacy_file" ]; then
+        input=$legacy_file
+        legacy=1
+    else
+        input=/dev/null
+    fi
+}
+
+# saved_state mode [layout-sum layout-dir]: the state as it should be now.
+# mode save keeps the i and l lines and the w lines they still serve; mode
+# snapshot replaces them with the indices of now and the layout given.
+saved_state() {
+    local pending prior
+    pending=$(awk -F'\t' '$1 == "i" && NF == 5 { print $5; exit }' "$input") || return 1
+    prior=$(awk -F'\t' -v g="$gen" '$1 == "w" && NF == 6 && $4 == g { print $2 "|" $3 "|" $5 }' "$input") || return 1
+    GEN="$gen" VIEWS="$views" WINDOWS="$windows" NOW="$(date +%s)" KEEP="${TMUX_ATTACH_KEEP:-2592000}" PENDING="$pending" PRIOR="$prior" \
+    MODE="$1" SUM="${2:-}" LDIR="${3:-}" LEGACY="$legacy" awk -F'\t' '
+        function key_of(name) { sub(/_[0-9]+$/, "", name); return name }
+        function keep_line(key, id, owner, seen) {
+            if (!((key, id) in in_key) || ((key, id) in has_window)) return
+            if (owner ~ /^v[0-9]+$/) { if (owner in live_view) return; owner = "-" }
+            else if (owner != "-" && ((key, owner) in has_slot)) return
+            if (now - seen > keep) return
+            if (owner != "-") has_slot[key, owner] = 1
+            has_window[key, id] = 1
+            print "w", key, id, gen, owner, seen
+        }
+        BEGIN {
+            OFS = "\t"; gen = ENVIRON["GEN"]; now = ENVIRON["NOW"] + 0; keep = ENVIRON["KEEP"] + 0
+            pending = ENVIRON["PENDING"]; mode = ENVIRON["MODE"]; old = gen; sub(/-.*/, "", old)
+            nw = split(ENVIRON["WINDOWS"], wl, "\n")
+            for (i = 1; i <= nw; i++) if (split(wl[i], f, "|") == 3) in_key[key_of(f[1]), f[2]] = 1
+            n = split(ENVIRON["PRIOR"], l, "\n")
+            for (i = 1; i <= n; i++) if (split(l[i], f, "|") == 3) prior[f[1], f[2]] = f[3]
+            # The attached views. A window several of them show is recorded
+            # for the slot that had it before, else for another slot, else
+            # for a view without one.
+            n = split(ENVIRON["VIEWS"], l, "\n")
+            for (pass = 0; pass <= 2; pass++) for (i = 1; i <= n; i++) {
+                if (split(l[i], f, "|") != 5 || f[1] !~ /_[0-9]+$/ || f[2] + 0 == 0 || f[5] !~ /^\$[0-9]+$/) continue
+                key = key_of(f[1]); slotted = (f[4] ~ /^[0-9]+-[0-9]+$/)
+                if ((pass == 2) == slotted) continue
+                if (pass == 0 && !(((key, f[3]) in prior) && prior[key, f[3]] == f[4])) continue
+                owner = slotted ? f[4] : "v" substr(f[5], 2)
+                if (slotted) { if ((key, owner) in has_slot) continue; has_slot[key, owner] = 1 }
+                else live_view[owner] = 1
+                if ((key, f[3]) in has_window) continue
+                has_window[key, f[3]] = 1
+                print "w", key, f[3], gen, owner, now
+            }
+        }
+        ENVIRON["LEGACY"] != 1 && $1 == "w" && NF == 6 {
+            if ($4 == gen) {
+                if ($3 ~ /^@[0-9]+$/ && ($5 == "-" || $5 ~ /^[0-9]+-[0-9]+$/ || $5 ~ /^v[0-9]+$/) && $6 ~ /^[0-9]+$/) keep_line($2, $3, $5, $6 + 0)
+            } else if (mode == "save" && pending != "" && $4 == pending) print
+            next
+        }
+        ENVIRON["LEGACY"] != 1 && (($1 == "i" && NF == 5) || ($1 == "l" && NF == 4)) { if (mode == "save") print; next }
+        # A line of the version before slots: key, index, window id, start time.
+        ENVIRON["LEGACY"] == 1 && NF == 4 && $4 == old && $3 ~ /^@[0-9]+$/ { keep_line($1, $3, "-", now) }
+        END {
+            if (mode != "snapshot") exit
+            for (i = 1; i <= nw; i++) {
+                if (split(wl[i], f, "|") != 3) continue
+                key = key_of(f[1])
+                if ((key, f[2]) in noted) continue
+                noted[key, f[2]] = 1
+                print "i", key, f[2], f[3], gen
+            }
+            if (ENVIRON["SUM"] != "") print "l", ENVIRON["SUM"], ENVIRON["LDIR"], gen
+        }
+    ' "$input"
+}
+
+# restored_state verified: the state fitted to the restored windows. A w
+# line of this server stays. If the i lines are of another server and the
+# layout was verified, a w line of that server goes from its window id to
+# the index its i line gives and from there to the id the window at that
+# index of its key has now, and the i lines are written anew for this
+# server: the windows have the indices of the restored layout, which stays
+# the one a next restore would use until the plugin saves again. Everything
+# else of another server is dropped. If the i lines are of this server
+# already (this hook ran before, or the plugin has saved in this server, as
+# before a restore asked for by hand), nothing changes: lines are only ever
+# fitted from one server to the next.
+restored_state() {
+    GEN="$gen" WINDOWS="$windows" VERIFIED="$1" awk -F'\t' '
+        function key_of(name) { sub(/_[0-9]+$/, "", name); return name }
+        function emit(key, id, owner, seen) {
+            if (owner ~ /^v[0-9]+$/) owner = "-"
+            if ((key, id) in has_window) return
+            if (owner != "-" && ((key, owner) in has_slot)) return
+            if (owner != "-") has_slot[key, owner] = 1
+            has_window[key, id] = 1
+            print "w", key, id, gen, owner, seen
+        }
+        function valid() { return $3 ~ /^@[0-9]+$/ && ($5 == "-" || $5 ~ /^[0-9]+-[0-9]+$/ || $5 ~ /^v[0-9]+$/) && $6 ~ /^[0-9]+$/ }
+        BEGIN {
+            OFS = "\t"; gen = ENVIRON["GEN"]; verified = (ENVIRON["VERIFIED"] == 1)
+            nw = split(ENVIRON["WINDOWS"], wl, "\n")
+            for (i = 1; i <= nw; i++) if (split(wl[i], f, "|") == 3) at[key_of(f[1]), f[3]] = f[2]
+        }
+        pass == 1 {
+            if ($1 == "i" && NF == 5) { if ($5 == gen) here = 1; else { was[$2, $3] = $4; from = $5 } }
+            if ($1 == "l" && NF == 4) { sum = $2; ldir = $3 }
+            next
+        }
+        $1 == "w" && NF == 6 && valid() {
+            if ($4 == gen) { if (here) print; else emit($2, $3, $5, $6) }
+            else if (!here && verified && from != "" && $4 == from && (($2, $3) in was) && (($2, was[$2, $3]) in at)) emit($2, at[$2, was[$2, $3]], $5, $6)
+            next
+        }
+        here && (($1 == "i" && NF == 5) || ($1 == "l" && NF == 4)) { print }
+        END {
+            if (here || !verified || from == "") exit
+            for (i = 1; i <= nw; i++) {
+                if (split(wl[i], f, "|") != 3) continue
+                key = key_of(f[1])
+                if ((key, f[2]) in noted) continue
+                noted[key, f[2]] = 1
+                print "i", key, f[2], f[3], gen
+            }
+            print "l", sum, ldir, gen
+        }
+    ' pass=1 "$input" pass=2 "$input"
+}
+
+save_shown() { read_server && read_state && replace_state saved_state save; }
+
+# save_snapshot layout-file: the layout is the file the plugin has just
+# written; its checksum ties the i lines to it. Without a readable layout
+# nothing is written: a snapshot that names no layout could not be used, and
+# it would replace one that can.
+save_snapshot() {
+    local sum ldir
+    [ -f "${1:-}" ] && [ -r "$1" ] || return 1
+    ldir=$(cd -- "$(dirname -- "$1")" 2>/dev/null && pwd -P) || return 1
+    sum=$(sha256sum < "$1" 2>/dev/null | cut -d' ' -f1)
+    [[ $sum =~ ^[0-9a-f]{64}$ ]] || return 1
+    read_server && read_state || return 1
+    replace_state saved_state snapshot "$sum" "$ldir"
+}
+
+restored_shown() {
+    local w sum ldir verified=0
+    read_server && read_state || return 1
+    # The window marks of the first version of this record are no longer read.
+    for w in $(tmux list-windows -a -F '#{window_id} #{@shown}' 2>/dev/null | awk '$2 != "" { print $1 }' | sort -u); do
+        tmux set-option -w -u -t "$w" @shown 2>/dev/null
+    done
+    # The restore read the plugin's "last"; the i lines serve only if they
+    # were taken for that very layout.
+    IFS=$'\t' read -r sum ldir < <(awk -F'\t' '$1 == "l" && NF == 4 { print $2 "\t" $3; exit }' "$input")
+    if [[ ${sum:-} =~ ^[0-9a-f]{64}$ ]] && [ -f "${ldir:-/nonexistent}/last" ] \
+        && [ "$(sha256sum < "$ldir/last" 2>/dev/null | cut -d' ' -f1)" = "$sum" ]; then
+        verified=1
+    fi
+    replace_state restored_state "$verified"
+}
+
+# new_slot leaf: a slot for this terminal; prints its name. The slot's
+# directory is made exclusively, so a name is never taken twice, and its
+# record is written before the directory a tab can start in exists.
+new_slot() {
+    local id n=0
+    mkdir -p "$slots_dir" 2>/dev/null || return 1
+    until id="$(date +%s)-$(($$ + n))" && mkdir "$slots_dir/$id" 2>/dev/null; do
+        n=$((n + 1))
+        [ "$n" -lt 20 ] || return 1
+    done
+    { printf '%s\n' "$dir" > "$slots_dir/$id.dir" && mkdir "$slots_dir/$id/$1"; } 2>/dev/null || return 1
+    printf '%s\n' "$id"
+}
+
 case "${1:-}" in
     --key) key_for "${2:-.}"; exit ;;
+    --saved) with_state_lock 5 save_shown; exit ;;
+    --snapshot) with_state_lock 30 save_snapshot "${2:-}"; exit ;;
+    --restored) with_state_lock 30 restored_shown; exit ;;
     '') ;;
-    *) printf 'usage: tmux-attach [--key [dir]]\n' >&2; exit 2 ;;
+    *) printf 'usage: tmux-attach [--key [dir] | --saved | --snapshot layout | --restored]\n' >&2; exit 2 ;;
 esac
 
 # fallback [message]: give the terminal a plain shell instead of a dead tab.
@@ -70,8 +334,67 @@ fallback() {
     NO_TMUX=1 exec "${SHELL:-/bin/bash}"
 }
 
-[ -z "${TMUX:-}" ] || fallback
 dir=$(pwd)
+# A tab that Zed restored starts in its slot directory,
+# .../tmux-attach/slots/<slot>/<name>; the directory it was opened in, which
+# names its project, is in .../tmux-attach/slots/<slot>.dir. A path is taken
+# for a slot's by its shape, wherever the state directory is now, or by lying
+# in the slots directory of now, whatever that one's real path is. Anything
+# in there that is not a slot directory with a usable record (one complete
+# line that names an existing absolute directory outside the slots) gives a
+# plain shell, never a key made from the slot's own path. The script then
+# works from the project's directory, so a plain shell it may still have to
+# give does not sit in the slot; the terminal returns to the slot directory
+# before it attaches. Only a terminal that Zed started owns the slot.
+slot=""
+stay=""
+in_slots=""
+here=$(pwd -P 2>/dev/null) || here=""
+slots_real=$(cd "$slots_dir" 2>/dev/null && pwd -P) || slots_real=""
+case "$here" in
+    */tmux-attach/slots|*/tmux-attach/slots/*) in_slots=1 ;;
+    *) [ -z "$slots_real" ] || [[ $here/ != "$slots_real"/* ]] || in_slots=1 ;;
+esac
+if [ -n "$in_slots" ]; then
+    slot_parent=${here%/*}
+    slot_record="${slot_parent%/*}/${slot_parent##*/}.dir"
+    dir=""
+    if [[ ${slot_parent##*/} =~ $slot_re ]] && [ -f "$slot_record" ]; then
+        # One complete line and nothing after it.
+        { IFS= read -r dir && ! IFS= read -r slot_extra && [ -z "$slot_extra" ]; } < "$slot_record" 2>/dev/null || dir=""
+    fi
+    real=""
+    [[ $dir != /* ]] || real=$(cd -- "$dir" 2>/dev/null && pwd -P) || real=""
+    case "$real" in
+        ""|*/tmux-attach/slots|*/tmux-attach/slots/*) real="" ;;
+        *) [ -z "$slots_real" ] || [[ $real/ != "$slots_real"/* ]] || real="" ;;
+    esac
+    [ -n "$real" ] || fallback "the slot directory $here names no project directory"
+    cd -- "$dir" 2>/dev/null || fallback "cannot enter $dir"
+    if [ "${ZED_TERM:-}" = true ]; then
+        slot=${slot_parent##*/}
+        stay=$here
+    fi
+fi
+# TMUX is set. Inside tmux the terminal gets a plain shell, by now in the
+# project's directory. A Zed that was started from a pane hands the variable
+# to every tab it opens, and such a tab is not inside tmux: its terminal is
+# no pane's. A plain shell there would also lose the tab its slot, since Zed
+# saves the directory the shell is in. So a terminal that Zed started goes on
+# as any other when its terminal is not one of the panes of the server TMUX
+# names: the listing shows it, or there is no listing because no server
+# answers at all, and then there is no pane to be in. A server that answers
+# but does not list its panes is not trusted, and the plain shell stands, as
+# it does for every terminal that Zed did not start.
+if [ -n "${TMUX:-}" ]; then
+    [ "${ZED_TERM:-}" = true ] && own_tty=$(tty 2>/dev/null) && [[ $own_tty == /dev/* ]] || fallback
+    if pane_ttys=$(tmux list-panes -a -F '#{pane_tty}' 2>/dev/null); then
+        ! printf '%s\n' "$pane_ttys" | grep -qxF -- "$own_tty" || fallback
+    else
+        ! tmux display -p '#{pid}' >/dev/null 2>&1 || fallback
+    fi
+    unset TMUX TMUX_PANE
+fi
 key=$(key_for "$dir") || fallback "no session key for $dir"
 view="${key}_$$"
 
@@ -138,8 +461,11 @@ fi
 # window it may have claimed counts as free (the holder keeps the windows);
 # anything else is left alone and the terminal gets a plain shell.
 group=$(tmux display -p -t "=$key:" '#{session_group}' 2>/dev/null)
-stale=$(tmux list-sessions -F '#{session_name}|#{session_attached}|#{session_group}' 2>/dev/null \
-    | awk -F'|' -v v="$view" '$1 == v { print $2 "|" $3 }')
+# The listing must succeed: a failed one would hide such a session, and a
+# claim that then fails on the name would remove it as its own leftover.
+stale_list=$(tmux list-sessions -F '#{session_name}|#{session_attached}|#{session_group}' 2>/dev/null) \
+    || fallback "cannot list the tmux sessions"
+stale=$(printf '%s\n' "$stale_list" | awk -F'|' -v v="$view" '("" $1) == ("" v) { print $2 "|" $3 }')
 if [ -n "$stale" ]; then
     if [ -n "$group" ] && [ "$stale" = "0|$group" ]; then
         tmux kill-session -t "=$view" 2>/dev/null
@@ -148,27 +474,90 @@ if [ -n "$stale" ]; then
     fi
 fi
 
-# The pick: the first holder window that is not the current window of the
-# holder itself when a client attached it by hand, or of a group member
-# that is attached or marked @view (claimed, not yet attached).
-taken=$(tmux list-sessions -F '#{session_name}|#{session_group}|#{session_attached}|#{@view}|#{window_id}' 2>/dev/null \
-    | awk -F'|' -v k="$key" -v g="$group" '($1 == k || (g != "" && $2 == g)) && ($3 > 0 || $4 == "1") { print $5 }' | paste -sd '|')
+# The pick. A window is taken when it is the current window of the holder
+# itself (a client attached it by hand) or of a group member that is
+# attached or marked @view (claimed, not yet attached). The listing must
+# succeed and hold the holder: an empty one would make every window look
+# free. Names are compared as text ("" in front), never as numbers.
+sessions=$(tmux list-sessions -F '#{session_name}|#{session_group}|#{session_attached}|#{@view}|#{window_id}|#{@attach_slot}' 2>/dev/null) \
+    || fallback "cannot list the tmux sessions"
+printf '%s\n' "$sessions" | awk -F'|' -v k="$key" '("" $1) == ("" k) { found = 1 } END { exit !found }' \
+    || fallback "the session $key is not in the listing"
+group=$(printf '%s\n' "$sessions" | awk -F'|' -v k="$key" '("" $1) == ("" k) { print $2; exit }')
+taken=$(printf '%s\n' "$sessions" \
+    | awk -F'|' -v k="$key" -v g="$group" '(("" $1) == ("" k) || (g != "" && ("" $2) == ("" g))) && ($3 > 0 || $4 == "1") { print $5 }' | paste -sd '|')
+# A slot that a live view of the group already holds is not this terminal's:
+# Zed starts a split terminal in the directory of the one it was split from.
+if [ -n "$slot" ]; then
+    held=$(printf '%s\n' "$sessions" \
+        | awk -F'|' -v k="$key" -v g="$group" -v s="$slot" '(("" $1) == ("" k) || (g != "" && ("" $2) == ("" g))) && ($3 > 0 || $4 == "1") && $6 == s { print 1; exit }')
+    [ -z "$held" ] || { slot=""; stay=""; }
+fi
+# The windows of this key that the state holds for this server, as
+# "<window id> <owner>". Free windows are tried in this order: the one this
+# terminal's slot showed, the ones a terminal without a slot showed, the
+# ones nothing is recorded for, each by index. A window recorded for another
+# slot is left for its tab, which may start later. A state that is there but
+# cannot be read means no window can be known to be free of such a claim, so
+# the terminal gets a new one.
+recorded=""
+blind=""
+if [ -e "$state_file" ]; then
+    if [ -f "$state_file" ] && [ -r "$state_file" ] && gen=$(tmux display -p '#{start_time}-#{pid}' 2>/dev/null) && [[ $gen =~ ^[0-9]+-[0-9]+$ ]]; then
+        recorded=$(awk -F'\t' -v k="$key" -v g="$gen" '$1 == "w" && NF == 6 && ("" $2) == ("" k) && $4 == g && $3 ~ /^@[0-9]+$/ && ($5 == "-" || $5 ~ /^[0-9]+-[0-9]+$/ || $5 ~ /^v[0-9]+$/) { print $3, $5 }' "$state_file" 2>/dev/null) || blind=1
+    else
+        blind=1
+    fi
+fi
 target=""
-for w in $(tmux list-windows -t "=$key" -F '#{window_id}' 2>/dev/null); do
+[ -n "$blind" ] || for w in $(tmux list-windows -t "=$key" -F '#{window_id}' 2>/dev/null | RECORDED="$recorded" awk -v s="$slot" '
+        BEGIN {
+            n = split(ENVIRON["RECORDED"], l, "\n")
+            for (i = 1; i <= n; i++) if (split(l[i], f, " ") == 2 && !(f[1] in of)) of[f[1]] = f[2]
+        }
+        {
+            c = !($1 in of) ? 2 : (of[$1] == "-" || of[$1] ~ /^v[0-9]+$/) ? 1 : (s != "" && of[$1] == s) ? 0 : 9
+            if (c < 9) print c, NR, $1
+        }' | sort -k1,1n -k2,2n | cut -d' ' -f3); do
     case "|$taken|" in
         *"|$w|"*) ;;
         *) target=$w; break ;;
     esac
 done
 
+# A terminal that Zed started and that has no slot gets one. Zed saves the
+# directory of the terminal's process with the tab, so the terminal enters
+# its slot directory, new or its own, before the claim: a slot is set on
+# the view only when the terminal is where Zed must find it. A slot that
+# cannot be made or entered leaves the terminal without one, in its
+# project's directory, which is how every other terminal runs.
+leaf=${dir##*/}
+if [ -z "$slot" ] && [ "${ZED_TERM:-}" = true ] && [[ $dir != *$'\n'* ]]; then
+    if slot=$(new_slot "${leaf:-root}"); then stay="$slots_dir/$slot/${leaf:-root}"; else slot=""; fi
+fi
+if [ -n "$slot" ] && ! cd -- "$stay" 2>/dev/null; then
+    slot=""
+    cd -- "$dir" 2>/dev/null || true
+fi
+
 # The claim: a detached view on the picked window, or on a new window in
 # the terminal's directory when every window is shown, marked @view so the
-# next pick counts it before any client attaches.
+# next pick counts it before any client attaches. A claim that fails half
+# way would leave a view that holds a window and a slot, so what there is of
+# it is removed before the plain shell.
+claim=(new-session -d -t "=$key" -s "$view" ';' set-option -t "=$view:" @view 1)
+[ -z "$slot" ] || claim+=(';' set-option -t "=$view:" @attach_slot "$slot")
 if [ -n "$target" ]; then
-    tmux new-session -d -t "=$key" -s "$view" \; set-option -t "=$view:" @view 1 \; select-window -t "=$view:$target"
+    claim+=(';' select-window -t "=$view:$target")
 else
-    tmux new-session -d -t "=$key" -s "$view" \; set-option -t "=$view:" @view 1 \; new-window -t "=$view:" -c "$dir"
-fi 2>/dev/null || fallback "cannot create the view $view"
+    claim+=(';' new-window -t "=$view:" -c "$dir")
+fi
+if ! tmux "${claim[@]}" 2>/dev/null; then
+    tmux kill-session -t "=$view" 2>/dev/null
+    [ "$boot" -eq 0 ] || tmux kill-session -t =tmux-attach_boot 2>/dev/null
+    cd -- "$dir" 2>/dev/null || true
+    fallback "cannot create the view $view"
+fi
 [ "$boot" -eq 0 ] || tmux kill-session -t =tmux-attach_boot 2>/dev/null
 exec 9>&-
 
