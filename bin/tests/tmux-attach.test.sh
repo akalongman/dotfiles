@@ -766,5 +766,37 @@ new=$(views_of acme-dir | grep -vxF -e "$v")
 assert_eq "$(slot_of "$new")" "" "slots: a terminal Zed did not start owns no slot"
 assert_eq "$(client_dir "$new")" "$H/projects/acme/dir" "slots: and is in the project's directory"
 
+# --- A window opened from a Zed tab starts in the project, not in the slot
+# tmux starts a view's new windows in the directory of the command that
+# created the view, and by then a Zed tab's terminal is in its slot
+# directory. The key that opens a window is typed into the tab's client
+# (prefix c: the tests' tmux has no bindings of its own), for a new tab and
+# for one that returns to its slot.
+teardown
+rm -rf "$T/state"
+start_dir() { tmux display -p -t "=$1:" '#{session_path}'; }
+press_new_window() { # view: types prefix c into the view's client
+    tmux send-keys -K -c "$(tmux list-clients -F '#{client_name} #{session_name}' | awk -v s="$1" '$2 == s { print $1 }')" C-b c
+    sleep 1
+}
+layout acme-widgets A
+ztab "$W"; v=$(views_of acme-widgets); s=$(slot_of "$v")
+assert_eq "$(client_dir "$v")" "$SLOTS/$s/widgets" "start: a new Zed tab's client is in its slot directory"
+assert_eq "$(start_dir "$v")" "$W" "start: its view starts new windows in the project's directory"
+press_new_window "$v"
+assert_eq "$(windows_of acme-widgets)" "2" "start: the key opened a window"
+assert_eq "$(path_of "$v")" "$W" "start: and the window is in the project's directory"
+close_tabs
+ztab "$SLOTS/$s/widgets"; v=$(view_of_slot "$s")
+assert_eq "$(client_dir "$v")" "$SLOTS/$s/widgets" "start: a returning Zed tab's client is in its slot directory"
+assert_eq "$(start_dir "$v")" "$W" "start: its view starts new windows in the project's directory too"
+press_new_window "$v"
+assert_eq "$(windows_of acme-widgets)" "3" "start: the key opened a window for the returning tab"
+assert_eq "$(path_of "$v")" "$W" "start: and that window is in the project's directory"
+# A terminal Zed did not start keeps the directory it was opened in.
+tab "$W/src"
+new=$(views_of acme-widgets | grep -vxF -e "$v")
+assert_eq "$(start_dir "$new")" "$W/src" "start: a terminal Zed did not start starts new windows where it was opened"
+
 teardown
 finish

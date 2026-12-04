@@ -544,8 +544,11 @@ fi
 # the terminal's directory when every window is shown, marked @view so the
 # next pick counts it before any client attaches. A claim that fails half
 # way would leave a view that holds a window and a slot, so what there is of
-# it is removed before the plain shell.
-claim=(new-session -d -t "=$key" -s "$view" ';' set-option -t "=$view:" @view 1)
+# it is removed before the plain shell. The view is given the terminal's
+# directory by name: tmux starts a view's new windows (prefix c) in the
+# directory of the command that created it, and a terminal with a slot is
+# in its slot directory by now.
+claim=(new-session -d -t "=$key" -s "$view" -c "$dir" ';' set-option -t "=$view:" @view 1)
 [ -z "$slot" ] || claim+=(';' set-option -t "=$view:" @attach_slot "$slot")
 if [ -n "$target" ]; then
     claim+=(';' select-window -t "=$view:$target")
