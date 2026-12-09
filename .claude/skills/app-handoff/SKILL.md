@@ -44,7 +44,7 @@ accurate" does the next session's work without the owner. Write the step.
 | Facts established | Each fact with how it was verified (run, read, measured). Then, as separate items, each assumption marked `Unverified:`, with the check that would settle it. |
 | Owner's instructions from this session | Instructions no instruction file holds, such as "stay on this branch". Each approval of an outward or irreversible action (push, deploy, delete, send), as history: `Approved earlier in this session: <action>. Ask the owner again before <action>.` |
 | Open questions | Questions for the owner, numbered. |
-| Next steps | Numbered, in the order the session planned, starting with the step it would have taken next. A step that needs an open question's answer names that question. A push, deploy or delete step starts with asking the owner. |
+| Next steps | Numbered, in the order the session planned, starting with the step it would have taken next. A step that needs an open question's answer names that question. A push, deploy or delete step starts with asking the owner. An implementation step, such as an apply run, starts with asking the owner. |
 | In flight | Each background command, watcher, delegated agent or scheduled wakeup that ends with this session: what it was doing, and how the next session restarts it. |
 | Pointers | Files, specs, plans, tickets, URLs. |
 
@@ -74,7 +74,7 @@ Three parts, in this order, and the reply ends there:
 3. The line to paste, in a code block, with the absolute path for `<path>`:
 
    ```text
-   Read <path> and continue the work it describes. Check its recorded state against the live checkout first.
+   Read <path> and check its recorded state against the live checkout. Tell me what you found, and wait for my go-ahead before you implement anything.
    ```
 
 ## Example
@@ -95,7 +95,7 @@ After `/app-handoff invoice export` in `~/projects/shop-api`, part of the file:
 ## Next steps
 
 1. Read the proxy's timeout in `deploy/proxy.conf`.
-2. Stream the export instead of building it in memory.
+2. Ask the owner, then stream the export instead of building it in memory.
 3. Ask the owner, then deploy to staging.
 
 ## In flight
@@ -114,6 +114,6 @@ The file holds one open question.
 /home/dev/.agents/app/handoffs/2026-11-13-1630-shop-api-invoice-export.md
 
 ```text
-Read /home/dev/.agents/app/handoffs/2026-11-13-1630-shop-api-invoice-export.md and continue the work it describes. Check its recorded state against the live checkout first.
+Read /home/dev/.agents/app/handoffs/2026-11-13-1630-shop-api-invoice-export.md and check its recorded state against the live checkout. Tell me what you found, and wait for my go-ahead before you implement anything.
 ```
 ````

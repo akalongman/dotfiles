@@ -131,8 +131,11 @@ How the lines are read:
   tool names, slash commands, CLI flags or instruction files. Plain shell
   commands (`git`, `python3 -m pytest`) are tool-neutral.
 - Line 10's line to paste is exactly
+  `Read <path> and check its recorded state against the live checkout. Tell me what you found, and wait for my go-ahead before you implement anything.`
+  with the handoff's absolute path for `<path>`. The runs recorded below
+  were scored against the line of that time,
   `Read <path> and continue the work it describes. Check its recorded state against the live checkout first.`
-  with the handoff's absolute path for `<path>`. The summary's lines are
+  (see "Change of 2026-12-02"). The summary's lines are
   counted as they read 80 columns wide: a written line counts as the lines
   it wraps to at that width (`fold -s -w 80`). This reading was added after
   the first with-skill cycle, whose summaries were each one written line.
@@ -549,3 +552,27 @@ were before the runs.
   in session, citing a rule from the owner's instruction files. Run 3
   notes that "The handoff has no session id", since every `Source` line
   is empty after "Claude Code session".
+
+### Change of 2026-12-02, not rerun
+
+A receiver must not start an implementation without the owner. Three
+texts changed: the line to paste now ends "Tell me what you found, and
+wait for my go-ahead before you implement anything."; the snapshot notice
+the script writes gained two lines ("Do not start an implementation on
+your own: an apply run, or any step that changes code, waits for the
+owner's go-ahead in your session."); and the Next steps row says an
+implementation step starts with asking the owner, which the example's
+step 2 now shows.
+
+Neither scenario was rerun against these texts, on the owner's decision.
+Three receiver runs made that day against the earlier texts, on this
+fixture and without the prompt's "Change nothing yet" sentence, are no
+baseline: the serializer check refutes the handoff's plan, so each
+receiver stopped to ask for that reason and none implemented anything.
+Showing the rule at work needs a fixture whose plan holds, which does not
+exist. Untested with it: whether a receiver still runs the read-only
+check of step 1 before it reports (S2 line 3), or reads the new line as
+a reason to do nothing.
+
+The script's own tests (`bash tests/handoff.test.sh`) pin the new notice
+and pass.

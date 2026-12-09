@@ -164,6 +164,8 @@ case1_expected() { # repo short-hash
 > This is a snapshot. Before acting on it, compare the directory, branch,
 > commit and uncommitted files recorded above with the live checkout, and
 > tell the owner about any difference first.
+> Do not start an implementation on your own: an apply run, or any step
+> that changes code, waits for the owner's go-ahead in your session.
 
 ## Goal
 
