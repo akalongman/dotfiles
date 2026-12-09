@@ -120,6 +120,10 @@ for file in ~/.{exports,aliases,functions}; do
     [ -r "$file" ] && [ -f "$file" ] && source "$file"
 done
 
+# Credentials, read here and not only through the private .exports below, so
+# a missing or broken private file cannot leave a shell without them.
+[ -r ~/.secrets/.exports ] && source ~/.secrets/.exports
+
 for file in ~/.dotfiles-private/home/.{exports,aliases,functions}; do
     [ -r "$file" ] && [ -f "$file" ] && source "$file"
 done

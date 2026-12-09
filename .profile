@@ -12,6 +12,9 @@
 # GUI sessions (display manager runs .profile in /bin/sh) see the same
 # environment as terminals. Keep .exports POSIX-compatible for this to work.
 [ -r "$HOME/.exports" ] && . "$HOME/.exports"
+# Credentials, read here and not only through the private file below, so a
+# missing or broken private file cannot leave a shell without them.
+[ -r "$HOME/.secrets/.exports" ] && . "$HOME/.secrets/.exports"
 [ -r "$HOME/.dotfiles-private/home/.exports" ] && . "$HOME/.dotfiles-private/home/.exports"
 
 # if running bash, source ~/.bashrc
