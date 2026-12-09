@@ -322,13 +322,15 @@ run, whether or not the owner can write its target (see "Links out of
 the project at the edit level" below).
 Worked example: the private dotfiles checkout, `~/.dotfiles-private`,
 is a git work tree of its own whose top overlaps no protected directory,
-so an OpenCode run started in it passes the boundary check, and its
-`home/.exports` is a link to `~/.secrets/.exports`. A `qwen` review of a
-plan under `home/.claude/docs` therefore runs from a bundle that holds
-the plan and the files it is checked against, never a copy of `home/`
-as a whole, which would carry the file the link leads to. That link is
-ignored by git, which is why the list comes from the disk and not from
-`git ls-files`.
+so an OpenCode run started in it passes the boundary check. Until
+2026-12-09 its `home/.exports` was a link to `~/.secrets/.exports`, so a
+`qwen` review of a plan under `home/.claude/docs` ran from a bundle that
+held the plan and the files it was checked against, never a copy of
+`home/` as a whole, which would have carried the file the link led to.
+That link was ignored by git, which is why the list comes from the disk
+and not from `git ls-files`. The path is a tracked file without
+credentials now; the listing still decides for every run, since other
+links under `home/` lead outside the checkout.
 
 Rules for building it:
 
