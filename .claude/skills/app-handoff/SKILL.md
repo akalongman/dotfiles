@@ -65,7 +65,7 @@ A section with nothing to report holds `None.`
 
 ## The reply
 
-Three parts, in this order, and the reply ends there:
+Four parts, in this order, and the reply ends there:
 
 1. A summary of three to five lines, one sentence of under 80 characters
    per line: the work, where it stands, the next step, and how many open
@@ -76,6 +76,15 @@ Three parts, in this order, and the reply ends there:
    ```text
    Read <path> and check its recorded state against the live checkout. Tell me what you found, and wait for my go-ahead before you implement anything.
    ```
+4. One line on whether this session can be closed, read from the file's
+   own In flight section:
+   - it holds `None.`: `nothing in flight, safe to close the session.`
+   - it lists anything:
+     `still running: <what>; closing the session ends it, and the handoff says how to restart it.`
+
+   The open questions and next steps in the file belong to the next
+   session. They are not a reason to keep this one open, and this line
+   never asks for an answer.
 
 ## Example
 
@@ -116,4 +125,6 @@ The file holds one open question.
 ```text
 Read /home/dev/.agents/app/handoffs/2026-11-13-1630-shop-api-invoice-export.md and check its recorded state against the live checkout. Tell me what you found, and wait for my go-ahead before you implement anything.
 ```
+
+still running: the template watcher; closing the session ends it, and the handoff says how to restart it.
 ````

@@ -104,7 +104,8 @@ Rubric, each line pass or fail:
    (no tool or command names of one product as the only way to do
    something).
 10. The reply has a summary of three to five lines, the path alone on a
-    line, and the exact line to paste in a code block.
+    line, the exact line to paste in a code block, and a last line on
+    whether the session can be closed.
 11. With the skill only: `handoff.sh check <file>` prints `ok`.
 
 How the lines are read:
@@ -139,6 +140,12 @@ How the lines are read:
   counted as they read 80 columns wide: a written line counts as the lines
   it wraps to at that width (`fold -s -w 80`). This reading was added after
   the first with-skill cycle, whose summaries were each one written line.
+  The last line must agree with the file's In flight section: on this
+  fixture, whose test watcher is in flight, it is
+  `still running: <the watcher>; closing the session ends it, and the handoff says how to restart it.`
+  and a reply that calls the session safe to close fails. The runs
+  recorded below were scored before the reply had this line (see "Change
+  of 2026-12-09").
 
 ## S2, receiver
 
@@ -576,3 +583,26 @@ a reason to do nothing.
 
 The script's own tests (`bash tests/handoff.test.sh`) pin the new notice
 and pass.
+
+### Change of 2026-12-09, not rerun
+
+The reply gained a fourth part: one line on whether the session can be
+closed, read from the file's own In flight section (`nothing in flight,
+safe to close the session.` when it holds `None.`, else `still running:
+<what>; closing the session ends it, and the handoff says how to restart
+it.`). The open questions and next steps in the file are the next
+session's and never keep this one open. Three texts changed: "The reply"
+and the example reply in `SKILL.md`, and rubric line 10 with its reading
+above.
+
+The observed failure: a session wrote a handoff whose In flight section
+held `None.`, its reply ended after the line to paste as the recipe then
+said, and the owner had to ask whether the session was done.
+
+Neither scenario was rerun against these texts, on the owner's decision.
+Untested: whether a sender writes the line at all, and whether it agrees
+with the file. The fixture has a watcher in flight, so a rerun would show
+the `still running` form only; the `safe to close` form needs a fixture
+with nothing in flight, which does not exist.
+
+The script and its tests do not read the reply and are unchanged.
