@@ -7,7 +7,8 @@
     "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "80",
     "FORCE_HYPERLINK": "1",
     "CLAUDE_CODE_SUBAGENT_MODEL": "opus",
-    "BASH_DEFAULT_TIMEOUT_MS": "300000"
+    "BASH_DEFAULT_TIMEOUT_MS": "300000",
+    "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"
   },
   "attribution": {
     "commit": "",
@@ -36,13 +37,6 @@
       "Bash(ftpx pull:*)",
       "Bash(cfx)",
       "Bash(cfx --help)",
-      "Bash(cfx * accounts list *)",
-      "Bash(cfx * accounts tokens verify *)",
-      "Bash(cfx * zones list *)",
-      "Bash(cfx * zones get *)",
-      "Bash(cfx * dns records list *)",
-      "Bash(cfx * dns records get *)",
-      "Bash(cfx * kv namespaces list *)",
       "Bash(cf --version)",
       "Bash(cf cli search *)",
       "Bash(cf docs search *)",
@@ -57,6 +51,10 @@
       "Bash(longibot terraform validate:*)",
       "Bash(longibot terraform fmt:*)",
       "Bash(longibot terraform output:*)"
+    ],
+    "deny": [
+      "Bash(longibot auth login:*)",
+      "Bash(longibot login:*)"
     ],
     "ask": [
       "Bash(sdp login:*)",
@@ -113,7 +111,38 @@
       "Bash(npm approve-scripts*)",
       "Bash(npm install-scripts approve*)",
       "Bash(npm config set *allow-scripts*)",
-      "Bash(*NPM_CONFIG_DANGEROUSLY_ALLOW_ALL_SCRIPTS=true*)"
+      "Bash(*NPM_CONFIG_DANGEROUSLY_ALLOW_ALL_SCRIPTS=true*)",
+      "Bash(*gh repo create*)",
+      "Bash(*gh repo fork*)",
+      "Bash(*glab repo create*)",
+      "Bash(*glab repo fork*)",
+      "Bash(*glab project create*)",
+      "Bash(*glab project fork*)",
+      "Bash(*npm publish*)",
+      "Bash(*yarn publish*)",
+      "Bash(*cargo publish*)",
+      "Bash(*twine upload*)",
+      "Bash(*uv publish*)",
+      "Bash(*docker push*)",
+      "Bash(*docker image push*)",
+      "Bash(*docker buildx*--push*)",
+      "Bash(*gh release create*)",
+      "Bash(*gh release upload*)",
+      "Bash(*gh release edit*)",
+      "Bash(*glab release create*)",
+      "Bash(*glab release upload*)",
+      "Bash(*gh gist create*)",
+      "Bash(*crontab*)",
+      "Bash(*glab schedule create*)",
+      "Bash(*systemd-run*--on-*)",
+      "CronCreate",
+      "RemoteTrigger",
+      "mcp__*__slack_send_message",
+      "mcp__*__slack_schedule_message",
+      "mcp__*__slack_complete_file_upload",
+      "mcp__*__slack_create_*",
+      "mcp__*__slack_update_*",
+      "mcp__*__slack_add_*"
     ],
     "defaultMode": "auto",
     "additionalDirectories": [
@@ -121,10 +150,6 @@
       "~/.claude2",
       "~/.claude3",
       "~/.claude4"
-    ],
-    "deny": [
-      "Bash(longibot auth login:*)",
-      "Bash(longibot login:*)"
     ]
   },
   "model": "opus",
@@ -133,15 +158,15 @@
   ],
   "enableAllProjectMcpServers": false,
   "skillOverrides": {
-    "app-rabbitmq-guidelines": "user-invocable-only",
+    "app-rabbitmq-guidelines": "off",
     "app-socratic-probe": "off",
     "diagnosing-bugs": "user-invocable-only",
     "app-investigate-incident": "user-invocable-only",
-    "app-pdf-doc": "user-invocable-only",
+    "app-pdf-doc": "off",
     "app-retro": "user-invocable-only",
-    "app-openspec-drift": "user-invocable-only",
+    "app-openspec-drift": "off",
     "app-compact-constitution": "user-invocable-only",
-    "app-review-project": "user-invocable-only",
+    "app-review-project": "off",
     "app-audit-server": "user-invocable-only",
     "app-workstation-project": "user-invocable-only",
     "app-ftp": "user-invocable-only",
@@ -236,7 +261,13 @@
     "cc-plugin-you-should-know@builtin": true,
     "superpowers@superpowers-marketplace": true,
     "tmux-session-state@personal": true,
-    "laterbox@akalongman": true
+    "laterbox@akalongman": true,
+    "typescript-lsp@claude-plugins-official": false,
+    "pyright-lsp@claude-plugins-official": true,
+    "typescript-native-lsp@typescript-native-lsp": true,
+    "noask@personal": true,
+    "code-simplifier@claude-plugins-official": true,
+    "claude-md-management@claude-plugins-official": true
   },
   "extraKnownMarketplaces": {
     "phpstorm-marketplace": {
@@ -262,6 +293,13 @@
         "source": "github",
         "repo": "akalongman/claude-plugins"
       }
+    },
+    "typescript-native-lsp": {
+      "source": {
+        "source": "github",
+        "repo": "rubberduck-studio/typescript-native-lsp",
+        "ref": "f73db8e2d2a3a71c617dce2812dd5a1fe9767d32"
+      }
     }
   },
   "outputStyle": "Explanatory",
@@ -280,10 +318,10 @@
   "alwaysThinkingEnabled": true,
   "effortLevel": "xhigh",
   "modelSettings": {
-    "claude-fable-5-1": {
+    "fable": {
       "effortLevel": "high"
     },
-    "claude-opus-5-5": {
+    "opus": {
       "effortLevel": "xhigh"
     }
   },
