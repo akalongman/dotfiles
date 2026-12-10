@@ -50,11 +50,29 @@
       "Bash(longibot terraform init:*)",
       "Bash(longibot terraform validate:*)",
       "Bash(longibot terraform fmt:*)",
-      "Bash(longibot terraform output:*)"
+      "Bash(longibot terraform output:*)",
+      "Bash(akalongman check:*)",
+      "Bash(akalongman auth status:*)",
+      "Bash(akalongman --help:*)",
+      "Bash(akalongman calendar list_calendars:*)",
+      "Bash(akalongman calendar list_events:*)",
+      "Bash(akalongman calendar get_event:*)",
+      "Bash(akalongman calendar search_events:*)",
+      "Bash(akalongman calendar suggest_time:*)",
+      "Bash(akalongman tasks list_task_lists:*)",
+      "Bash(akalongman tasks list_tasks:*)",
+      "Bash(akalongman tasks get_task:*)",
+      "Bash(akalongman tasks create_task:*)",
+      "Bash(akalongman tasks complete_task:*)",
+      "Bash(akalongman tasks uncomplete_task:*)",
+      "Bash(akalongman tasks undelete_task:*)"
     ],
     "deny": [
       "Bash(longibot auth login:*)",
-      "Bash(longibot login:*)"
+      "Bash(longibot login:*)",
+      "Bash(akalongman*auth*login*)",
+      "Bash(akalongman*auth*logout*)",
+      "Bash(akalongman*auth*setup*)"
     ],
     "ask": [
       "Bash(sdp login:*)",
@@ -142,7 +160,13 @@
       "mcp__*__slack_complete_file_upload",
       "mcp__*__slack_create_*",
       "mcp__*__slack_update_*",
-      "mcp__*__slack_add_*"
+      "mcp__*__slack_add_*",
+      "Bash(akalongman*calendar*create_event*)",
+      "Bash(akalongman*calendar*update_event*)",
+      "Bash(akalongman*calendar*delete_event*)",
+      "Bash(akalongman*calendar*respond_to_event*)",
+      "Bash(akalongman*tasks* delete_task*)",
+      "Bash(akalongman*tasks*update_task*)"
     ],
     "defaultMode": "auto",
     "additionalDirectories": [
