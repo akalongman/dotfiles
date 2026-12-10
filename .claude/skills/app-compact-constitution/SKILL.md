@@ -29,7 +29,7 @@ Loads on demand (extraction targets that do save context):
 
 Block-level HTML comments are stripped before injection, so maintainer notes in `<!-- -->` cost nothing.
 
-Size guidance: under 200 lines per file. Basis: https://code.claude.com/docs/en/memory, section "Write effective instructions" (size, structure, specificity, consistency). Fetch that page at the start of every audit; it is cheap, and the numbers move.
+Size guidance: under 200 lines per file. Basis: https://code.claude.com/docs/en/memory, section "Write effective instructions" (size, structure, specificity, consistency). Fetch that page at the start of every audit; it is cheap, and the numbers move. Lines measure prose, and a table grows inside its cells, so project mode adds two house limits, not documented ones: the hand-written text outside the Dictionary under about 3,000 words, and each Dictionary rule column under about 40 words.
 
 ## Target shape
 
@@ -63,8 +63,8 @@ Use this mode when the target is the user-level file, `$CLAUDE_CONFIG_DIR/CLAUDE
   cfg="$(readlink -f "${CLAUDE_CONFIG_DIR:-$HOME/.claude}")"; f="$cfg/CLAUDE.md"
   echo "$f: $(wc -l < "$f") lines, $(wc -w < "$f") words"
   for r in "$cfg"/rules/*.md; do [ -f "$r" ] && printf '%-48s %-13s %5s words\n' "$r" "$(command grep -q '^paths:' "$r" && echo path-scoped || echo always-loaded)" "$(wc -w < "$r")"; done
-  awk '/^- / && NF > 60 { printf "%4d words  L%d  %s...\n", NF, NR, substr($0, 3, 60) }' "$f"
-  awk '/^## /{ if (h) printf "%5d words  %s\n", w, h; h=$0; w=0; next } { w+=NF } END { printf "%5d words  %s\n", w, h }' "$f"
+  awk '/^- / && NF > 60 { printf "%4d words  L%d  %s...\n", NF, NR, substr($(0), 3, 60) }' "$f"
+  awk '/^## /{ if (h) printf "%5d words  %s\n", w, h; h=$(0); w=0; next } { w+=NF } END { printf "%5d words  %s\n", w, h }' "$f"
   ```
 
 - **Target shape** for the global file, headings in this order:
@@ -75,7 +75,7 @@ Use this mode when the target is the user-level file, `$CLAUDE_CONFIG_DIR/CLAUDE
   5. `## Workflows`: cross-cutting procedures that must stay global (self-improvement, memory versus constitution, parking lot), each in a few lines.
 - **On-demand homes.** A rule whose first sentence names a language, framework, file type, or tool belongs in the user-level rule with `paths:` for it (A7); a procedure belongs in a user-level skill; a fact about one project belongs in memory. Create a new path-scoped rule file when none fits, and add its Index row. Exception: a rule that fires when a file is created (a new Dockerfile, a new command file) reads no matching file first, so a path-scoped home misses it; keep a one-line pointer under Working agreements and put the detail in the rule.
 - **Incident-derived bullets.** The rule stays in one or two sentences; the incident shrinks to a trailing parenthesis of the date plus a few words, so the growth pattern stays visible.
-- **Rubric adjustments.** A3 is for instructions that differ; an identical copy is A4. A5 means derivable from files under the config directory (commands, scripts, hooks). Phase 2 checks only statements that name a file, command, or tool; behavioural preferences are not listed under "Not checked". Not applicable: rubric B, A6 unless a tool writes the file, the `/doctor` pointer, Phase 5 steps 3 and 4.
+- **Rubric adjustments.** A3 is for instructions that differ; an identical copy is A4. A5 means derivable from files under the config directory (commands, scripts, hooks). Phase 2 checks only statements that name a file, command, or tool; behavioural preferences are not listed under "Not checked". Not applicable: rubric B, A10 (the word limits above stand in for it), A6 unless a tool writes the file, the `/doctor` pointer, Phase 5 steps 3 and 4.
 - **Report and closing check.** Use the Phase 4 template with word counts in place of line counts and the global target shape in "Proposed shape". Resolve Index rows with `cd "$cfg"` and `[ -e "$w" ]`, no OpenSpec branch.
 - **Recommend the routing rule** in the report when the file grew by incident bullets: new rules go to the matching path-scoped file by default, and only cross-cutting agreements stay global. Changing that is the user's decision.
 
@@ -88,11 +88,24 @@ f=CLAUDE.md; [ -f "$f" ] || f=.claude/CLAUDE.md
 [ -f "$f" ] || { echo "no CLAUDE.md here"; exit 0; }
 total=$(wc -l < "$f")
 open=$(command grep -n -m1 -E '^<[a-z-]+-guidelines>|<!-- *(BEGIN|START)' "$f" | cut -d: -f1)
+hand=$(( ${open:-$((total + 1))} - 1 ))
 if [ -n "$open" ]; then
-  echo "$f: $total lines total, $((open - 1)) hand-written, $((total - open + 1)) generated (block starts at line $open)"
+  echo "$f: $total lines total, $hand hand-written, $((total - hand)) generated (block starts at line $open)"
 else
   echo "$f: $total lines, all hand-written"
 fi
+echo "hand-written: $(head -n "$hand" "$f" | wc -w) words, $(head -n "$hand" "$f" | wc -m) characters"
+# Words per section, then every Dictionary row whose rule column is over 40 words, heaviest first.
+head -n "$hand" "$f" | awk '/^## /{ if (h) printf "%6d words  %s\n", w, h; h=$(0); w=0; next } { w+=NF } END { if (h) printf "%6d words  %s\n", w, h }'
+head -n "$hand" "$f" | awk '
+  /^## / { d = ($(0) ~ /^## Dictionary/); hdr = 0; next }
+  d && /^\|/ && !/^\|[-: |]+$/ {
+    if (!hdr) { hdr = 1; next }
+    rows++; rule = $(0); sub(/^\|[^|]*\|[^|]*\|/, "", rule); sub(/\|[ \t]*$/, "", rule)
+    n = split(rule, a, " "); split($(0), c, "|"); gsub(/^ +| +$/, "", c[2])
+    if (n > 40) { over++; printf "%6d words  L%d  %s\n", n, NR, c[2] }
+  }
+  END { if (rows) printf "%6d rows, %d over 40 words\n", rows, over > "/dev/stderr" }' | sort -rn
 cfg="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 for r in .claude/rules/*.md "$cfg"/rules/*.md; do
   [ -f "$r" ] && printf '%s: %s\n' "$r" "$(command grep -q '^paths:' "$r" && echo path-scoped || echo always-loaded)"
@@ -101,13 +114,13 @@ ls .claude/skills .claude/commands 2>/dev/null
 if [ -f openspec/config.yaml ]; then
   echo "OpenSpec: yes"; ls -d openspec/specs/*/ 2>/dev/null
   echo "capability map:"
-  awk 'tolower($0) ~ /capability map/ {f=1; next} f && (/^ *# / || /^[a-z_]+:/) {exit} f && /^ *- [a-z0-9-]+:/ {print}' openspec/config.yaml
+  awk 'tolower($(0)) ~ /capability map/ {f=1; next} f && (/^ *# / || /^[a-z_]+:/) {exit} f && /^ *- [a-z0-9-]+:/ {print}' openspec/config.yaml
 else
   echo "OpenSpec: no"
 fi
 ```
 
-The hand-written count is the number the user controls and the one the 200-line target applies to. Report both counts.
+The hand-written count is the number the user controls and the one the 200-line target applies to. Report both line counts, the hand-written word count, the words per section, and the Dictionary rows over 40 words. A file can meet the line target and still fail on words: one table row is one line however long it is.
 
 ## Phase 2: verify before judging
 
@@ -125,17 +138,21 @@ A false claim outranks a long file: the agent acts on it every session.
 
 Then check the file against its neighbours: project rule files, the user-level `CLAUDE.md` and `rules/`, skills under `.claude/skills/`, OpenSpec specs, and any generated block. Two instructions for one action is a defect even when both are individually correct.
 
+**Rows over the cap: check coverage.** For every Dictionary row Phase 1 lists, heaviest first, split the rule column into its clauses and search the row's Where target for the identifiers and values each clause names. A clause the target states is *covered*; a clause it lacks is *residue*. Finding the identifiers in the target is the test; do not read method bodies. The row's finding (A10) records both lists, because only covered clauses may be cut.
+
+**Hand-written part over about 3,000 words: narrow the check and say so.** The every-claim check does not fit one audit at that size. Check in full the sections and the row headlines that the proposed shape keeps in CLAUDE.md; for clauses that leave, the coverage check above is the whole check. Name under "Not checked" every row the audit did not reach.
+
 ## Phase 3: rubric
 
 Every finding carries one rubric ID (the closest fit), a line range, a severity, a one-sentence problem, and a concrete suggestion naming the destination file.
 
-Severity: `high` = false, or two instructions for one action; `medium` = derivable, duplicated, or extractable; `low` = polish. A stale count is `medium` under A5 unless a decision depends on the number. A generated block is graded on the contradictions it creates, not on its length.
+Severity: `high` = false, or two instructions for one action; `medium` = derivable, duplicated, or extractable; `low` = polish. A stale count is `medium` under A5 unless a decision depends on the number. A generated block is graded on the contradictions it creates, not on its length. Rows over the cap are numbered `A10.1`, `A10.2` and so on, heaviest first, in a table of their own (Phase 4), so a range can be named for apply.
 
 **A. Every project**
 
 | ID | Check | Suggest |
 |---|---|---|
-| A1 | Hand-written part over 200 lines | Name the sections that leave and where each goes. |
+| A1 | Hand-written part over 200 lines, or over about 3,000 words outside the Dictionary | Name the sections that leave and where each goes. |
 | A2 | Claim contradicted by the codebase or by itself | Correct it, or delete it and point at the source of truth. |
 | A3 | Two instructions for one action (inside the file, or versus a rule file, a skill, a spec, or a generated block) | Keep one and say which wins. If the generated block is the odd one out, see A6. |
 | A4 | Verbatim copy of something that already loads (user-level files, always-loaded rules, generated block) | Delete the copy. A copy of a path-scoped rule or a skill is a trade-off, not a pure win: say so. |
@@ -144,6 +161,7 @@ Severity: `high` = false, or two instructions for one action; `medium` = derivab
 | A7 | Always-loaded content that belongs on demand: multi-step procedure, rules for one area of the code, behaviour contract with rationale, narrative history | Procedure: skill. Area rule: `.claude/rules/<topic>.md` with `paths:`. Contract: capability spec (OpenSpec) or a path-scoped rule. History: `git log`; delete. |
 | A8 | Vague rule ("keep files organized") | Rewrite as something verifiable, or delete. |
 | A9 | Same concept under two names, or a heading that disagrees with the body | Pick one. |
+| A10 | Dictionary row whose rule column runs over about 40 words | Trim to the headline. Cut the covered clauses (Phase 2) and list the residue with its destination: the row's Where target, through B3 on an OpenSpec project and a path-scoped rule elsewhere. Residue stays in the row until that destination holds it. |
 
 Known generators for A6:
 
@@ -160,7 +178,7 @@ For any other marker, find the generator in `composer.json` and `package.json` s
 | B1 | Capability table present, with a row for every `openspec/specs/*/` and for every inline rule that has a spec | Add the missing rows. |
 | B2 | Each row is a self-contained one-line rule, not a topic name | Rewrite the row. |
 | B3 | Inline cluster of related rules with rationale, examples, or gotchas | Extract to a spec. Take the capability from the map in `openspec/config.yaml`; a mapped capability with no spec yet is an existing capability, and extracting existing convention into it is a normal propose, apply, archive cycle. Leave one table row behind. |
-| B4 | Inline text that re-derives or contradicts a spec | Delete; the spec is authoritative. |
+| B4 | Inline text that re-derives or contradicts a spec | A contradiction: delete, the spec is authoritative. A re-derivation: delete what the spec is confirmed to state (the Phase 2 coverage check); what it lacks is residue (A10), not a duplicate. |
 | B5 | Spec-driven workflow pointer present | Add it if missing. |
 | B6 | `openspec/config.yaml` restates the constitution (stack, routes, guards, architecture), including inside its summary paragraph | Cut it to the OpenSpec-native minimum: a summary paragraph that names the project and its audiences without restating stack or architecture, the constitution pointer, the capability map, and workflow conventions. A false claim in the config is A2 with the config file as the location. |
 | B7 | Dictionary table missing rows: a spec directory, a mapped capability that CLAUDE.md discusses, or a domain term with no row | Add the row; "no spec yet" is a valid Where. |
@@ -169,12 +187,12 @@ For any other marker, find the generator in `composer.json` and `package.json` s
 
 ## Phase 4: report
 
-Emit to chat, not to a file, unless asked.
+Where the report goes follows the Phase 1 word count. Up to about 3,000 hand-written words: emit to chat, not to a file, unless asked. Above that: write it to a dated file in the project's untracked working-documents directory (the one its CLAUDE.md or `.gitignore` names; ask when there is none), and put the Size line, the verdict, the finding counts by severity and the file's path in chat.
 
 ```markdown
 # CLAUDE.md audit
 
-**Size:** <total> lines (hand-written <n>, generated <n>). OpenSpec: <yes|no>. Target: under 200 hand-written lines.
+**Size:** <total> lines (hand-written <n>, generated <n>), <n> hand-written words. Dictionary: <n> rows, <n> over 40 words. OpenSpec: <yes|no>. Targets: under 200 hand-written lines, under about 3,000 words outside the Dictionary, 40 words per row.
 
 ## Verdict
 One paragraph: is it too long, is anything in it wrong, what is the single highest-impact change.
@@ -184,18 +202,25 @@ One paragraph: is it too long, is anything in it wrong, what is the single highe
 |---|---|---|---|---|
 ordered high, medium, low; end with the IDs that pass
 
+## Rows over the cap
+| ID | Row | Words | Covered clauses | Residue and its destination |
+|---|---|---|---|---|
+one line per A10 row, heaviest first; omit the section when Phase 1 lists none
+
 ## Verified true
-Grouped by section of CLAUDE.md, one line per claim that holds. Mark claims that are true today but will drift (current-state inventories).
+Grouped by section of CLAUDE.md, one line per claim that holds (for a Dictionary row, one line with the count of identifiers checked). Mark claims that are true today but will drift (current-state inventories).
 
 ## Not checked
 Claims you could not settle with a search, one line each.
 
 ## Proposed shape
-The target shape applied to this file: which existing sections map to which slot, which sections leave and where each goes (CLAUDE.md edit, path-scoped rule, skill, OpenSpec change), and the expected hand-written line count.
+The target shape applied to this file: which existing sections map to which slot, which sections leave and where each goes (CLAUDE.md edit, path-scoped rule, skill, OpenSpec change), and the expected hand-written line and word counts.
 
 ## Next step
 Which findings to apply. Nothing is changed until you choose.
 ```
+
+When rows grew clause by clause (a row joins several rules with semicolons, or its clauses each describe one change), recommend in the report that whatever writes rows states the cap: the workflow step that adds a row, plus a lint or conformance check where the project has that kind of gate. Adopting either is the user's decision.
 
 Then stop. Do not edit CLAUDE.md, rule files, specs, or the OpenSpec config until the user names the findings to apply.
 
@@ -203,7 +228,8 @@ Then stop. Do not edit CLAUDE.md, rule files, specs, or the OpenSpec config unti
 
 Input: the finding IDs the user chose. Sort them by destination, because the write rules differ. Findings that land on one destination may be applied as a single rewrite of the affected sections; show one diff per destination. Never touch a generated block.
 
-1. **CLAUDE.md edits** (A2, A3, A4, A5, A8, A9, B1, B2, B5, B7, and A7 deletions of history): edit in place. Corrected facts come from the Phase 2 evidence, not from memory. Rules for the cases that recur:
+1. **CLAUDE.md edits** (A2, A3, A4, A5, A8, A9, A10, B1, B2, B4, B5, B7, and A7 deletions of history): edit in place. Corrected facts come from the Phase 2 evidence, not from memory. Rules for the cases that recur:
+   - A10 and B4 cut covered clauses only. Residue leaves a row through its own extraction (step 2 or 3); for a spec extraction that is the change's own task, at its apply, not this edit.
    - A per-machine file (`.env`, local config) is never quoted as a fact. Point at its committed template (`.env.example`) and say the live file is per machine.
    - A3 where the loser is a generated block: delete the hand-written copy and add one line under `## Project-specific rules` saying the block wins on that topic. A3 between two hand-written places: delete one, write nothing about precedence.
    - A3 outranks a command gotcha: keep the gotcha only if it can be stated without naming a second command for the same action.
@@ -215,11 +241,11 @@ Input: the finding IDs the user chose. Sort them by destination, because the wri
    - Scenarios come from the thresholds and outcomes the prose states. Reading the named class to confirm them is allowed here, unlike Phase 2.
    - The historical note becomes `## Rationale`.
    - A minimal `design.md` when the schema requires one, saying no trade-offs exist.
-   - `tasks.md`: delete the source section, add the dictionary row (rule column under 40 words), validate, hand back for archive.
+   - `tasks.md`: delete the source section (for A10, the row's residue clauses), add the dictionary row (rule column under 40 words), validate, hand back for archive.
    Stop at the propose gate; apply and archive are the user's calls.
 4. **OpenSpec config** (B6): apply the cut described in the rubric.
 
-After the last edit, rerun Phase 1 and report: hand-written line count before, after, and projected after pending spec extractions are applied; findings still open at the propose gate; and every dictionary row checked to resolve, with this loop from the project root:
+After the last edit, rerun Phase 1 and report: hand-written line and word counts and the rows over the cap, before, after, and projected after pending spec extractions are applied; findings still open at the propose gate; and every dictionary row checked to resolve, with this loop from the project root:
 
 ```bash
 command grep -E '^\| [^|]+ \| `[^`]+`' CLAUDE.md | sed -E 's/^\| [^|]+ \| `([^`]+)`.*/\1/' | while read -r w; do
