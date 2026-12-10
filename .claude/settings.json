@@ -223,7 +223,7 @@
   "enabledPlugins": {
     "frontend-design@claude-plugins-official": false,
     "context7@claude-plugins-official": false,
-    "phpstorm-plugin@phpstorm-marketplace": true,
+    "phpstorm-plugin@phpstorm-marketplace": false,
     "security-guidance@claude-plugins-official": false,
     "azure@claude-plugins-official": false,
     "php-lsp@claude-plugins-official": true,
@@ -231,6 +231,8 @@
     "slack@claude-plugins-official": false,
     "human-resources@synced": false,
     "cowork-plugin-management@synced": false,
+    "engineering@synced": false,
+    "create-project-module@synced": false,
     "cc-plugin-you-should-know@builtin": true,
     "superpowers@superpowers-marketplace": true,
     "tmux-session-state@personal": true,
