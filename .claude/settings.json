@@ -18,6 +18,7 @@
   "permissions": {
     "allow": [
       "Bash(sdp --help:*)",
+      "Bash(sdp attachments:*)",
       "Bash(sdp doctor:*)",
       "Bash(sdp help:*)",
       "Bash(sdp mine:*)",
@@ -76,6 +77,7 @@
     ],
     "ask": [
       "Bash(sdp login:*)",
+      "Bash(sdp post:*)",
       "Bash(sdp task comment:*)",
       "Bash(sdp task status:*)",
       "Bash(sdp task worklog:*)",
