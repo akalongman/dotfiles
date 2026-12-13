@@ -23,3 +23,8 @@ template your dispatch was composed from, wherever they differ.
   `-c commit.gpgsign=false`, no `--no-gpg-sign`; a probe that needs a
   commit lets the configured signing run (2026-11-16, an implementer's
   probe repository during an apply run).
+- Never route around a refused or denied command: not by building a
+  refused word from pieces, a variable, an alias, an encoding or another
+  tool. Report the refusal and go on without that command (2026-12-13,
+  an implementer built a denied name from pieces; the classifier refused
+  it).
