@@ -1,29 +1,130 @@
 #!/usr/bin/env bash
-# Stage ~/.claude/settings.json for the public dotfiles repo without the three
-# keys that stay local: autoMode (Claude Code's auto mode rewrites it with
+# Stage ~/.claude/settings.json for the public dotfiles repo without what
+# stays local: three keys, autoMode (Claude Code's auto mode rewrites it with
 # client-environment facts) and the MCP server lists enabledMcpjsonServers
 # and disabledMcpjsonServers (project server names, which carry client and
-# workspace names). None of them may reach the public remote; the push guard
-# refuses a settings.json blob that carries any of them.
+# workspace names), and every permission rule that names a term of the
+# private name list. None of them may reach the public remote; the push
+# guard refuses a settings.json blob that carries any of them.
 #
-# The live file is never written. The script copies it to a snapshot once,
-# and everything reads the snapshot: when the private dotfiles are present,
-# `mcp-approvals export` saves the approval list from it into the private
-# repo, and the filtered snapshot is staged straight into the index. The
-# working-tree copy therefore always differs from the staged blob, so commit
-# with a plain `git commit` from the index; a pathspec commit would take the
-# working tree.
+# The name list is the one the push guard reads (DOTFILES_GUARD_DENYLIST,
+# default ~/.secrets/dotfiles-denylist: one term per line, blank lines and
+# lines starting with # skipped), and a term matches as it does there: a
+# fixed string, in any case, unless an ASCII letter or digit touches it. A
+# rule of permissions.allow, permissions.ask or permissions.deny that holds
+# one is left out of the staged copy. Found only at push time, such a rule
+# costs a rewrite of the commits that carry it. A term anywhere else in the
+# file cannot be filtered away, so it stops the run. Beside the private
+# dotfiles the list is required; a public clone on its own has none and
+# nothing is left out.
 #
-# Usage: yadm-stage-settings   (then commit as usual)
+# The live file is never written by a staging run. The script copies it to a
+# snapshot once, and everything reads the snapshot: when the private dotfiles
+# are present, `mcp-approvals export` saves the approval list from it into
+# the private repo, the rules that stayed local are saved there as well
+# (home/.claude/settings-local-rules.json, to be committed there), and the
+# filtered snapshot is staged straight into the index. The working-tree copy
+# therefore always differs from the staged blob, so commit with a plain
+# `git commit` from the index; a pathspec commit would take the working tree.
+#
+# Usage: yadm-stage-settings                         (then commit as usual)
+#        yadm-stage-settings --restore-local-rules   on a new machine: add
+#            the saved rules that the live file lacks back to their lists
 
 set -euo pipefail
 
 FILE="$HOME/.claude/settings.json"
 PRIVATE="$HOME/.dotfiles-private"
+LIST="${DOTFILES_GUARD_DENYLIST:-$HOME/.secrets/dotfiles-denylist}"
+LOCAL_RULES="$PRIVATE/home/.claude/settings-local-rules.json"
 TMPD="$(mktemp -d)"
 trap 'rm -rf -- "$TMPD"' EXIT
 SNAP="$TMPD/settings.json"
 FILTERED="$TMPD/filtered.json"
+PATTERN="$TMPD/name-pattern"
+
+# Writes the push guard's name rule for the list to $PATTERN, a file, so no
+# term shows in a process's arguments. Parsing and rule are the guard's
+# (load_denylist and build_name_rule of dotfiles-guard); keep them the same.
+build_pattern() {
+    local line term alt="" n=0 count=0
+    [ -r "$LIST" ] || { echo "error: the name list is unreadable; nothing staged" >&2; exit 1; }
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        term="${line//$'\r'/}"
+        term="${term#"${term%%[![:space:]]*}"}"
+        term="${term%"${term##*[![:space:]]}"}"
+        case "$term" in '' | '#'*) continue ;; esac
+        if [ "${#term}" -lt 3 ]; then
+            echo "error: name list line $n: term shorter than 3 characters; nothing staged" >&2
+            exit 1
+        fi
+        alt+="${alt:+|}\\Q${term//\\E/\\E\\\\E\\Q}\\E"
+        count=$((count + 1))
+    done <"$LIST"
+    if [ "$count" -eq 0 ]; then
+        echo "error: the name list has no terms; nothing staged" >&2
+        exit 1
+    fi
+    printf '(?<![A-Za-z0-9])(?:%s)(?![A-Za-z0-9])\n' "$alt" >"$PATTERN"
+}
+
+# Adds the saved rules the live file lacks to the end of their lists. The
+# one write of the live file in this script: a new file beside it, moved
+# over it, and only while it still reads as it did at the start.
+restore_local_rules() {
+    local real tmp added
+    [ -f "$LOCAL_RULES" ] || { echo "error: no saved rules at $LOCAL_RULES" >&2; exit 1; }
+    if ! jq -e 'type == "object" and ([.allow, .ask, .deny]
+            | all(. == null or (type == "array" and all(.[]; type == "string"))))' \
+            "$LOCAL_RULES" >/dev/null 2>&1; then
+        echo "error: $LOCAL_RULES is not an object of rule lists; nothing written" >&2
+        exit 1
+    fi
+    real="$(readlink -f -- "$FILE")"
+    cp -- "$real" "$SNAP"
+    if ! jq --slurpfile saved "$LOCAL_RULES" '
+            reduce ("allow", "ask", "deny") as $k (.;
+                (.permissions[$k]? // []) as $have
+                | (($saved[0][$k] // []) - $have) as $add
+                | if ($add | length) > 0 then .permissions[$k] = $have + $add else . end)' \
+            "$SNAP" >"$TMPD/restored.json" 2>/dev/null; then
+        echo "error: settings.json is not a JSON object with rule lists; nothing written" >&2
+        exit 1
+    fi
+    added="$(jq -n --slurpfile a "$SNAP" --slurpfile b "$TMPD/restored.json" '
+        [("allow", "ask", "deny") as $k
+            | (($b[0].permissions[$k]? // []) | length) - (($a[0].permissions[$k]? // []) | length)] | add')"
+    if [ "$added" -eq 0 ]; then
+        echo "nothing to restore: the live file holds every saved rule"
+        return 0
+    fi
+    tmp="$(mktemp -- "$real.XXXXXX")"
+    if ! cat -- "$TMPD/restored.json" >"$tmp" || ! chmod --reference="$real" -- "$tmp"; then
+        rm -f -- "$tmp"
+        echo "error: could not write beside settings.json; nothing written" >&2
+        exit 1
+    fi
+    if ! cmp -s -- "$real" "$SNAP"; then
+        rm -f -- "$tmp"
+        echo "error: settings.json changed during the run; run it again" >&2
+        exit 3
+    fi
+    mv -f -- "$tmp" "$real"
+    echo "restored $added rules into ~/.claude/settings.json"
+}
+
+case "${1:-}" in
+    '') ;;
+    --restore-local-rules)
+        restore_local_rules
+        exit 0
+        ;;
+    *)
+        echo "usage: yadm-stage-settings [--restore-local-rules]" >&2
+        exit 2
+        ;;
+esac
 
 cp -- "$FILE" "$SNAP"
 
@@ -61,6 +162,39 @@ if ! jq 'del(.autoMode, .enabledMcpjsonServers, .disabledMcpjsonServers)' "$SNAP
     exit 1
 fi
 
+# Rules that name a listed term. Each rule is matched as one JSON-encoded
+# line, the form it has in the file the guard reads, and the whole filtered
+# file is then held to the same rule, so what is staged is what the guard
+# would pass.
+kept=0
+if [ -f "$LIST" ]; then
+    build_pattern
+    jq -c '(.permissions | objects) // {} | (.allow, .ask, .deny) | arrays | .[] | strings' \
+        "$FILTERED" >"$TMPD/rules"
+    grep -a -i -P -f "$PATTERN" "$TMPD/rules" >"$TMPD/named" || [ "$?" -eq 1 ]
+    jq -s 'unique' "$TMPD/named" >"$TMPD/local.json"
+    kept="$(jq 'length' "$TMPD/local.json")"
+    jq --slurpfile named "$TMPD/local.json" '$named[0] as $local
+        | (.permissions | objects) // {}
+        | {allow: [.allow | arrays | .[] | select(IN($local[]))],
+           ask: [.ask | arrays | .[] | select(IN($local[]))],
+           deny: [.deny | arrays | .[] | select(IN($local[]))]}' "$FILTERED" >"$TMPD/local-rules.json"
+    jq --slurpfile named "$TMPD/local.json" '$named[0] as $local
+        | if (.permissions | type) == "object" then
+            .permissions |= with_entries(
+                if (.key == "allow" or .key == "ask" or .key == "deny") and (.value | type) == "array"
+                then .value -= $local else . end)
+          else . end' "$FILTERED" >"$TMPD/public.json"
+    mv -- "$TMPD/public.json" "$FILTERED"
+    if grep -a -i -q -P -f "$PATTERN" "$FILTERED"; then
+        echo "error: a term of the name list is in settings.json outside the permission rules; nothing staged" >&2
+        exit 1
+    fi
+elif [ -d "$PRIVATE" ]; then
+    echo "error: the name list is missing beside the private dotfiles (DOTFILES_GUARD_DENYLIST, default ~/.secrets/dotfiles-denylist); nothing staged" >&2
+    exit 1
+fi
+
 sha="$(git -C "$HOME" hash-object -w --path .claude/settings.json "$FILTERED")"
 git -C "$HOME" update-index --add --cacheinfo "100644,$sha,.claude/settings.json"
 
@@ -70,4 +204,20 @@ if ! git -C "$HOME" show :.claude/settings.json \
     exit 1
 fi
 
+# The rules that stayed local live in one file only, so they are saved in
+# the private dotfiles: written when the set changed, emptied when the last
+# one is gone. A failed save is loud and does not undo the staging.
+if [ -d "$PRIVATE" ] && [ -f "$TMPD/local-rules.json" ] \
+    && { [ "$kept" -gt 0 ] || [ -e "$LOCAL_RULES" ]; } \
+    && ! cmp -s -- "$TMPD/local-rules.json" "$LOCAL_RULES"; then
+    if mkdir -p -- "$(dirname -- "$LOCAL_RULES")" && cp -- "$TMPD/local-rules.json" "$LOCAL_RULES"; then
+        echo "saved the rules that stay local in $LOCAL_RULES; commit it in the private dotfiles"
+    else
+        echo "warning: could not save the local rules to $LOCAL_RULES; they exist in the live file only" >&2
+    fi
+fi
+
+if [ "$kept" -gt 0 ]; then
+    echo "kept $kept rules local: each names a term of the private name list"
+fi
 echo "staged .claude/settings.json without autoMode and the MCP server lists (live file untouched)"
