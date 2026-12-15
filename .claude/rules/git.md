@@ -71,6 +71,10 @@ branch, branch first" behavior.
   `[ "$(git branch --show-current)" = <branch> ] && git add <paths> && git commit -m "<title>" -- <paths>`.
   A branch name printed earlier in the chain is not a gate (2026-11-04, a
   commit landed on a branch another session had switched to 12 s earlier).
+- Run one `git commit` per shell command, its message from a file
+  (`-F <file>`); never chain heredoc-fed commands with `&& \`, which turns
+  the next message's first line into a command (2026-12-15, four commits
+  got broken messages).
 - In a checkout other sessions share, never `git stash` to set work aside,
   since a pop takes the newest stash, which may be another session's; copy
   the files aside instead (2026-11-11, an implementer stashed to show a
