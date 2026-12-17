@@ -92,7 +92,12 @@ the final message.
   another unit consumes changes; nothing new happens on the live machine
   or outside the repository. Ledger it as `Ruling (controller):
   <decision>. Cost if wrong: <what>`, never as `Ruling:`. Any condition
-  failing: `needs-ruling`. A code-to-source mismatch: `needs-ruling`
+  failing: `needs-ruling`. A cannot-verify item whose check needs an
+  outside service, a read included (a forge API, a cloud console, a
+  package index), is ledgered `routed to driver` and left: a unit reaches
+  nothing outside the repository and this machine (2026-12-02, a
+  controller read a forge's CI variables before the owner's go-ahead).
+  A code-to-source mismatch: `needs-ruling`
   without hands-off; with it, ledger `Section N: parked (mismatch: <what>)`
   and return `parked`. A normative line of a spec delta is part of the
   source: neither you nor an implementer adds or changes one. A gap in the
@@ -189,6 +194,14 @@ the final message.
   A child notification saying the child is waiting on its own background
   work is interim, not the child's end: end your turn; the same task id
   notifies again.
+  A detached process you launched (a full test suite, a reseed) is not a
+  child: nothing re-invokes you when it ends, and a watch you arm on it
+  (a Monitor, a background shell) cannot wake you once your turn has
+  ended (2026-11-25, a final phase sat idle three hours after its suite
+  passed). When such a process is all that is left to wait for, stop any
+  watch you armed and return `Status: waiting` with
+  `Child: detached <log path> <what it runs>`; never end the turn in
+  prose. The driver watches the log and resumes you with its outcome.
   A forced hand-back (the harness's `[handback-send-enforce]` message) while a child of yours is still in flight is answered with `Status: waiting` and
   `Child: <id> <role> <report path>`; never `paused`, which is the
   owner's word alone. A pause in force is honoured after the relay, as
@@ -205,7 +218,7 @@ the final message.
   Denied: <tool and command, one per line, only when a permission was denied>
   Question: <one paragraph, only with needs-ruling>
   Point: <one line, only with paused>
-  Child: <id> <role> <report path>, only with waiting
+  Child: <id> <role> <report path>, only with waiting (for a detached process: detached <log path> <what it runs>)
   ```
 
   `failed` means the unit cannot proceed (an implementer died twice, the

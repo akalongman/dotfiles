@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Archive a throwaway copy of an OpenSpec change and validate, strictly, the
+# main specs the archive would produce, before the real archive runs.
+#
+# A change's own `openspec validate <change> --strict` length-checks only its
+# ADDED requirements. A MODIFIED block replaces its main requirement whole
+# and is measured only once the archive writes it into openspec/specs/, so a
+# final phase's specs:lint (which reads the main specs as they still are)
+# passes and the archive then fails strict validation (2026-12-05, a
+# modified requirement reached 560 characters against the 500 limit). This
+# runs the CLI's own archive on a copy of openspec/ in a temporary directory,
+# then the strict validation of every spec there. The repository is never
+# written.
+#
+# The main specs are validated in the same copy before the archive too, and
+# only what the archive adds fails: a (spec, level, message) count that
+# grows, or a spec that passed before and fails after. A repository whose
+# main specs already fail strict validation (long requirements are a
+# WARNING that strict mode fails) would otherwise fail every run whatever
+# the change does (2026-12-05, 76 of 81 specs of one project). Counting per
+# spec, not per message class, still catches a newly overlong requirement
+# inside a spec that already fails. Where the main specs pass today the
+# result is the same as validating the archive's output alone.
+#
+# The copy must resolve to itself. A `store:` line in config.yaml redirects
+# only a config-only openspec/ directory, and a copy that holds the change is
+# a real root, which ignores the declaration (OpenSpec's root-selection.js),
+# so this holds today; the script still checks the root the CLI opens in the
+# copy and refuses anything else before the archive writes.
+#
+# Usage: openspec-dry-archive CHANGE [ROOT]
+#   ROOT is the directory that holds openspec/ (default: the git top level).
+# Exit codes: 2 usage, missing change, or the copy resolves elsewhere;
+# 3 the archive of the copy failed, or a validation printed no result;
+# 4 the archive adds a strict validation issue. On 0 it prints one summary
+# line.
+set -euo pipefail
+[ $# -ge 1 ] && [ $# -le 2 ] || { echo 'usage: openspec-dry-archive CHANGE [ROOT]' >&2; exit 2; }
+change=$1
+root=${2:-$(git rev-parse --show-toplevel)}
+[ -d "$root/openspec/changes/$change" ] || { echo "no change: $root/openspec/changes/$change" >&2; exit 2; }
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cp -a "$root/openspec" "$tmp/"
+cd "$tmp"
+opened=$(openspec list --json </dev/null 2>/dev/null | jq -r '.root.path // empty' || true)
+if [ "$(realpath -m -- "${opened:-/nonexistent}")" != "$(realpath -- "$tmp")" ]; then
+  echo "the copy resolves to '${opened:-no root}', not to itself; nothing archived" >&2
+  exit 2
+fi
+# Outside openspec/, so the archive and the validation never read them.
+openspec validate --specs --strict --json </dev/null >"$tmp/before.json" 2>/dev/null || true
+jq -e '.items | length > 0' "$tmp/before.json" >/dev/null 2>&1 || { echo "strict validation printed no result before the dry archive" >&2; exit 3; }
+if ! out=$(openspec archive "$change" --yes </dev/null 2>&1); then
+  printf '%s\n' "$out" >&2
+  echo "dry archive of $change failed" >&2
+  exit 3
+fi
+openspec validate --specs --strict --json </dev/null >"$tmp/after.json" 2>/dev/null || true
+jq -e '.items | length > 0' "$tmp/after.json" >/dev/null 2>&1 || { echo "strict validation printed no result after the dry archive" >&2; exit 3; }
+counts='[.items[] | .id as $id | .issues[]? | "\($id) | \(.level) | \(.message)"] | group_by(.) | map({key: .[0], value: length}) | from_entries'
+grown=$(jq -n -r --argjson b "$(jq "$counts" "$tmp/before.json")" --argjson a "$(jq "$counts" "$tmp/after.json")" \
+  '$a | to_entries[] | select(.value > ($b[.key] // 0)) | "\(.key): \($b[.key] // 0) -> \(.value)"')
+nowfailing=$(jq -n -r --slurpfile b "$tmp/before.json" --slurpfile a "$tmp/after.json" \
+  '($b[0].items | map(select(.valid)) | map(.id)) as $passed | $a[0].items[] | select((.valid | not) and (.id as $i | $passed | index($i))) | .id')
+f_before=$(jq '[.items[] | select(.valid | not)] | length' "$tmp/before.json")
+f_after=$(jq '[.items[] | select(.valid | not)] | length' "$tmp/after.json")
+if [ -n "$grown" ] || [ -n "$nowfailing" ]; then
+  [ -n "$grown" ] && printf 'issue count grew: %s\n' "$grown" >&2
+  [ -n "$nowfailing" ] && printf 'spec failing that passed before the archive: %s\n' "$nowfailing" >&2
+  echo "the dry archive of $change adds strict validation issues to the main specs" >&2
+  exit 4
+fi
+if [ "$f_after" -eq 0 ]; then
+  echo "dry archive of $change: main specs pass strict validation"
+else
+  echo "dry archive of $change: no new strict issue ($f_before -> $f_after specs failing before and after, no spec's issue count grew)"
+fi
