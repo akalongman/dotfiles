@@ -17,3 +17,7 @@ react
 react-dom
 react-icons
 sharp
+# Language servers for Claude Code's typescript-native-lsp and pyright-lsp plugins. typescript (7 and later) brings its own server, tsc --lsp, and serves a folder that has no TypeScript of its own; typescript-language-server serves a project still on TypeScript 5 or 6, with that project's copy
+typescript-language-server
+typescript
+pyright
