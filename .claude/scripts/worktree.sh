@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Global, project-agnostic git-worktree orchestrator.
 # Reachable as the `worktree` CLI (~/bin/worktree) and as Claude Code
-# WorktreeCreate/WorktreeRemove hooks (~/.claude/settings.json).
+# WorktreeCreate, WorktreeRemove and PermissionRequest hooks
+# (~/.claude/settings.json).
 # Sourcable: defines wt_*/cmd_* functions without executing.
 
 if [ -t 2 ]; then
@@ -384,6 +385,42 @@ cmd_hook_remove() {
     wt_remove "$path"
 }
 
+# PermissionRequest adapter. EnterWorktree confirms before it enters a worktree
+# outside .claude/worktrees/, and no allow rule answers that. This approves the
+# one case this engine owns: a registered worktree directly under the
+# .worktrees/ of the repository the session is in. Every other case prints
+# nothing and exits 0, so the confirmation stays with the person.
+cmd_hook_permission() {
+    local input tool path cwd common main real line
+    input="$(cat)"
+    tool="$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null)"
+    [ "$tool" = "EnterWorktree" ] || return 0
+    path="$(printf '%s' "$input" | jq -r '.tool_input.path // empty' 2>/dev/null)"
+    cwd="$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null)"
+    [ -n "$path" ] && [ -n "$cwd" ] || return 0
+    case "$path" in /*) ;; *) path="$cwd/$path" ;; esac
+
+    # The main checkout of the session's repository: the parent of the git
+    # folder that all its worktrees share. Anything else (a bare repository, a
+    # submodule's folder under .git/modules) is not this engine's layout.
+    common="$(git -C "$cwd" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 0
+    [ "${common##*/}" = ".git" ] || return 0
+    main="$(realpath -e -- "${common%/.git}" 2>/dev/null)" || return 0
+
+    # Compare where the path really leads, so a link under .worktrees/ that
+    # points elsewhere is judged by its target.
+    real="$(realpath -e -- "$path" 2>/dev/null)" || return 0
+    [ "${real%/*}" = "$main/.worktrees" ] || return 0
+
+    while IFS= read -r line; do
+        if [ "$line" = "worktree $real" ]; then
+            printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}'
+            return 0
+        fi
+    done < <(git -C "$main" worktree list --porcelain 2>/dev/null)
+    return 0
+}
+
 # --- Dispatch --------------------------------------------------------------
 
 main() {
@@ -396,6 +433,7 @@ main() {
         doctor)      cmd_doctor "$@" ;;
         hook-create) cmd_hook_create "$@" ;;
         hook-remove) cmd_hook_remove "$@" ;;
+        hook-permission) cmd_hook_permission "$@" ;;
         help|-h|--help) wt_usage ;;
         *) wt_fail "unknown subcommand: $cmd"; wt_usage; return 2 ;;
     esac

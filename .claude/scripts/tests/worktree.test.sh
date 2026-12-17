@@ -2,7 +2,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/assert.sh"
-ENGINE="$HOME/.claude/scripts/worktree.sh"
+ENGINE="${WORKTREE_ENGINE:-$HOME/.claude/scripts/worktree.sh}"
 
 # Task 2: dispatch + sourcing
 out="$(bash "$ENGINE" help 2>&1)"
@@ -91,6 +91,45 @@ hk_path="$(cd "$hk_repo" && printf '{"name":"hooked"}' | cmd_hook_create 2>/dev/
 assert_eq "$hk_path" "$hk_repo/.worktrees/hooked" "hook-create returns path"
 ( cd "$hk_repo" && printf '{"worktree_path":"%s"}' "$hk_path" | cmd_hook_remove ) >/dev/null 2>&1
 assert_nofile "$hk_path" "hook-remove removed worktree"
+
+# PermissionRequest adapter: answers EnterWorktree's confirmation only for a
+# registered worktree directly under the session repository's .worktrees/.
+pm_repo="$(mk_repo)"
+pm_own="$pm_repo/.worktrees/own"
+pm_own2="$pm_repo/.worktrees/own2"
+pm_outside="$TMPROOT/pm-outside"
+git -C "$pm_repo" worktree add -q -b own "$pm_own" >/dev/null 2>&1
+git -C "$pm_repo" worktree add -q -b own2 "$pm_own2" >/dev/null 2>&1
+git -C "$pm_repo" worktree add -q -b outside "$pm_outside" >/dev/null 2>&1
+pm_other="$(mk_repo)"
+pm_foreign="$pm_other/.worktrees/theirs"
+git -C "$pm_other" worktree add -q -b theirs "$pm_foreign" >/dev/null 2>&1
+mkdir -p "$pm_repo/.worktrees/plain-dir" "$pm_own/sub"
+ln -s "$pm_foreign" "$pm_repo/.worktrees/link"
+pm_ask() { # cwd path [tool] -> the hook's stdout
+    jq -n --arg cwd "$1" --arg path "$2" --arg tool "${3:-EnterWorktree}" \
+        '{hook_event_name:"PermissionRequest",cwd:$cwd,tool_name:$tool,tool_input:{path:$path}}' \
+        | cmd_hook_permission 2>/dev/null
+}
+pm_allow='"behavior":"allow"'
+assert_contains "$(pm_ask "$pm_repo" "$pm_own")" "$pm_allow" "permission: own worktree approved"
+assert_contains "$(pm_ask "$pm_repo" ".worktrees/own")" "$pm_allow" "permission: relative path approved"
+assert_contains "$(pm_ask "$pm_own" "$pm_own2")" "$pm_allow" "permission: approved from a sibling worktree"
+assert_contains "$(pm_ask "$pm_repo/.worktrees" "$pm_own")" "$pm_allow" "permission: approved from a subdirectory"
+assert_ok "permission: output is valid JSON" bash -c "source '$ENGINE'; printf '%s' '$(pm_ask "$pm_repo" "$pm_own")' | jq -e '.hookSpecificOutput.hookEventName == \"PermissionRequest\"'"
+assert_eq "$(pm_ask "$pm_repo" "$pm_foreign")" "" "permission: another repository's worktree left to the prompt"
+assert_eq "$(pm_ask "$pm_repo" "$pm_outside")" "" "permission: own worktree outside .worktrees left to the prompt"
+assert_eq "$(pm_ask "$pm_repo" "$pm_own/sub")" "" "permission: directory inside a worktree left to the prompt"
+assert_eq "$(pm_ask "$pm_repo" "$pm_repo/.worktrees/plain-dir")" "" "permission: unregistered directory left to the prompt"
+assert_eq "$(pm_ask "$pm_repo" "$pm_repo/.worktrees/link")" "" "permission: symlink to elsewhere left to the prompt"
+assert_eq "$(pm_ask "$pm_repo" "$pm_repo/.worktrees/missing")" "" "permission: missing path left to the prompt"
+assert_eq "$(pm_ask "$pm_repo" "$pm_repo")" "" "permission: main checkout left to the prompt"
+assert_eq "$(pm_ask "$TMPROOT" "$pm_own")" "" "permission: session outside any repository left to the prompt"
+assert_eq "$(pm_ask "$pm_repo" "$pm_own" Bash)" "" "permission: other tool ignored"
+assert_eq "$(pm_ask "$pm_repo" "")" "" "permission: create by name ignored"
+assert_eq "$(printf 'not json' | cmd_hook_permission 2>/dev/null)" "" "permission: bad payload ignored"
+assert_ok "permission: silent cases exit 0" bash -c "source '$ENGINE'; printf 'not json' | cmd_hook_permission"
+assert_ok "permission: dispatched as hook-permission" bash -c "printf '{}' | bash '$ENGINE' hook-permission"
 
 # Task 10: shim
 assert_file "$HOME/bin/worktree" "shim exists"
