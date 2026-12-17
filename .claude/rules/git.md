@@ -30,6 +30,16 @@ branch, branch first" behavior.
   and do not re-ask on every subsequent commit.
 - Branch creation, switching, and renaming are actions the user initiates. Do
   not perform them silently to "protect" the user.
+- After a branch made for the current work is merged and pushed, remove its
+  worktree and the branch yourself and report it; never hand the owner the
+  command. First confirm that the tree is clean, the branch is in the
+  remote's target branch, the ignored files are archived or disposable, and
+  no other session runs in the folder. If any check fails, say which and ask
+  (2026-12-16, a teardown command was handed over after the merge).
+- A session started inside a worktree removes that worktree as its last act;
+  when more work follows, hand it to a new session started in the main
+  checkout (2026-12-16, a session deleted its own start folder and could not
+  enter the next worktree).
 - In a checkout other sessions share, fast-forward a branch before switching
   to it (`git fetch . origin/<b>:<b>`, which refuses rather than rewinds a
   diverged branch), so the working tree never passes through the branch's
@@ -128,20 +138,32 @@ branch, branch first" behavior.
 ## GitHub and GitLab
 
 - When creating a repository, protect its default branch before the first push.
-- Keep implementation plans out of a public repository: before it goes
-  public, or before a public one's first plan is committed, list the plans
-  directory (`docs/superpowers/plans/`) in `.gitignore` and untrack any
-  committed plan with `git rm -r --cached`, committing from the index; a
-  path-limited commit naming the plans keeps them tracked, since they are
-  still on disk, and reports only the `.gitignore` change. Every other
-  checkout deletes the plans, and their emptied directory, when it pulls
-  the untracking commit; restore them from the commit before it with
-  `git restore --source=<commit>^ -- docs/superpowers/plans/`, which
-  leaves them untracked. Plans stay local working documents, and a doc
-  that cites one names the commit that holds it. Untracking leaves
-  earlier plans in the history, which is public with the repository
-  (2026-11-11, a plugin repository went public with two plans in its
-  history).
+- In a public repository, the design path commits design records (specs)
+  and nothing else. Plans, review records, reports and handoffs are
+  working documents that carry what a session saw (local paths, hostnames,
+  client and people names, pasted output), so they stay untracked. Read
+  visibility from the forge (`gh repo view --json visibility`,
+  `glab repo view`), and treat a repository meant to be published as
+  public from its first commit, since its history is published with it.
+- Before the first plan is written in a public repository, or before a
+  repository goes public, list the project's plans directory in
+  `.gitignore` (`docs/superpowers/plans/` unless the project names
+  another) and untrack any committed plan with `git rm -r --cached`,
+  committing from the index; a path-limited commit naming the plans keeps
+  them tracked, since they are still on disk, and reports only the
+  `.gitignore` change. Every other checkout deletes the plans, and their
+  emptied directory, when it pulls the untracking commit; restore them
+  from the commit before it with
+  `git restore --source=<commit>^ -- <plans directory>`, which leaves
+  them untracked. A doc that cites a plan names the commit that holds it.
+  Untracking leaves earlier plans in the history, which is public with
+  the repository (2026-11-11, a plugin repository went public with two
+  plans in its history).
+- Before committing a spec to a public repository, read it as a stranger
+  would: no credential, internal hostname or address, client or person
+  name, private repository or ticket link, and no detail of a security
+  defect that is not yet fixed and released. Rewrite before the first
+  commit; a later correction leaves the first version in history.
 - A `required_signatures` rule (ruleset or classic protection) blocks merging
   any PR that contains an unsigned commit, squash merges included, and a
   ruleset without a bypass actor leaves no `--admin` route. On a repository
