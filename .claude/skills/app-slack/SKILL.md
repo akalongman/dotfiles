@@ -122,6 +122,7 @@ After finding relevant messages:
 - **Parentheses don't work.** Don't try to group search terms with `()`.
 - **Search is not real-time.** Very recent messages (last few seconds) may not appear in search results. Use `slack_read_channel` for the most recent messages.
 - **Public search proves nothing about private channels.** `slack_search_public` never sees private channels, DMs or group DMs, and a team's working channel is often private. Before concluding a message was not sent, read the channel you expect it in with `slack_read_channel` (`slack_search_channels` with `channel_types=public_channel,private_channel` finds its id), or ask for consent and use `slack_search_public_and_private` (2026-10-17, a question posted in a private project channel was reported as never asked).
+- **A thread does not hold everything its participants send.** A reply that announces files or a follow-up ("I'll post it in this thread") is often followed by a top-level channel message, which `slack_read_thread` never returns. When checking whether something announced in a thread has arrived, also read the channel with `slack_read_channel` from that reply's `ts` onward, and search the sender's messages and files (`from:<@U…>`, `content_types=files`) since then, before saying it has not arrived (2026-11-08, a delivery posted at channel level three minutes after a thread reply was reported as missing, in a work log and in a reply to the sender).
 
 # Part 2: Messaging
 
@@ -139,6 +140,8 @@ The message tools (`slack_send_message`, `slack_send_message_draft`, `slack_sche
 | Link          | `[display text](url)`  |
 | Bulleted list | `- item`               |
 | Numbered list | `1. item`              |
+
+A numbered list is renumbered on send: the converter numbers items by position, not by the numbers you typed. Never put an unnumbered line (such as `7 and 9. Attached.`) inside one, because every later item then shows the wrong number. Give each number its own item, or write the labels as bold text outside list syntax when the numbers must match someone else's (2026-10-27, a numbered reply's answers 8 and 10 rendered as 7 and 8).
 
 Block elements also work. Write them as literal markdown:
 
