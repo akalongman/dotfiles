@@ -171,6 +171,7 @@
       "Bash(*akalongman*tasks*update_task*)"
     ],
     "defaultMode": "auto",
+    "disableBypassPermissionsMode": "disable",
     "additionalDirectories": [
       "~/.claude",
       "~/.claude2",
@@ -245,6 +246,18 @@
             "command": "~/.claude/scripts/worktree.sh hook-remove",
             "timeout": 300,
             "statusMessage": "Running worktree:teardown and removing worktree..."
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "matcher": "EnterWorktree",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/scripts/worktree.sh hook-permission",
+            "timeout": 10
           }
         ]
       }
@@ -348,6 +361,9 @@
       "effortLevel": "high"
     },
     "opus": {
+      "effortLevel": "xhigh"
+    },
+    "claude-mythos-5-2": {
       "effortLevel": "xhigh"
     }
   },

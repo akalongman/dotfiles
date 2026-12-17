@@ -126,10 +126,6 @@ function spec() {
     fi
 }
 
-function claude-yolo() {
-  claude --dangerously-skip-permissions "$@"
-}
-
 function git-prune-local() {
   git fetch -p && git branch -vv | grep ': gone]' | awk '{print $1}' | xargs git branch -D
 }
