@@ -8,8 +8,6 @@
   {
     "context": "Workspace",
     "bindings": {
-      // PhpStorm "Search Everywhere"
-      "shift shift": "file_finder::Toggle",
       // ActivateProjectToolWindow (f4 / shift-ctrl-1)
       "f4": "project_panel::ToggleFocus",
       "shift-ctrl-1": "project_panel::ToggleFocus",
@@ -18,8 +16,14 @@
       // RecentFiles; shadows zed::Quit on purpose, quitting was never ctrl-q
       // muscle memory, recent files was
       "ctrl-q": "tab_switcher::Toggle",
+      // Next tab in tab-bar order, wrapping at the end; the positional
+      // partner of ctrl-q (most recently used) and alt-z (previous buffer).
+      // Fires in terminal tabs too, so alt-q never reaches a terminal program
+      "alt-q": "pane::ActivateNextItem",
       // ManageRecentProjects
       "ctrl-alt-p": "projects::OpenRecent",
+      // ReopenClosedTab; shadows the default file_finder::Toggle on ctrl-e
+      "ctrl-e": "pane::ReopenClosedItem",
       // Back / Forward navigation
       "ctrl-alt-left": "pane::GoBack",
       "ctrl-alt-right": "pane::GoForward",
@@ -41,8 +45,9 @@
       // ToggleFullScreen
       "shift-ctrl-f11": "zed::ToggleFullScreen",
       // ActivateTerminalToolWindow, but as a center tab instead of the bottom
-      // dock (shadows git_panel::ToggleFocus, which lives on alt-up)
-      "shift-ctrl-g": "workspace::NewCenterTerminal",
+      // dock, on GNOME Terminal's new-tab key (shadows the default
+      // pane::ReopenClosedItem, which lives on ctrl-e)
+      "shift-ctrl-t": "workspace::NewCenterTerminal",
       // QuickList.Handy Actions: the task picker is Zed's custom menu.
       // Zed matches produced characters: shift+\ types |, so bind ctrl-|
       "ctrl-|": "task::Spawn"
@@ -88,8 +93,6 @@
       // StringManipulation upper/lower
       "shift-ctrl-u": "editor::ConvertToUpperCase",
       "ctrl-alt-i": "editor::ConvertToLowerCase",
-      // ReopenClosedTab
-      "ctrl-e": "pane::ReopenClosedItem",
       // GoToLastTab: closest Zed concept is flipping to the previous buffer
       "alt-z": "pane::AlternateFile",
       // CloseAllEditors
@@ -112,6 +115,28 @@
       // Sublime base binds shift-ctrl-k to editor::DeleteLine; push wins
       // (deleting lines stays on shift-ctrl-delete)
       "shift-ctrl-k": "git::Push"
+    }
+  },
+  {
+    // File editors only: in the agent panel's message editor (an Editor in
+    // auto_height mode) shift-alt-a stays agent::AllowOnce
+    "context": "Editor && mode == full",
+    "bindings": {
+      // The alt-a pair: a file opened from outside the project has no tree
+      // entry to reveal, so show it in the system file manager. Shadows
+      // the default editor::ToggleBlockComments (still on ctrl-k ctrl-/)
+      "shift-alt-a": "editor::RevealInFileManager"
+    }
+  },
+  {
+    // A tab for a file Zed cannot open (.docx and other binaries) has no
+    // reveal action of its own, so go through the project panel. A file
+    // from outside the project cannot be selected there: the panel then
+    // reveals whatever entry was already selected
+    "context": "InvalidItem",
+    "bindings": {
+      "alt-a": "pane::RevealInProjectPanel",
+      "shift-alt-a": ["workspace::SendKeystrokes", "alt-a ctrl-alt-r"]
     }
   },
   {

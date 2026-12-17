@@ -112,21 +112,15 @@
   "preferred_line_length": 120,
   "wrap_guides": [120],
   "show_whitespaces": "selection",
-  // Zed's own scanner walks gitignored dirs for the panel/finder; this key
-  // REPLACES the defaults, so they are restated. .worktrees copies open as
-  // their own projects, they have no business inside the parent's scan
-  "file_scan_exclusions": [
-    "**/.git",
-    "**/.svn",
-    "**/.hg",
-    "**/.jj",
-    "**/CVS",
-    "**/.DS_Store",
-    "**/Thumbs.db",
-    "**/.classpath",
-    "**/.settings",
-    "**/.worktrees"
-  ],
+  // No "file_scan_exclusions" here on purpose: an exclusion removes a folder
+  // from the project panel too, and .worktrees should stay visible. It is
+  // kept out of the scan, the file finder and project search as a gitignored
+  // folder instead (~/.config/git/ignore): Zed lists it greyed and reads it
+  // only when it is expanded. A project whose only .worktrees rule is that
+  // global one also needs `.worktrees/` in its .git/info/exclude or
+  // .gitignore: Zed roots the global ignore at the innermost repository, so
+  // expanding a worktree copy there would scan it in full (worktree.rs,
+  // Zed 1.30.2). Setting the key again REPLACES the defaults; restate them
   "inlay_hints": {
     "enabled": true
   },
@@ -185,8 +179,9 @@
     "toml": true,
     "dockerfile": true,
     "env": true,
-    // typos-lsp spell checker (code-aware, low false positives)
-    "typos": true,
+    // typos-lsp spell checker: turned off 2026-12-02 and uninstalled from
+    // the Extensions panel. This setting only installs, it never removes
+    "typos": false,
     // Themes under evaluation (2026-10-19); prune once one is chosen
     "tokyo-night": true,
     "catppuccin": true,
@@ -242,6 +237,14 @@
       // exclusion via ~/.config/phpactor/phpactor.json
       "language_servers": ["phpactor", "emmet", "!intelephense", "!phptools", "..."],
       "format_on_save": "off"
+    },
+    // The laravel extension registers laravel-lsp for Shell Script as well.
+    // A lone file opened from outside a project (zed ~/.bashrc) roots its
+    // servers at the parent folder, so the server walked all of $HOME at
+    // 690% CPU (2026-11-14). Dotenv files are the env language (see
+    // "file_types"), so no file in a Laravel project loses the server
+    "Shell Script": {
+      "language_servers": ["!laravel-lsp", "..."]
     },
     "JavaScript": {
       "prettier": {
@@ -318,6 +321,21 @@
 
   // --- LSP tuning ---
   "lsp": {
+    "bash-language-server": {
+      // Background analysis parses the shell files found under the
+      // server's root to feed project-wide symbol search. A lone file
+      // opened from outside a project (zed ~/.bashrc) gets its parent
+      // folder as the root; under $HOME one of the 277 files it picked
+      // hung the parser: one core pinned, 2 GB, every request timing out
+      // (2026-11-14, server 5.8.1). 0 turns the scan off. Open files and
+      // files reached through `source` are still analysed. A project that
+      // wants cross-file symbols can raise it in its .zed/settings.json
+      "settings": {
+        "bashIde": {
+          "backgroundAnalysisMaxFiles": 0
+        }
+      }
+    },
     "intelephense": {
       // Use the standalone install (npm prefix ~/.local/lib/intelephense,
       // linked as ~/bin/intelephense) instead of the copy the php and blade
@@ -365,6 +383,11 @@
 
   // --- AI ---
   "agent": {
+    "commit_message_model": {
+      "provider": "google",
+      "model": "gemini-4-neon",
+      "enable_thinking": false
+    },
     "show_turn_stats": true,
     "play_sound_when_agent_done": "when_hidden",
     "dock": "right",
