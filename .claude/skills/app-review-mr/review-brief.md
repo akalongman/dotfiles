@@ -49,6 +49,7 @@ THREAD <thread id> | <author> | <path>:<line or "no anchor"> | resolved=<bool>
 ### Findings
 1. `path:line` — <problem in one or two sentences>. Fix: <concrete change>.
    Severity: blocker | should-fix | nit
+   Reviewer-visible: yes | no (<what you had to read beyond the diff to find it>)
 (numbered; none if nothing found, say so)
 
 ### Positives
@@ -57,5 +58,7 @@ THREAD <thread id> | <author> | <path>:<line or "no anchor"> | resolved=<bool>
 ### Unverified
 - <anything you could not check without running code or the API>
 ```
+
+Every finding carries a `Reviewer-visible` line. It says whether an automated reviewer that is given only the diff and the few lines around each hunk had the material to establish the defect: `yes` only when the changed lines alone prove it, `no` with what you had to read beyond them (an unchanged file, a line outside every hunk, vendor source, another repository). A defect of absence (a missing test, a document left stale) is `no` whenever ruling out that an unchanged file already covers the case took a read of that file.
 
 A finding's `path:line` is a line on the NEW side of the diff (the caller anchors an inline discussion to it). A finding in a file the MR does not change is still reported, with `(unchanged file)` after the path, so the caller puts it in the MR-level summary note instead.
