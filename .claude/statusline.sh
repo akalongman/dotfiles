@@ -450,4 +450,34 @@ if [ -n "$PC_LINE" ]; then
 fi
 
 #echo -e "${BAR_COLOR}${BAR}${RESET} ${PCT}% | ${YELLOW}${COST_FMT}${RESET} | 🕐 ${DURATION}"
-echo -e "${BAR_COLOR}${BAR}${RESET} ${PCT}%${PC_SEG} |${RL_SEG} 🕐 ${DURATION}"
+# noask: whether this session runs without waiting for its owner. The
+# plugin's terminal command prints one line for the session: "off",
+# "on <generation>[ until <time>]", "expired <time>" or "unreadable <why>",
+# with " handsoff" last when the session may also publish. Off and expired
+# show nothing; an unreadable switch is shown, since sessions treat it as
+# on. The line is data: only the exact forms below are accepted, and the
+# until time is printed by date from its ISO form, so none of the line's own
+# text reaches echo -e. The time stands alone while the end is under a day
+# away and takes its date after that.
+NOASK_SEG=""
+NOASK_BIN="$HOME/.local/bin/noask"
+if [ -n "$SESSION_ID" ] && [ -x "$NOASK_BIN" ]; then
+    NOASK_LINE=$(timeout 1 "$NOASK_BIN" status --session "$SESSION_ID" 2>/dev/null)
+    NOASK_ISO='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}'
+    if [[ $NOASK_LINE =~ ^on\ [0-9]+-[0-9]+-[0-9a-f]{8}(\ until\ ($NOASK_ISO))?(\ handsoff)?$ ]]; then
+        NOASK_WORD="noask" NOASK_COLOR="$YELLOW" NOASK_UNTIL=""
+        [ -n "${BASH_REMATCH[3]}" ] && NOASK_WORD="noask handsoff" NOASK_COLOR="$RED"
+        if [ -n "${BASH_REMATCH[2]}" ]; then
+            read -r NOASK_EPOCH NOASK_WHEN <<< "$(date -d "${BASH_REMATCH[2]}" '+%s %d %b %H:%M' 2>/dev/null)"
+            if [[ $NOASK_EPOCH =~ ^[0-9]+$ ]]; then
+                [ $(( NOASK_EPOCH - $(date +%s) )) -lt 86400 ] && NOASK_WHEN=${NOASK_WHEN##* }
+                NOASK_UNTIL=" until ${NOASK_WHEN}"
+            fi
+        fi
+        NOASK_SEG=" | 🌙 ${NOASK_COLOR}${NOASK_WORD}${RESET}${NOASK_UNTIL}"
+    elif [[ $NOASK_LINE == unreadable\ * ]]; then
+        NOASK_SEG=" | 🌙 ${RED}noask unreadable${RESET}"
+    fi
+fi
+
+echo -e "${BAR_COLOR}${BAR}${RESET} ${PCT}%${PC_SEG} |${RL_SEG} 🕐 ${DURATION}${NOASK_SEG}"
