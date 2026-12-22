@@ -2,12 +2,16 @@
 # Archive a throwaway copy of an OpenSpec change and validate, strictly, the
 # main specs the archive would produce, before the real archive runs.
 #
-# A change's own `openspec validate <change> --strict` length-checks only its
-# ADDED requirements. A MODIFIED block replaces its main requirement whole
-# and is measured only once the archive writes it into openspec/specs/, so a
-# final phase's specs:lint (which reads the main specs as they still are)
-# passes and the archive then fails strict validation (2026-12-05, a
-# modified requirement reached 560 characters against the 500 limit). This
+# Before OpenSpec 2.1.1 a change's own `openspec validate <change> --strict`
+# length-checks only its ADDED requirements. A MODIFIED block replaces its
+# main requirement whole and is measured only once the archive writes it
+# into openspec/specs/, so a final phase's specs:lint (which reads the main
+# specs as they still are) passes and the archive then fails strict
+# validation (2026-12-05, a modified requirement reached 560 characters
+# against the 500 limit). From 2.1.1 the change check warns on a MODIFIED
+# requirement that is over the limit and longer than before, whether it
+# crossed the limit or was already over it; openspec-validate-change leaves
+# that warning out, and this script is what tells the two apart. This
 # runs the CLI's own archive on a copy of openspec/ in a temporary directory,
 # then the strict validation of every spec there. The repository is never
 # written.

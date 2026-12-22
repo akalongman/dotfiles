@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Validate one OpenSpec change strictly, leaving out the one warning the
+# change check cannot judge alone.
+#
+# From OpenSpec 2.1.1 the change check warns when a MODIFIED requirement is
+# over 500 characters and longer than the main spec's text, and strict mode
+# fails on the warning. It does not tell a requirement that crosses the
+# limit from one that was already over it, and in a project whose main specs
+# are mostly long nearly every such warning is of the second kind
+# (2026-12-22, all 19 warnings of two open changes of one project). The
+# shared schema lets an already long requirement grow, so this drops that
+# warning and fails on every other issue. A requirement the change takes
+# past the limit is still caught: openspec-dry-archive, in the final phase,
+# fails when a spec's count of an issue grows. Under an OpenSpec that does
+# not print the warning the result is the bare command's.
+#
+# The warning is recognised by its text, so a reworded one fails the gate
+# again instead of passing unseen.
+#
+# Usage: openspec-validate-change CHANGE [ROOT]
+#   ROOT is the directory the CLI runs in (default: the current one).
+# Exit codes: 0 no issue left; it prints one summary line, after a line for
+# each warning left out. 1 an issue is left; each is printed. 2 usage.
+# 3 the CLI printed no result this script can read, or an invalid one that
+# names no issue.
+set -euo pipefail
+[ $# -ge 1 ] && [ $# -le 2 ] || { echo 'usage: openspec-validate-change CHANGE [ROOT]' >&2; exit 2; }
+change=$1
+if [ $# -eq 2 ]; then cd "$2"; fi
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+openspec validate "$change" --type change --strict --json </dev/null >"$tmp/out.json" 2>"$tmp/err" || true
+
+exempt='.level == "WARNING" and (.message | test("^MODIFIED \".*\": Requirement text is very long \\(>[0-9]+ characters\\)"))'
+if ! jq -e '(.items | length) == 1 and (.items[0].valid | type) == "boolean"' "$tmp/out.json" >/dev/null 2>&1; then
+  cat "$tmp/err" >&2
+  head -n 5 "$tmp/out.json" >&2
+  echo "strict validation of $change printed no readable result" >&2
+  exit 3
+fi
+left=$(jq -r ".items[0].issues[]? | select(($exempt | not) and (.level == \"ERROR\" or .level == \"WARNING\")) | \"\(.level) \(.path): \(.message)\"" "$tmp/out.json")
+dropped=$(jq -r ".items[0].issues[]? | select($exempt) | \"\(.path): \(.message | sub(\": Requirement text is very long.*\$\"; \"\"))\"" "$tmp/out.json")
+if [ -n "$left" ]; then
+  printf '%s\n' "$left" >&2
+  echo "strict validation of $change fails" >&2
+  exit 1
+fi
+if [ "$(jq -r '.items[0].valid' "$tmp/out.json")" = true ]; then
+  echo "change $change: strict validation passes"
+  exit 0
+fi
+if [ -z "$dropped" ]; then
+  echo "strict validation of $change is invalid and names no issue" >&2
+  exit 3
+fi
+printf '%s\n' "$dropped" | sed 's/^/left to the dry archive: /'
+echo "change $change: strict validation passes apart from $(printf '%s\n' "$dropped" | wc -l) length warning(s) on MODIFIED requirements already over the limit or taken past it, which openspec-dry-archive tells apart"

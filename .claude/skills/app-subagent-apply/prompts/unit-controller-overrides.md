@@ -56,8 +56,12 @@ the final message.
   which measured other work.
 - **Gates.** Before the unit's `complete` line: the project's own lint,
   analysis and test commands over the unit's files (OpenSpec:
-  `openspec validate <name> --strict` first); none defined: say so in the
-  ledger. Ledger `Gates: <commands> passed`.
+  `~/.claude/skills/app-subagent-apply/scripts/openspec-validate-change <name>`
+  first, never the bare `openspec validate <name> --strict`, which from
+  OpenSpec 2.1.1 fails on an already long MODIFIED requirement that
+  grew; copy each `left to the dry archive:` line it prints into the
+  unit's follow-ups); none defined: say so in the ledger. Ledger
+  `Gates: <commands> passed`.
 - **Final phase** (brief `final-brief.md`): the gates; the whole-branch
   review over `Run base`..HEAD, never a computed merge base, on `fable`,
   requirements as paths plus the ledger's deferred and parked lines, report
