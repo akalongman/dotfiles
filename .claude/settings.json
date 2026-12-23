@@ -226,6 +226,18 @@
         ]
       }
     ],
+    "StopFailure": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/hooks.sh stop-failure",
+            "async": true
+          }
+        ]
+      }
+    ],
     "WorktreeCreate": [
       {
         "hooks": [
