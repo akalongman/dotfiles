@@ -35,19 +35,23 @@ if [ -e '"$T"'/inhibit-refuse ]; then
 fi
 while [ $# -gt 0 ]; do case $1 in --*) shift ;; *) break ;; esac; done
 "$@" & c=$!
+# Under the marker this number passes to another program, as a reused PID would look.
+if [ -e '"$T"'/inhibit-stranger ]; then echo $$ > '"$T"'/stranger.pid; exec sleep 30; fi
 trap "kill $c 2>/dev/null" TERM
 wait $c'
 # The profile daemon, as far as awake meets it: the active profile is a file,
 # every hold is a file, a set drops all holds, and the end of the last hold
 # falls back to balanced, which is what the real daemon does when no profile
-# was set through it since it started.
+# was set through it since it started. One marker file makes every question
+# to it hang, another hands the launcher's number to another program.
 fake powerprofilesctl powerprofilesctl '
 P='"$T"'/profile; D='"$T"'/profile-holds; H=$D/$$
 mkdir -p "$D"
+if [ "$1" != launch ] && [ -e '"$T"'/pp-hang ]; then exec sleep 30; fi
 case $1 in
     get) cat "$P" ;;
     set) echo "$2" > "$P"; rm -f "$D"/* ;;
-    list-holds) cat "$D"/* 2>/dev/null ;;
+    list-holds) cat "$D"/* 2>/dev/null; : ;; # an empty list is an answer too: the real one exits 0
     launch)
         shift
         while [ $# -gt 0 ]; do
@@ -57,6 +61,7 @@ case $1 in
                 *) break ;;
             esac
         done
+        if [ -e '"$T"'/pp-stranger ]; then echo $$ > '"$T"'/stranger.pid; exec sleep 30; fi
         trap "kill \$c 2>/dev/null" TERM
         "$@" & c=$!
         wait $c; wait $c
@@ -67,14 +72,18 @@ case $1 in
         ;;
 esac'
 # The compositor remembers the panel's power-save mode; logind reports a dock
-# or an external display when the marker file exists.
+# or an external display when the marker file exists. With bus-fail every
+# call that changes something fails, as on a session bus that is gone.
 fake busctl busctl '
+case "$*" in
+    *set-property*|*" call "*|call*) [ ! -e '"$T"'/bus-fail ] || exit 1 ;;
+esac
 case "$*" in
     *get-property*Docked*) if [ -e '"$T"'/docked ]; then echo "b true"; else echo "b false"; fi ;;
     *get-property*PowerSaveMode*) echo "i $(cat '"$T"'/panel 2>/dev/null || echo 0)" ;;
     *set-property*PowerSaveMode*) for a; do last=$a; done; echo "$last" > '"$T"'/panel ;;
 esac'
-fake paplay paplay ''
+fake paplay paplay '[ ! -e '"$T"'/paplay-slow ] || sleep 0.4'
 fake notify-send notify-send ''
 }
 ln -s "$A" "$T/bin/awake"
@@ -83,6 +92,14 @@ cp /bin/bash "$T/claude"
 
 export PATH="$T/bin:$PATH" XDG_RUNTIME_DIR="$T/run" XDG_STATE_HOME="$T/state" AWAKE_ROOT="$T/root"
 export AWAKE_TICK=0.1 AWAKE_SAMPLE_EVERY=1 AWAKE_WATCH=0
+# Each stand-in must be the one a call finds: a real one would take a real
+# lid lock, blank the real panel or sound a real alarm.
+for f in systemd-inhibit powerprofilesctl busctl paplay notify-send; do
+    if [ "$(command -v "$f")" != "$T/bin/$f" ]; then
+        echo "awake.test.sh: $f on PATH is not the stand-in; refusing to run" >&2
+        exit 1
+    fi
+done
 # By path: once finish has removed $T, the trap's call fails instead of reaching a real hold.
 trap '[ -n "$T" ] && "$T/bin/awake" --release all >/dev/null 2>&1; kill $(jobs -p) 2>/dev/null' EXIT
 
@@ -171,7 +188,7 @@ setlid() { printf 'state:      %s\n' "$1" > "$T/root/proc/acpi/button/lid/LID/st
 settemp() { echo "$1" > "$T/root/sys/class/thermal/thermal_zone0/temp"; }
 mkroot() { # a laptop on the charger at 80%, lid open, SEN1 at 56 C
     local r="$T/root"
-    rm -rf "$r" "$T/docked"
+    rm -rf "$r" "$T/docked" "$T/profile-holds" "$T/stranger.pid"
     echo 0 > "$T/panel"
     mkdir -p "$r/proc/acpi/button/lid/LID" "$r/sys/class/power_supply/AC" \
         "$r/sys/class/power_supply/BAT0" "$r/sys/class/hwmon/hwmon0"
@@ -380,6 +397,153 @@ assert_eq "$?" "1" "a lock refused after a while fails the hold"
 assert_eq "$out" "" "and no hold is announced for it"
 assert_eq "$(holds | wc -l)" "0" "a refused lock leaves no hold"
 rm -f "$T/inhibit-refuse" "$T/inhibit-slow"
+
+# --- the smaller findings of the review -------------------------------------
+
+some_holds() { [ -n "$(holds)" ]; }
+unreadable() { rm -f "$T/root/sys/class/thermal/thermal_zone$1/temp"; mkdir "$T/root/sys/class/thermal/thermal_zone$1/temp"; }
+readable() { rmdir "$T/root/sys/class/thermal/thermal_zone$1/temp"; echo "$2" > "$T/root/sys/class/thermal/thermal_zone$1/temp"; }
+
+# A bus that fails: the log says the session is not locked, the hold goes on,
+# and the lock is tried again until it works.
+mkroot; : > "$T/busctl.log"; touch "$T/bus-fail"; sleeper_hold
+setlid closed
+assert_ok "a failed session lock is logged" wait_for 2 grep -qP '\tlid-closed\tthe session lock failed\t' "$log"
+assert_ok "a failed panel call is logged" wait_for 2 grep -qP '\tsample\tthe panel call failed\t' "$log"
+sleep 0.5
+assert_eq "$(events 'sample\tthe panel call failed')" "1" "the failed panel call is logged once"
+assert_eq "$(holds | wc -l)" "1" "a failing bus does not end the hold"
+rm "$T/bus-fail"
+assert_ok "a session lock that failed is tried again" wait_for 2 grep -qP '\tsample\tthe session is locked\t' "$log"
+assert_ok "and the panel goes off once the bus answers" wait_for 2 grep -qx 3 "$T/panel"
+"$A" --release all >/dev/null; kill "$p"
+
+# A release that lands during the alarm does not turn a heat end into a release.
+mkroot; : > "$T/paplay.log"; : > "$T/notify-send.log"; touch "$T/paplay-slow"; sleeper_hold
+settemp 75000
+wait_for 2 grep -qP '\tlimit\t' "$log"
+"$A" --release all >/dev/null
+rm "$T/paplay-slow"
+assert_eq "$(tail -n 1 "$log" | cut -f2,3)" "$(printf 'end\theat')" "a release during the limit sound does not relabel the end"
+assert_eq "$(count alarm-clock-elapsed "$T/paplay.log")" "3" "and the alarm still plays three times"
+assert_contains "$(cat "$T/notify-send.log")" "heat SEN1 75.0" "and the notice is still sent"
+kill "$p"
+
+# A name with a newline in it cannot write lines of its own into the record.
+mkroot
+nl=$'odd\nends=1\nname'
+printf '#!/bin/sh\nexec sleep 30\n' > "$T/bin/$nl"; chmod +x "$T/bin/$nl"
+"$A" -- "$nl" 2>/dev/null & c=$!
+wait_for 3 some_holds
+list=$("$A" --list)
+assert_eq "$(printf '%s\n' "$list" | wc -l)" "1" "a newline in a command's name leaves one list line"
+assert_contains "$list" "until -" "and forges no field of the record"
+"$A" --release all >/dev/null; kill "$c"
+
+# Settings the loop cannot run on are refused by name, before any lock.
+mkroot
+n=$(count handle-lid-switch "$T/inhibit.log")
+assert_contains "$(AWAKE_TICK=2sec "$A" --for 1s 2>&1)" "AWAKE_TICK" "a tick that is no number is refused by name"
+assert_fail "a sample interval of 0 is refused" env AWAKE_SAMPLE_EVERY=0 "$A" --for 1s
+assert_fail "a battery floor that is no number is refused" env AWAKE_BATTERY_FLOOR=10% "$A" --for 1s
+assert_fail "a heat limit that is no number is refused" env AWAKE_LIMIT_C=95C "$A" --for 1s
+assert_fail "a warn level at or above the limit is refused" env AWAKE_WARN_C=80 AWAKE_LIMIT_C=80 "$A" --for 1s
+assert_fail "a duration too long to count is refused" "$A" --for 99999999999999999999d
+wait_for 4 no_holds
+assert_eq "$(count handle-lid-switch "$T/inhibit.log")" "$n" "none of them takes a lock"
+AWAKE_SAMPLE_EVERY=08 AWAKE_BATTERY_FLOOR=08 "$A" --for 1s >/dev/null; id=$(holds); log=$(logof "$id")
+wait_for 4 no_holds
+assert_eq "$(tail -n 1 "$log" | cut -f2,3)" "$(printf 'end\ttime')" "a leading zero is read as decimal and the hold runs to its end"
+
+mkroot; settemp 25000
+export AWAKE_LIMIT_C=40
+sleeper_hold
+settemp 36000
+assert_ok "a limit from the variable alone puts the warn level 5 C below it" wait_for 2 grep -qP '\twarn\tSEN1 36.0\t' "$log"
+unset AWAKE_LIMIT_C
+"$A" --release all >/dev/null; kill "$p"
+
+# A reused process number. One cannot be staged, so the supervisor is handed
+# a start time that is not the target's, which is how reuse looks to it; and
+# each launcher turns into another program under its number, which must then
+# be left alone.
+mkroot; sleep 30 & p=$!
+AWAKE_WATCH=0 setsid "$A" __supervise pid "$p" 0 "process $p" "t.$$" 1 </dev/null >/dev/null 2>&1 &
+sleep 0.5
+assert_ok "a target whose number went to another process ends the hold" wait_for 2 no_holds
+"$A" --release all >/dev/null 2>&1; kill "$p"
+
+mkroot; touch "$T/inhibit-stranger"; sleeper_hold; rm "$T/inhibit-stranger"
+s=$(cat "$T/stranger.pid")
+"$A" --release all >/dev/null
+assert_ok "a program under the lock launcher's old number is left alone" kill -0 "$s"
+kill "$s" "$p"
+
+mkroot; echo performance > "$T/profile"; touch "$T/pp-stranger"; sleeper_hold
+settemp 70000
+wait_for 3 test -s "$T/stranger.pid"; rm "$T/pp-stranger"
+s=$(cat "$T/stranger.pid")
+"$A" --release all >/dev/null
+assert_ok "a program under the profile launcher's old number is left alone" kill -0 "$s"
+kill "$s" "$p"
+
+# Readings that vanish during a hold: the log says which level is blind, and
+# a warn is not cleared by a sensor that stopped answering.
+mkroot; sleeper_hold
+unreadable 0
+assert_ok "an unreadable board sensor is skipped for the hottest and reads NA" wait_for 2 grep -qP '\tSEN2 1\.0\tNA\t1\.0\t' "$log"
+readable 0 70000
+wait_for 2 grep -qP '\twarn\t' "$log"
+unreadable 0; unreadable 1
+assert_ok "board sensors that all stop answering are logged" wait_for 2 grep -qP '\tsample\theat levels blind' "$log"
+sleep 0.4
+assert_eq "$(events warn-clear)" "0" "sensors that stop answering do not clear a warn"
+assert_eq "$(events 'sample\theat levels blind[^\t]*')" "1" "the blindness is logged once"
+readable 0 70000; readable 1 1050
+assert_ok "their return is logged" wait_for 2 grep -qP '\tsample\theat levels back\t' "$log"
+mv "$T/root/sys/class/power_supply/AC/online" "$T/ac-online"
+assert_ok "a charger state that cannot be read is logged" wait_for 2 grep -qP '\tsample\tbattery level blind' "$log"
+mv "$T/ac-online" "$T/root/sys/class/power_supply/AC/online"
+assert_ok "its return is logged" wait_for 2 grep -qP '\tsample\tbattery level back\t' "$log"
+"$A" --release all >/dev/null; kill "$p"
+
+# claude-awake: one hold per session, as the script it replaces had it.
+mkroot; sleep 30 & p=$!
+claude-awake "$p" >/dev/null 2>&1
+out=$(claude-awake "$p" 2>/dev/null)
+assert_eq "$?" "0" "claude-awake for a session already held succeeds"
+assert_contains "$out" "already held" "and says so"
+assert_eq "$(holds | wc -l)" "1" "and stacks no second hold"
+"$A" --pid "$p" >/dev/null
+assert_eq "$(holds | wc -l)" "2" "awake itself still stacks holds"
+"$A" --release all >/dev/null; kill "$p"
+
+# The command form: a failure of awake itself is told apart from the command's.
+"$A" --for 1h -- true 2>/dev/null
+assert_eq "$?" "125" "a refused command form exits 125"
+touch "$T/inhibit-refuse"
+"$A" -- touch "$T/ran" 2>/dev/null
+assert_eq "$?" "125" "a command form without its lock exits 125"
+assert_nofile "$T/ran" "and does not run the command"
+rm -f "$T/inhibit-refuse"
+
+# The lock's launcher dies: the hold ends and says why.
+mkroot; sleeper_hold
+kill "$(pgrep -f "systemd-inhibit .*--who=awake $id ")"
+assert_ok "a lost lock ends the hold" wait_for 2 no_holds
+assert_eq "$(tail -n 1 "$log" | cut -f2,3)" "$(printf 'end\tlock-lost')" "and the log names the reason"
+kill "$p"
+
+# A profile daemon that hangs costs seconds, not minutes, at the warn and at the end.
+mkroot; echo performance > "$T/profile"; sleeper_hold
+touch "$T/pp-hang"
+settemp 70000
+wait_for 2 grep -qP '\twarn\t' "$log"
+settemp 75000
+assert_ok "a hung profile daemon delays the end of the hold by seconds only" wait_for 20 no_holds
+assert_eq "$(tail -n 1 "$log" | cut -f2,3)" "$(printf 'end\theat')" "and the hold still ends on the heat"
+assert_ok "and the log says the daemon did not answer" grep -qP '\tsample\tthe profile daemon did not answer\t' "$log"
+rm -f "$T/pp-hang"; kill "$p"
 
 "$A" --release all >/dev/null 2>&1
 finish

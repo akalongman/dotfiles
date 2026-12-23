@@ -10,13 +10,15 @@
 # Usage:
 #   awake [--for DURATION]              hold for a time (default 4h)
 #   awake --pid PID [--for DURATION]    hold until PID exits or the time passes
-#   awake -- COMMAND [ARG...]           hold while COMMAND runs
+#   awake -- COMMAND [ARG...]           hold while COMMAND runs; its exit
+#                                       status, or 125 when awake cannot hold
 #   awake --list                        show the holds
 #   awake --release ID...|all           end holds early
 #
 # DURATION is a number with an optional s, m, h or d (30m, 4h). 0 means no
 # cap and needs a PID. Under the name claude-awake a bare PID is a Claude
-# Code session to hold for, and no PID means the nearest `claude` ancestor.
+# Code session to hold for, no PID means the nearest `claude` ancestor, and a
+# session gets one hold only.
 set -u
 
 NAME=${0##*/}
@@ -36,8 +38,9 @@ RUN_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/awake
 LOCK_PID=''
 HOLD_ID=''
 WHY_NOT=''
+DIE_STATUS=1 # 125 in the command form, as timeout and env have it
 
-die() { echo "$NAME: $*" >&2; exit 1; }
+die() { echo "$NAME: $*" >&2; exit "$DIE_STATUS"; }
 
 usage() {
     awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"
@@ -46,7 +49,7 @@ usage() {
 
 parse_duration() { # prints the seconds in 90, 90s, 2m, 4h, 1d or 0
     local n
-    [[ $1 =~ ^([0-9]+)([smhd]?)$ ]] || return 1
+    [[ $1 =~ ^([0-9]{1,9})([smhd]?)$ ]] || return 1 # nine digits: the cap in milliseconds must fit
     n=$((10#${BASH_REMATCH[1]}))
     case ${BASH_REMATCH[2]} in
         m) n=$((n * 60)) ;;
@@ -54,6 +57,23 @@ parse_duration() { # prints the seconds in 90, 90s, 2m, 4h, 1d or 0
         d) n=$((n * 86400)) ;;
     esac
     printf '%d' "$n"
+}
+
+config_check() { # refuses settings the loop cannot run on, and reads a leading zero as decimal
+    local v
+    { [[ $TICK =~ ^[0-9]+(\.[0-9]+)?$ ]] && [[ $TICK =~ [1-9] ]]; } ||
+        die "AWAKE_TICK must be a number of seconds above 0: $TICK"
+    { [[ $SAMPLE_EVERY =~ ^[0-9]{1,6}$ ]] && [ "$((10#$SAMPLE_EVERY))" -ge 1 ]; } ||
+        die "AWAKE_SAMPLE_EVERY must be a whole number of ticks, 1 or more: $SAMPLE_EVERY"
+    [[ $WARN_REPEAT =~ ^[0-9]+(\.[0-9]+)?$ ]] ||
+        die "AWAKE_WARN_REPEAT must be a number of seconds: $WARN_REPEAT"
+    { [[ $BATTERY_FLOOR =~ ^[0-9]{1,3}$ ]] && [ "$((10#$BATTERY_FLOOR))" -le 100 ]; } ||
+        die "AWAKE_BATTERY_FLOOR must be a percentage from 0 to 100: $BATTERY_FLOOR"
+    for v in AWAKE_WARN_C AWAKE_LIMIT_C; do
+        [ -z "${!v:-}" ] || [[ ${!v} =~ ^[0-9]{1,3}$ ]] || die "$v must be whole degrees Celsius: ${!v}"
+    done
+    SAMPLE_EVERY=$((10#$SAMPLE_EVERY))
+    BATTERY_FLOOR=$((10#$BATTERY_FLOOR))
 }
 
 # --- hold records ----------------------------------------------------------
@@ -67,6 +87,20 @@ alive() { # id: a supervisor of ours still runs under that PID
     [ -r "/proc/$1/cmdline" ] && tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -q ' __supervise '
 }
 
+ours() { # pid text: that PID still runs a command line with the text in it, so it is no stranger under a reused number
+    [ -r "/proc/$1/cmdline" ] && tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -qF -- "$2"
+}
+
+PROC_START=''
+proc_start() { # pid: sets PROC_START to the process's start time, which tells it from a later one with its number
+    local s f
+    PROC_START=''
+    { IFS= read -r s < "/proc/$1/stat"; } 2>/dev/null || return 1
+    read -r -a f <<< "${s##*) }" # past the name, which may hold spaces
+    PROC_START=${f[19]:-}
+    [ -n "$PROC_START" ]
+}
+
 live_ids() { # prints the ids of the live holds and drops the records of dead ones
     local f id
     for f in "$RUN_DIR"/*.hold; do
@@ -74,6 +108,18 @@ live_ids() { # prints the ids of the live holds and drops the records of dead on
         id=${f##*/}; id=${id%.hold}
         if alive "$id"; then echo "$id"; else rm -f "$f"; fi
     done
+}
+
+hold_for() { # pid: prints the id of a live hold on that process
+    local id f
+    for id in $(live_ids); do
+        f=$(record "$id")
+        if [ "$(field "$f" kind)" = pid ] && [ "$(field "$f" target)" = "$1" ]; then
+            printf '%s' "$id"
+            return 0
+        fi
+    done
+    return 1
 }
 
 claude_ancestor() { # prints the nearest ancestor whose comm is claude
@@ -219,7 +265,9 @@ levels_init() {
         done
     done
     if [ "$hot" -gt 0 ]; then LIMIT_MC=$hot WARN_MC=$((hot - 5000)); fi
-    if [[ ${AWAKE_LIMIT_C:-} =~ ^[0-9]+$ ]]; then LIMIT_MC=$((10#$AWAKE_LIMIT_C * 1000)); fi
+    if [[ ${AWAKE_LIMIT_C:-} =~ ^[0-9]+$ ]]; then
+        LIMIT_MC=$((10#$AWAKE_LIMIT_C * 1000)) WARN_MC=$((10#$AWAKE_LIMIT_C * 1000 - 5000))
+    fi
     if [[ ${AWAKE_WARN_C:-} =~ ^[0-9]+$ ]]; then WARN_MC=$((10#$AWAKE_WARN_C * 1000)); fi
     [ "$LIMIT_MC" -gt 0 ] || return 0
     [ "$WARN_MC" -gt 0 ] || WARN_MC=$((LIMIT_MC - 5000))
@@ -246,7 +294,23 @@ limit_sound() { # in the foreground: it finishes before the lock is dropped
     for _ in 1 2 3; do timeout 10 paplay "$SOUND_LIMIT" >/dev/null 2>&1; done
 }
 
-profile_holds() { timeout 5 powerprofilesctl list-holds 2>/dev/null; }
+PP_OUT='' PP_HUNG=0
+pp() { # args: one question to the profile daemon, its answer in PP_OUT. After one that hangs, none is asked until the next step.
+    local rc
+    PP_OUT=''
+    [ "$PP_HUNG" = 0 ] || return 1
+    PP_OUT=$(timeout 5 powerprofilesctl "$@" 2>/dev/null)
+    rc=$?
+    if [ "$rc" = 124 ]; then
+        PP_HUNG=1
+        log_event sample "the profile daemon did not answer"
+    fi
+    return "$rc"
+}
+
+profile_held() { pp list-holds && grep -qF -- "$PROFILE_REASON" <<< "$PP_OUT"; } # by this hold
+
+profile_held_any() { pp list-holds && grep -qE -- "$PROFILE_ANY" <<< "$PP_OUT"; } # by any hold of awake
 
 profile_lock() { exec 9> "$RUN_DIR/profile.lock" && flock -w 10 9; }
 
@@ -258,16 +322,19 @@ profile_unlock() {
 profile_take() { # the power-saver profile, once per hold. The daemon drops it when the holder ends.
     [ -z "$PROFILE_PID" ] || return 0
     command -v powerprofilesctl >/dev/null || return 0
+    PP_HUNG=0
     profile_lock
     # No hold of ours with the daemon: the active profile is the one to return to.
-    if ! profile_holds | grep -qE "$PROFILE_ANY"; then
-        timeout 5 powerprofilesctl get > "$RUN_DIR/profile-before" 2>/dev/null
+    if ! profile_held_any && [ "$PP_HUNG" = 0 ]; then
+        rm -f "$RUN_DIR/profile-before"
+        pp get && printf '%s\n' "$PP_OUT" > "$RUN_DIR/profile-before"
     fi
     setsid powerprofilesctl launch --profile power-saver --reason "$PROFILE_REASON" \
         tail --pid="$$" -f /dev/null </dev/null >/dev/null 2>&1 9>&- &
     PROFILE_PID=$!
     for _ in $(seq 20); do
-        profile_holds | grep -qF "$PROFILE_REASON" && break
+        profile_held && break
+        [ "$PP_HUNG" = 0 ] || break
         [ -d "/proc/$PROFILE_PID" ] || break
         sleep 0.1
     done
@@ -275,20 +342,22 @@ profile_take() { # the power-saver profile, once per hold. The daemon drops it w
 }
 
 profile_drop() {
-    local ours=0 before
+    local held=0 before
     [ -n "$PROFILE_PID" ] || return 0
+    PP_HUNG=0
     profile_lock
     # A profile the owner picks during the hold makes the daemon drop every
     # hold: then the choice stands and nothing is restored.
-    profile_holds | grep -qF "$PROFILE_REASON" && ours=1
-    kill -- "-$PROFILE_PID" 2>/dev/null
+    profile_held && held=1
+    ours "$PROFILE_PID" "$PROFILE_REASON" && kill -- "-$PROFILE_PID" 2>/dev/null
     PROFILE_PID=''
     for _ in $(seq 20); do
-        profile_holds | grep -qF "$PROFILE_REASON" || break
+        profile_held || break
         sleep 0.1
     done
-    # Another hold of ours still has the profile: it restores when it ends.
-    if profile_holds | grep -qE "$PROFILE_ANY"; then
+    # A daemon that does not answer is left alone. Another hold of ours that
+    # still has the profile restores when it ends.
+    if [ "$PP_HUNG" = 1 ] || profile_held_any; then
         profile_unlock
         return 0
     fi
@@ -298,16 +367,32 @@ profile_drop() {
     # it, balanced when none was since it started, and not to the one that
     # was active (power-profiles-daemon 0.30, release_profile_hold). A set
     # drops every hold, so none is made while another program holds one.
-    if [ "$ours" = 1 ] && [ "$before" != NA ] && [ -z "$(profile_holds)" ] &&
-        [ "$(timeout 5 powerprofilesctl get 2>/dev/null)" != "$before" ]; then
-        timeout 5 powerprofilesctl set "$before" >/dev/null 2>&1
+    if [ "$held" = 1 ] && [ "$before" != NA ] && pp list-holds && [ -z "$PP_OUT" ] &&
+        pp get && [ "$PP_OUT" != "$before" ]; then
+        pp set "$before"
     fi
     profile_unlock
+}
+
+HEAT_BLIND=0 BAT_BLIND=0
+blind_step() { # after a sample: says once that a level lost its readings, and once that they are back
+    local heat=0 bat=0
+    [ "$LEVELS" = on ] && [ -z "$HOT_NAME" ] && heat=1
+    [ "$AC" = 1 ] || { [ "$AC" = 0 ] && [[ $BAT_PCT =~ ^[0-9]+$ ]]; } || bat=1
+    if [ "$heat" != "$HEAT_BLIND" ]; then
+        HEAT_BLIND=$heat
+        if [ "$heat" = 1 ]; then log_event sample "heat levels blind: no board sensor can be read"; else log_event sample "heat levels back"; fi
+    fi
+    if [ "$bat" != "$BAT_BLIND" ]; then
+        BAT_BLIND=$bat
+        if [ "$bat" = 1 ]; then log_event sample "battery level blind: the charger or the charge cannot be read"; else log_event sample "battery level back"; fi
+    fi
 }
 
 warn_step() { # after a sample that is under the limit
     local every
     [ "$LEVELS" = on ] || return 0
+    [ -n "$HOT_NAME" ] || return 0 # no reading is no reason to clear a warn
     now_ms
     if [ "$HEAT" = ok ] && [ "$HOT_MC" -ge "$WARN_MC" ]; then
         HEAT=warn WARN_AT=$NOW_MS
@@ -338,12 +423,19 @@ notice() { # reason: left on screen for the owner who opens the lid
 # behind: the session is locked as a suspend would have locked it, and the
 # panel is switched off through the compositor until the lid opens again.
 
-LAST_LID=open SCREEN_OFF=0 SCREEN_WANT_OFF=0 SCREEN_FAILED=0
+LAST_LID=open SCREEN_OFF=0 SCREEN_WANT_OFF=0 SCREEN_FAILED=0 LOCK_OWED=0
 MUTTER=(org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig)
 
 session_lock() {
     timeout 5 busctl --user call org.gnome.ScreenSaver /org/gnome/ScreenSaver \
         org.gnome.ScreenSaver Lock >/dev/null 2>&1
+}
+
+session_retry() { # after a sample: a lock that failed at the closing is tried again
+    [ "$LOCK_OWED" = 1 ] && [ "$LID" = closed ] || return 0
+    session_lock || return 0
+    LOCK_OWED=0
+    log_event sample "the session is locked"
 }
 
 screen_set() { # off|on: the compositor's power-save mode, 3 off and 0 on
@@ -384,6 +476,7 @@ screen_end() { # at the end of a hold: on again, unless the lid is closed and an
 }
 
 lid_step() { # every tick: acts on a change of the lid
+    local detail=''
     lid_read
     [ "$LID" != "$LAST_LID" ] || return 0
     case $LID in
@@ -392,12 +485,13 @@ lid_step() { # every tick: acts on a change of the lid
                 log_event lid-closed "docked: no lock, panel left alone"
             else
                 SCREEN_WANT_OFF=1
-                session_lock
+                session_lock || { LOCK_OWED=1; detail="the session lock failed"; }
                 screen_set off
-                log_event lid-closed
+                log_event lid-closed "$detail"
             fi
             ;;
         open)
+            LOCK_OWED=0
             if [ "$SCREEN_WANT_OFF" = 1 ] || [ "$SCREEN_OFF" = 1 ]; then
                 SCREEN_WANT_OFF=0
                 screen_set on
@@ -439,12 +533,16 @@ on_sample() {
     sample_read
     if [ "$HOT_MC" -gt "$PEAK_MC" ]; then PEAK_MC=$HOT_MC PEAK_NAME=$HOT_NAME; fi
     if ! reason=$(levels_check); then
+        # From here a release changes nothing: the end keeps its reason, its alarm and its notice.
+        trap : TERM INT HUP
         log_event limit "$reason"
         limit_sound
         hold_end "${reason%% *}" "$reason"
     fi
+    blind_step
     warn_step
     screen_keep_off
+    session_retry
     log_event sample
 }
 
@@ -475,26 +573,37 @@ lock_wait() { # succeeds once logind has granted the lock: only then does the la
 }
 
 lock_drop() {
-    [ -n "$LOCK_PID" ] && kill -- "-$LOCK_PID" 2>/dev/null
+    [ -n "$LOCK_PID" ] && ours "$LOCK_PID" "--who=awake $$ " && kill -- "-$LOCK_PID" 2>/dev/null
     LOCK_PID=''
 }
 
 hold_end() { # reason [detail]: the only way a hold ends
-    trap '' TERM INT HUP
+    # A handler that does nothing, not an ignored signal: a child would
+    # inherit that, and no `timeout` below could end one that hangs.
+    trap : TERM INT HUP
     on_end "$1" "${2:-}"
     lock_drop
     rm -f "$(record $$)"
     exit 0
 }
 
-supervise() { # kind target seconds label token
-    local kind=$1 target=$2 secs=$3 label=$4 token=$5 tick=0 ends=0 ends_ms=0
+target_runs() { # target start: the process the hold was made for still runs under that number
+    [ "$1" = - ] && return 0
+    proc_start "$1" && [ "$PROC_START" = "$2" ]
+}
+
+supervise() { # kind target seconds label token start
+    # The label is free text (a command or a process name): no control
+    # character of it may reach the record, where a newline would start a field.
+    local kind=$1 target=$2 secs=$3 label=${4//[[:cntrl:]]/ } token=$5 tstart=${6:-} tick=0 ends=0 ends_ms=0
     trap 'hold_end released' TERM INT HUP
     lock_take "$label"
     # A refused lock (no polkit grant, no logind) leaves no record, only its
     # reason for the front end.
     if ! lock_wait; then
-        { grep -m 1 . "$RUN_DIR/$$.lockerr" 2>/dev/null || echo "no answer from logind"; } > "$RUN_DIR/$token.fail"
+        # Written aside and moved into place: the front end must never read the file before the reason is in it.
+        { grep -m 1 . "$RUN_DIR/$$.lockerr" 2>/dev/null || echo "no answer from logind"; } > "$RUN_DIR/$token.fail.tmp"
+        mv "$RUN_DIR/$token.fail.tmp" "$RUN_DIR/$token.fail"
         lock_drop
         rm -f "$RUN_DIR/$$.lockerr"
         exit 1
@@ -519,7 +628,7 @@ supervise() { # kind target seconds label token
     while :; do
         now_ms
         [ "$ends_ms" -gt 0 ] && [ "$NOW_MS" -ge "$ends_ms" ] && hold_end time
-        [ "$target" != - ] && [ ! -d "/proc/$target" ] && hold_end target-exit
+        target_runs "$target" "$tstart" || hold_end target-exit
         [ -d "/proc/$LOCK_PID" ] || hold_end lock-lost
         on_tick
         [ $((tick % SAMPLE_EVERY)) -eq 0 ] && on_sample
@@ -536,7 +645,9 @@ start_hold() { # kind target seconds label: sets HOLD_ID once the supervisor hol
     local token="$$.$RANDOM" f
     WHY_NOT="no answer from the supervisor"
     mkdir -p "$RUN_DIR" || die "cannot create $RUN_DIR"
-    setsid -f "$SELF" __supervise "$1" "$2" "$3" "$4" "$token" </dev/null >/dev/null 2>&1
+    # The target's start time goes along: a later process under its number is not the target.
+    [ "$2" = - ] || proc_start "$2"
+    setsid -f "$SELF" __supervise "$1" "$2" "$3" "$4" "$token" "$PROC_START" </dev/null >/dev/null 2>&1
     for _ in $(seq 300); do
         for f in "$RUN_DIR"/*.hold; do
             if [ -e "$f" ] && [ "$(field "$f" token)" = "$token" ]; then
@@ -567,6 +678,9 @@ precheck() { # refuses a hold that its first sample would end
     hardware_init
     levels_init
     sample_read
+    if [ "$LEVELS" = on ] && [ "$WARN_MC" -ge "$LIMIT_MC" ]; then
+        die "the warn level ($((WARN_MC / 1000)) C) must be below the limit ($((LIMIT_MC / 1000)) C)"
+    fi
     reason=$(levels_check) || die "not starting a hold that would end at once: $reason"
 }
 
@@ -609,6 +723,7 @@ do_release() { # id...|all; under the name claude-awake the numbers are session 
 
 if [ "${1:-}" = __supervise ]; then
     shift
+    config_check
     supervise "$@"
     exit
 fi
@@ -644,6 +759,8 @@ case $mode in
         do_release "${nums[@]}"
         ;;
     hold)
+        [ ${#cmd[@]} -eq 0 ] || DIE_STATUS=125
+        config_check
         if [ ${#cmd[@]} -gt 0 ]; then
             [ -z "$dur" ] || die "--for cannot be used with a command: it would kill the command"
             [ ${#pids[@]} -eq 0 ] || die "--pid cannot be used with a command"
@@ -675,7 +792,9 @@ case $mode in
             if [ "$NAME" = claude-awake ] && [ "$comm" != claude ]; then
                 echo "note: $pid is '$comm', not a claude session; holding anyway" >&2
             fi
-            if start_hold pid "$pid" "$secs" "process $pid ($comm)"; then
+            if [ "$NAME" = claude-awake ] && held=$(hold_for "$pid"); then
+                echo "already held for session $pid (hold $held)"
+            elif start_hold pid "$pid" "$secs" "process $pid ($comm)"; then
                 announce "$pid" "$secs" "process $pid"
             else
                 echo "$NAME: failed to take the lid lock for $pid: $WHY_NOT" >&2
