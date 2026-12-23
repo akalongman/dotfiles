@@ -28,6 +28,10 @@ WATCH=${AWAKE_WATCH:-1} # 0: a bare lock, no samples and no log
 ROOT=${AWAKE_ROOT:-}    # prefix of every /sys and /proc hardware read
 STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/awake
 KEEP_LOGS=20
+WARN_REPEAT=${AWAKE_WARN_REPEAT:-30}     # seconds between warn sounds
+BATTERY_FLOOR=${AWAKE_BATTERY_FLOOR:-10} # percent, on battery only
+SOUND_WARN=/usr/share/sounds/freedesktop/stereo/dialog-warning.oga
+SOUND_LIMIT=/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga
 RUN_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/awake
 LOCK_PID=''
 HOLD_ID=''
@@ -56,7 +60,7 @@ parse_duration() { # prints the seconds in 90, 90s, 2m, 4h, 1d or 0
 
 record() { printf '%s/%s.hold' "$RUN_DIR" "$1"; }
 
-field() { sed -n "s/^$2=//p" "$1" | head -n 1; } # file key
+field() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1; } # file key; empty when the hold just ended
 
 alive() { # id: a supervisor of ours still runs under that PID
     [ -r "/proc/$1/cmdline" ] && tr '\0' ' ' < "/proc/$1/cmdline" | grep -q ' __supervise '
@@ -186,6 +190,116 @@ log_event() { # event [detail]: one line from the last sample, synced so it surv
     sync "$LOG"
 }
 
+# --- the watcher: heat and battery levels -----------------------------------
+# The heat levels come from the firmware's own trip points for the board
+# sensors: the limit is their `hot` trip, the warn level 5 C below it, cleared
+# 3 C lower. At a limit the hold ends, and that is all: with the lid closed
+# logind then suspends, with the lid open nothing more happens.
+
+LEVELS=off WARN_MC=0 CLEAR_MC=0 LIMIT_MC=0
+HEAT=ok WARN_AT=0 NOW_MS=0 PEAK_MC=0 PEAK_NAME='' PROFILE_PID='' PROFILE_BEFORE=''
+PROFILE_REASON="awake: board sensor at warn level"
+
+now_ms() { local t=${EPOCHREALTIME/[.,]/}; NOW_MS=$((10#$t / 1000)); }
+
+levels_init() {
+    local i tp v hot=0
+    for i in "${!ZONE_DIRS[@]}"; do
+        [[ ${ZONE_NAMES[$i]} == SEN* ]] || continue
+        for tp in "${ZONE_DIRS[$i]}"/trip_point_*_type; do
+            [ "$(first "$tp")" = hot ] || continue
+            v=$(first "${tp%_type}_temp")
+            [[ $v =~ ^[0-9]+$ ]] || continue
+            if [ "$hot" -eq 0 ] || [ "$v" -lt "$hot" ]; then hot=$v; fi
+        done
+    done
+    if [ "$hot" -gt 0 ]; then LIMIT_MC=$hot WARN_MC=$((hot - 5000)); fi
+    if [[ ${AWAKE_LIMIT_C:-} =~ ^[0-9]+$ ]]; then LIMIT_MC=$((10#$AWAKE_LIMIT_C * 1000)); fi
+    if [[ ${AWAKE_WARN_C:-} =~ ^[0-9]+$ ]]; then WARN_MC=$((10#$AWAKE_WARN_C * 1000)); fi
+    [ "$LIMIT_MC" -gt 0 ] || return 0
+    [ "$WARN_MC" -gt 0 ] || WARN_MC=$((LIMIT_MC - 5000))
+    CLEAR_MC=$((WARN_MC - 3000))
+    LEVELS=on
+}
+
+levels_check() { # after a sample: prints the reason and fails when the hold must end
+    if [ "$LEVELS" = on ] && [ "$HOT_MC" -ge "$LIMIT_MC" ]; then
+        printf 'heat %s' "$(hottest)"
+        return 1
+    fi
+    if [ "$AC" = 0 ] && [[ $BAT_PCT =~ ^[0-9]+$ ]] && [ "$BAT_PCT" -le "$BATTERY_FLOOR" ]; then
+        printf 'battery %s' "$BAT_PCT"
+        return 1
+    fi
+    return 0
+}
+
+# Bounded, so a player without an audio server cannot stall the supervisor.
+warn_sound() { timeout 10 paplay "$SOUND_WARN" >/dev/null 2>&1 & }
+
+limit_sound() { # in the foreground: it finishes before the lock is dropped
+    for _ in 1 2 3; do timeout 10 paplay "$SOUND_LIMIT" >/dev/null 2>&1; done
+}
+
+profile_take() { # the power-saver profile, once per hold. The daemon drops it when the holder ends.
+    [ -z "$PROFILE_PID" ] || return 0
+    command -v powerprofilesctl >/dev/null || return 0
+    PROFILE_BEFORE=$(timeout 5 powerprofilesctl get 2>/dev/null)
+    setsid powerprofilesctl launch --profile power-saver --reason "$PROFILE_REASON" \
+        tail --pid="$$" -f /dev/null </dev/null >/dev/null 2>&1 &
+    PROFILE_PID=$!
+}
+
+profile_held() { timeout 5 powerprofilesctl list-holds 2>/dev/null | grep -qF "$PROFILE_REASON"; }
+
+profile_drop() {
+    local ours=0
+    [ -n "$PROFILE_PID" ] || return 0
+    # A profile the owner picks during the hold makes the daemon drop the hold:
+    # then the choice stands and nothing is restored.
+    profile_held && ours=1
+    kill -- "-$PROFILE_PID" 2>/dev/null
+    PROFILE_PID=''
+    [ "$ours" = 1 ] && [ -n "$PROFILE_BEFORE" ] || return 0
+    for _ in $(seq 20); do
+        profile_held || break
+        sleep 0.1
+    done
+    # At the end of a hold the daemon returns to the profile last set through
+    # it, balanced when none was since it started, and not to the one that
+    # was active (power-profiles-daemon 0.30, release_profile_hold).
+    [ "$(timeout 5 powerprofilesctl get 2>/dev/null)" = "$PROFILE_BEFORE" ] ||
+        timeout 5 powerprofilesctl set "$PROFILE_BEFORE" >/dev/null 2>&1
+}
+
+warn_step() { # after a sample that is under the limit
+    local every
+    [ "$LEVELS" = on ] || return 0
+    now_ms
+    if [ "$HEAT" = ok ] && [ "$HOT_MC" -ge "$WARN_MC" ]; then
+        HEAT=warn WARN_AT=$NOW_MS
+        log_event warn "$(hottest)"
+        profile_take
+        warn_sound
+    elif [ "$HEAT" = warn ] && [ "$HOT_MC" -lt "$CLEAR_MC" ]; then
+        HEAT=ok
+        log_event warn-clear "$(hottest)"
+    elif [ "$HEAT" = warn ]; then
+        every=$(awk -v s="$WARN_REPEAT" 'BEGIN { printf "%d", s * 1000 }')
+        if [ $((NOW_MS - WARN_AT)) -ge "$every" ]; then
+            WARN_AT=$NOW_MS
+            warn_sound
+        fi
+    fi
+}
+
+notice() { # reason: left on screen for the owner who opens the lid
+    local peak=-
+    [ -n "$PEAK_NAME" ] && peak="$PEAK_NAME $(tenths "$PEAK_MC") C"
+    timeout 10 notify-send --urgency=critical "awake ended" \
+        "Reason: $1. Peak board sensor: $peak. Log: $LOG" >/dev/null 2>&1
+}
+
 # --- the supervisor --------------------------------------------------------
 
 watching() { [ "$WATCH" != 0 ]; }
@@ -193,26 +307,38 @@ watching() { [ "$WATCH" != 0 ]; }
 watch_init() { # before the hold's record is written
     watching || return 0
     hardware_init
+    levels_init
     log_open
 }
 
 on_start() {
+    local detail=$HOLD_KIND
     watching || return 0
+    [ "$LEVELS" = on ] || detail+="; heat levels off"
     sample_read
-    log_event start "$HOLD_KIND"
+    log_event start "$detail"
 }
 
 on_tick() { :; }
 
 on_sample() {
+    local reason
     watching || return 0
     sample_read
+    if [ "$HOT_MC" -gt "$PEAK_MC" ]; then PEAK_MC=$HOT_MC PEAK_NAME=$HOT_NAME; fi
+    if ! reason=$(levels_check); then
+        log_event limit "$reason"
+        limit_sound
+        hold_end "${reason%% *}" "$reason"
+    fi
+    warn_step
     log_event sample
 }
 
 on_end() { # reason [detail]
     watching || return 0
-    sample_read
+    profile_drop
+    case $1 in heat | battery) notice "$2" ;; esac
     log_event end "$1"
 }
 
@@ -237,8 +363,7 @@ hold_end() { # reason [detail]: the only way a hold ends
 }
 
 supervise() { # kind target seconds label token
-    local kind=$1 target=$2 secs=$3 label=$4 token=$5 tick=0 ends=0
-    [ "$secs" -gt 0 ] && ends=$((EPOCHSECONDS + secs))
+    local kind=$1 target=$2 secs=$3 label=$4 token=$5 tick=0 ends=0 ends_ms=0
     trap 'hold_end released' TERM INT HUP
     lock_take "$label"
     # A refused lock (no polkit grant, no logind) dies at once: leave no record.
@@ -246,6 +371,13 @@ supervise() { # kind target seconds label token
     [ -d "/proc/$LOCK_PID" ] || exit 1
     HOLD_KIND=$kind
     watch_init
+    # The cap counts from here, in milliseconds: the setup above must not eat
+    # into a short hold, and whole seconds would end a 1s hold up to 1 s early.
+    now_ms
+    if [ "$secs" -gt 0 ]; then
+        ends_ms=$((NOW_MS + secs * 1000))
+        ends=$(((ends_ms + 999) / 1000))
+    fi
     if ! printf 'kind=%s\ntarget=%s\nlabel=%s\nstarted=%s\nends=%s\nlog=%s\ntoken=%s\n' \
         "$kind" "$target" "$label" "$EPOCHSECONDS" "$ends" "$LOG" "$token" > "$(record $$).tmp" ||
         ! mv "$(record $$).tmp" "$(record $$)"; then
@@ -254,7 +386,8 @@ supervise() { # kind target seconds label token
     fi
     on_start
     while :; do
-        [ "$ends" -gt 0 ] && [ "$EPOCHSECONDS" -ge "$ends" ] && hold_end time
+        now_ms
+        [ "$ends_ms" -gt 0 ] && [ "$NOW_MS" -ge "$ends_ms" ] && hold_end time
         [ "$target" != - ] && [ ! -d "/proc/$target" ] && hold_end target-exit
         [ -d "/proc/$LOCK_PID" ] || hold_end lock-lost
         on_tick
@@ -291,12 +424,22 @@ announce() { # target seconds label
     echo "holding the lid lock until $until (hold $HOLD_ID)"
 }
 
+precheck() { # refuses a hold that its first sample would end
+    local reason
+    watching || return 0
+    hardware_init
+    levels_init
+    sample_read
+    reason=$(levels_check) || die "not starting a hold that would end at once: $reason"
+}
+
 do_list() {
     local id f ends found=0
     hardware_init
     zones_read
     for id in $(live_ids); do
         f=$(record "$id")
+        [ -e "$f" ] || continue
         found=1
         ends=$(field "$f" ends)
         if [ "${ends:-0}" -gt 0 ]; then ends=$(printf '%(%H:%M)T' "$ends"); else ends=-; fi
@@ -367,6 +510,7 @@ case $mode in
         if [ ${#cmd[@]} -gt 0 ]; then
             [ -z "$dur" ] || die "--for cannot be used with a command: it would kill the command"
             [ ${#pids[@]} -eq 0 ] || die "--pid cannot be used with a command"
+            precheck
             # The supervisor watches this PID, which the command inherits.
             start_hold command $$ 0 "${cmd[0]}" || die "failed to take the lid lock"
             announce $$ 0 "${cmd[0]}" >&2
@@ -381,6 +525,7 @@ case $mode in
         elif [ ${#nums[@]} -gt 0 ]; then
             die "unexpected argument: ${nums[0]} (a process to hold for goes after --pid)"
         fi
+        precheck
         if [ ${#pids[@]} -eq 0 ]; then
             [ "$secs" -gt 0 ] || die "--for 0 needs --pid or a command: nothing else would end the hold"
             start_hold time - "$secs" "${dur:-$DEFAULT_FOR}" || die "failed to take the lid lock"
