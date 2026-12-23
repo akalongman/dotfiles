@@ -24,6 +24,10 @@ SELF=$(realpath -- "$0" 2>/dev/null) || SELF=$0
 DEFAULT_FOR=4h
 TICK=${AWAKE_TICK:-2}
 SAMPLE_EVERY=${AWAKE_SAMPLE_EVERY:-5}
+WATCH=${AWAKE_WATCH:-1} # 0: a bare lock, no samples and no log
+ROOT=${AWAKE_ROOT:-}    # prefix of every /sys and /proc hardware read
+STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/awake
+KEEP_LOGS=20
 RUN_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/awake
 LOCK_PID=''
 HOLD_ID=''
@@ -77,13 +81,140 @@ claude_ancestor() { # prints the nearest ancestor whose comm is claude
     return 1
 }
 
+# --- the watcher: samples and the log ---------------------------------------
+
+LOG='' HOLD_KIND=''
+ZONE_DIRS=() ZONE_NAMES=() FAN_DIR='' GPU_DEV=''
+LID=NA AC=NA BAT_PCT=NA BAT_W=NA LOAD1=NA HOT_NAME='' HOT_MC=0 ZONE_VALUES='' FAN1=NA FAN2=NA PANEL=NA GPU=NA
+
+first() { # file: prints its first line, NA when it cannot be read
+    local v
+    { IFS= read -r v < "$1"; } 2>/dev/null || { printf 'NA'; return 1; }
+    printf '%s' "$v"
+}
+
+tenths() { printf '%d.%d' $(($1 / 1000)) $((($1 % 1000) / 100)); } # millidegrees as 56.0
+
+hardware_init() { # finds the thermal zones, the fans and the discrete GPU once
+    local d
+    for d in "$ROOT"/sys/class/thermal/thermal_zone*; do
+        [ -r "$d/type" ] || continue
+        ZONE_DIRS+=("$d")
+        ZONE_NAMES+=("$(tr ' ' '_' < "$d/type")")
+    done
+    for d in "$ROOT"/sys/class/hwmon/hwmon*; do
+        [ "$(first "$d/name")" = thinkpad ] && FAN_DIR=$d
+    done
+    for d in "$ROOT"/sys/bus/pci/devices/*; do
+        [ "$(first "$d/vendor")" = 0x10de ] && [ "$(first "$d/class")" = 0x030200 ] && GPU_DEV=$d
+    done
+}
+
+lid_read() {
+    local f
+    LID=NA
+    for f in "$ROOT"/proc/acpi/button/lid/*/state; do
+        { read -r _ LID < "$f"; } 2>/dev/null || LID=NA
+    done
+}
+
+zones_read() { # sets ZONE_VALUES and the hottest board sensor (zones named SEN*)
+    local i v
+    ZONE_VALUES='' HOT_NAME='' HOT_MC=0
+    for i in "${!ZONE_DIRS[@]}"; do
+        v=$(first "${ZONE_DIRS[$i]}/temp")
+        if [[ $v =~ ^[0-9]+$ ]]; then
+            ZONE_VALUES+=$'\t'$(tenths "$v")
+            if [[ ${ZONE_NAMES[$i]} == SEN* ]] && [ "$v" -gt "$HOT_MC" ]; then
+                HOT_MC=$v HOT_NAME=${ZONE_NAMES[$i]}
+            fi
+        else
+            ZONE_VALUES+=$'\tNA'
+        fi
+    done
+}
+
+hottest() { # SEN1 56.0, or - when no board sensor can be read
+    if [ -n "$HOT_NAME" ]; then printf '%s %s' "$HOT_NAME" "$(tenths "$HOT_MC")"; else printf -- '-'; fi
+}
+
+sample_read() {
+    local d v
+    lid_read
+    zones_read
+    AC=NA BAT_PCT=NA BAT_W=NA LOAD1=NA FAN1=NA FAN2=NA PANEL=NA GPU=NA
+    for d in "$ROOT"/sys/class/power_supply/A*/online; do AC=$(first "$d"); done
+    for d in "$ROOT"/sys/class/power_supply/BAT*; do
+        [ -d "$d" ] || continue
+        BAT_PCT=$(first "$d/capacity")
+        v=$(first "$d/power_now")
+        [[ $v =~ ^[0-9]+$ ]] && BAT_W=$(printf '%d.%d' $((v / 1000000)) $(((v % 1000000) / 100000)))
+    done
+    { read -r LOAD1 _ < "$ROOT/proc/loadavg"; } 2>/dev/null || LOAD1=NA
+    if [ -n "$FAN_DIR" ]; then
+        FAN1=$(first "$FAN_DIR/fan1_input")
+        FAN2=$(first "$FAN_DIR/fan2_input")
+    fi
+    # The compositor's power-save mode for the displays: 0 on, 3 off.
+    read -r _ PANEL < <(timeout 5 busctl --user get-property org.gnome.Mutter.DisplayConfig \
+        /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig PowerSaveMode 2>/dev/null)
+    [ -n "$PANEL" ] || PANEL=NA
+    # The GPU's power state only: asking its driver for a temperature would wake it.
+    [ -n "$GPU_DEV" ] && GPU=$(first "$GPU_DEV/power/runtime_status")
+}
+
+log_open() { # starts this hold's log and removes all but the newest KEEP_LOGS
+    local files n
+    mkdir -p "$STATE_DIR" || return 1
+    LOG="$STATE_DIR/$(printf '%(%Y-%m-%d-%H%M)T' -1)-$$.tsv"
+    {
+        printf 'time\tevent\tdetail\tlid\tac\tbat_pct\tbat_w\tload1\thottest'
+        [ ${#ZONE_NAMES[@]} -eq 0 ] || printf '\t%s' "${ZONE_NAMES[@]}"
+        printf '\tfan1_rpm\tfan2_rpm\tdisplay\tgpu_power\n'
+    } > "$LOG" || return 1
+    files=("$STATE_DIR"/*.tsv)
+    n=$((${#files[@]} - KEEP_LOGS))
+    [ "$n" -gt 0 ] && rm -f "${files[@]:0:n}"
+    return 0
+}
+
+log_event() { # event [detail]: one line from the last sample, synced so it survives a power-off
+    [ -n "$LOG" ] || return 0
+    printf '%(%Y-%m-%dT%H:%M:%S)T\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s%s\t%s\t%s\t%s\t%s\n' -1 \
+        "$1" "${2:-}" "$LID" "$AC" "$BAT_PCT" "$BAT_W" "$LOAD1" "$(hottest)" "$ZONE_VALUES" \
+        "$FAN1" "$FAN2" "$PANEL" "$GPU" >> "$LOG"
+    sync "$LOG"
+}
+
 # --- the supervisor --------------------------------------------------------
 
-# Filled by the watcher; a bare lock leaves them empty.
-on_start() { :; }
+watching() { [ "$WATCH" != 0 ]; }
+
+watch_init() { # before the hold's record is written
+    watching || return 0
+    hardware_init
+    log_open
+}
+
+on_start() {
+    watching || return 0
+    sample_read
+    log_event start "$HOLD_KIND"
+}
+
 on_tick() { :; }
-on_sample() { :; }
-on_end() { :; } # reason detail
+
+on_sample() {
+    watching || return 0
+    sample_read
+    log_event sample
+}
+
+on_end() { # reason [detail]
+    watching || return 0
+    sample_read
+    log_event end "$1"
+}
 
 lock_take() { # why. In a session of its own, so lock_drop reaches the waiter too.
     setsid systemd-inhibit --what=handle-lid-switch --mode=block \
@@ -113,8 +244,10 @@ supervise() { # kind target seconds label token
     # A refused lock (no polkit grant, no logind) dies at once: leave no record.
     sleep 0.3
     [ -d "/proc/$LOCK_PID" ] || exit 1
-    if ! printf 'kind=%s\ntarget=%s\nlabel=%s\nstarted=%s\nends=%s\nlog=\ntoken=%s\n' \
-        "$kind" "$target" "$label" "$EPOCHSECONDS" "$ends" "$token" > "$(record $$).tmp" ||
+    HOLD_KIND=$kind
+    watch_init
+    if ! printf 'kind=%s\ntarget=%s\nlabel=%s\nstarted=%s\nends=%s\nlog=%s\ntoken=%s\n' \
+        "$kind" "$target" "$label" "$EPOCHSECONDS" "$ends" "$LOG" "$token" > "$(record $$).tmp" ||
         ! mv "$(record $$).tmp" "$(record $$)"; then
         lock_drop
         exit 1
@@ -160,13 +293,15 @@ announce() { # target seconds label
 
 do_list() {
     local id f ends found=0
+    hardware_init
+    zones_read
     for id in $(live_ids); do
         f=$(record "$id")
         found=1
         ends=$(field "$f" ends)
         if [ "${ends:-0}" -gt 0 ]; then ends=$(printf '%(%H:%M)T' "$ends"); else ends=-; fi
-        printf 'hold %s  %s  target %s  until %s  (%s)\n' \
-            "$id" "$(field "$f" kind)" "$(field "$f" target)" "$ends" "$(field "$f" label)"
+        printf 'hold %s  %s  target %s  until %s  (%s)  hottest %s\n' \
+            "$id" "$(field "$f" kind)" "$(field "$f" target)" "$ends" "$(field "$f" label)" "$(hottest)"
     done
     [ "$found" = 1 ] || echo "no holds"
 }

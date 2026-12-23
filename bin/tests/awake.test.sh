@@ -106,4 +106,66 @@ claude-awake --release "$p" >/dev/null
 assert_eq "$(holds | wc -l)" "0" "claude-awake releases by session pid"
 kill "$p"
 
+# --- samples and the log ----------------------------------------------------
+
+zone() { # n type temp [trip_type trip_temp]...
+    local d="$T/root/sys/class/thermal/thermal_zone$1" i=0
+    mkdir -p "$d"
+    echo "$2" > "$d/type"
+    echo "$3" > "$d/temp"
+    shift 3
+    while [ $# -ge 2 ]; do
+        echo "$1" > "$d/trip_point_${i}_type"
+        echo "$2" > "$d/trip_point_${i}_temp"
+        i=$((i + 1))
+        shift 2
+    done
+}
+setlid() { printf 'state:      %s\n' "$1" > "$T/root/proc/acpi/button/lid/LID/state"; }
+settemp() { echo "$1" > "$T/root/sys/class/thermal/thermal_zone0/temp"; }
+mkroot() { # a laptop on the charger at 80%, lid open, SEN1 at 56 C
+    local r="$T/root"
+    rm -rf "$r"
+    mkdir -p "$r/proc/acpi/button/lid/LID" "$r/sys/class/power_supply/AC" \
+        "$r/sys/class/power_supply/BAT0" "$r/sys/class/hwmon/hwmon0"
+    zone 0 SEN1 56000 passive 65000 hot 75000 critical 80000
+    zone 1 SEN2 1050 passive 65000 hot 75000 critical 80000
+    zone 2 TCPU 54000 critical 110000
+    zone 3 iwlwifi_1 0
+    # A temp that cannot be read, as the wireless card's is with the radio off.
+    rm "$r/sys/class/thermal/thermal_zone3/temp"
+    mkdir "$r/sys/class/thermal/thermal_zone3/temp"
+    setlid open
+    echo 1 > "$r/sys/class/power_supply/AC/online"
+    echo 80 > "$r/sys/class/power_supply/BAT0/capacity"
+    echo 0 > "$r/sys/class/power_supply/BAT0/power_now"
+    echo "0.50 0.40 0.30 1/100 1" > "$r/proc/loadavg"
+    echo thinkpad > "$r/sys/class/hwmon/hwmon0/name"
+    echo 2400 > "$r/sys/class/hwmon/hwmon0/fan1_input"
+    echo 2500 > "$r/sys/class/hwmon/hwmon0/fan2_input"
+}
+logof() { ls "$T"/state/awake/*-"$1".tsv 2>/dev/null; }
+export AWAKE_WATCH=1
+mkroot
+
+"$A" --for 1s >/dev/null; id=$(holds); log=$(logof "$id")
+assert_contains "$("$A" --list)" "SEN1 56.0" "the list shows the hottest board sensor"
+wait_for 3 no_holds
+assert_contains "$(head -n 1 "$log")" "$(printf 'time\tevent\tdetail\tlid\tac\tbat_pct\tbat_w\tload1\thottest')" "the header starts with the fixed columns"
+assert_eq "$(sed -n 2p "$log" | cut -f2)" "start" "the first line is the start"
+assert_contains "$(grep -P '\tsample\t' "$log" | head -n 1)" "SEN1 56.0" "a sample names the hottest board sensor"
+assert_contains "$(grep -P '\tsample\t' "$log" | head -n 1)" "$(printf '\tNA\t')" "an unreadable zone reads NA"
+assert_contains "$(grep -P '\tsample\t' "$log" | head -n 1)" "$(printf '\t2400\t2500\t0\t')" "a sample has the fans and the display power"
+assert_eq "$(tail -n 1 "$log" | cut -f2,3)" "$(printf 'end\ttime')" "the last line is the end with its reason"
+assert_eq "$(python3 -I -c 'import csv,sys; print(len({len(r) for r in csv.reader(open(sys.argv[1]), delimiter="\t")}))' "$log")" "1" "every line has the header's column count"
+
+for i in $(seq 10 31); do : > "$T/state/awake/2026-01-$i-0000-1.tsv"; done
+"$A" --for 1s >/dev/null; wait_for 3 no_holds
+assert_eq "$(find "$T/state/awake" -name '*.tsv' | wc -l)" "20" "the 20 newest logs are kept"
+assert_nofile "$T/state/awake/2026-01-10-0000-1.tsv" "the oldest log is removed"
+
+AWAKE_WATCH=0 "$A" --for 1s >/dev/null; id=$(holds)
+assert_eq "$(logof "$id" | wc -l)" "0" "a bare lock writes no log"
+wait_for 3 no_holds
+
 finish
