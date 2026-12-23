@@ -15,10 +15,10 @@ Review a project thoroughly by reading entire project.
 
 2. Locate or clone the repository:
    - If the current working directory is already a checkout of the target repository (`git remote get-url origin` matches `$ARGUMENTS`), review it in place and skip cloning.
-   - Otherwise clone into `~/projects/<owner-of-remote>/<repo>` as `<projects-path>` (layout in `~/.claude/rules/environment.md`; a repository the user does not otherwise work on goes under `~/projects/oss/<owner>`):
-     - **GitLab:** `glab repo clone <namespace/repo> <projects-path>/{namespace}/{repo}`
-     - **GitHub:** `gh repo clone <owner/repo> <projects-path>/{owner}/{repo}`
-   - If that target directory already contains the clone, reuse it and pull the default branch instead of recloning.
+   - Otherwise clone into `<target>`, which is `~/projects/<owner-of-remote>/<repo>` (layout in `~/.claude/rules/environment.md`; a repository the user does not otherwise work on goes to `~/projects/oss/<owner>/<repo>`):
+     - **GitLab:** `glab repo clone <the URL as given> <target>` (the full URL, not `<namespace/repo>`: a bare path is looked up on glab's default host)
+     - **GitHub:** `gh repo clone <owner/repo> <target>`
+   - If `<target>` already contains the clone, reuse it and pull the default branch instead of recloning.
 
 3. Read every project file in full using the Read tool, skipping vendored and generated content (`vendor/`, `node_modules/`, `dist/`, lock files).
 

@@ -42,8 +42,8 @@ Consequences to check for, each of which is a real defect and not a theoretical 
   lock, list the foreign keys out of every table the transaction inserts into or
   updates a key of: each such write takes `FOR KEY SHARE` on the referenced parent
   row (InnoDB a shared lock), so a "create-only" transaction can lock existing
-  rows (2026-10-19, a `submissions` insert closed a cycle with the publish
-  transaction).
+  rows (2026-10-19, an insert into a child table closed a cycle with the
+  publish transaction).
 
 Verify at realistic scale, not at whatever the dev database happens to hold. A
 handful of rows makes the planner full-scan and lock everything, which looks like

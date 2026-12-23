@@ -43,7 +43,7 @@ Do not tell it how to behave beyond the role instruction. Just describe the prob
 
 ## Protocol
 1. The probe asks one short question. Answer it.
-2. It questions your answer. Think harder.
+2. It questions your answer. Answer that question too, without defending the first answer.
 3. Repeat. The agent never proposes, only questions.
 4. The user can interject at any point to steer, add context, or challenge an answer. The user is the authority: if they say "that is still wrong," trust them even when you cannot see why.
 5. When something breaks open (a new framing, a hidden assumption exposed, a constraint that turns out not to be real), stop and capture the insight.

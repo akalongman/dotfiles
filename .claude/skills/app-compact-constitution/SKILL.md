@@ -57,15 +57,17 @@ Then the generated block, if the project has one.
 Use this mode when the target is the user-level file, `$CLAUDE_CONFIG_DIR/CLAUDE.md` (default `~/.claude/CLAUDE.md`): the user names it, or the audit runs from the home directory. Everything below overrides the project mode; what is not mentioned applies as written.
 
 - **Scope is the always-loaded set**, not one file: the global `CLAUDE.md` plus every user-level rule without `paths:`. Findings against a rule file carry its path in the Lines column, and Phase 5 edits it where it lives (a symlinked rule is edited in its source repository).
-- **Measure in words, not lines.** House limits, not documented ones: the always-loaded set under about 3,000 words; a bullet under 60 words; a prose section under 120 words unless it is a workflow. Replace the Phase 1 script with:
+- **Measure in words, not lines.** House limits, not documented ones (the documentation gives a target of under 200 lines per `CLAUDE.md` and no word figure): each always-loaded rule file under about 2,500 words, and the user `CLAUDE.md` under about 3,800 (2026-12-23, a draft that kept every instruction measured about 3,700, so a new bullet there displaces an old one); the set has no limit of its own (2026-12-16), report its total; a bullet under 60 words; a prose section under 120 words unless it is a workflow. Replace the Phase 1 script with:
 
   ```bash
   cfg="$(readlink -f "${CLAUDE_CONFIG_DIR:-$HOME/.claude}")"; f="$cfg/CLAUDE.md"
-  echo "$f: $(wc -l < "$f") lines, $(wc -w < "$f") words"
-  for r in "$cfg"/rules/*.md; do [ -f "$r" ] && printf '%-48s %-13s %5s words\n' "$r" "$(command grep -q '^paths:' "$r" && echo path-scoped || echo always-loaded)" "$(wc -w < "$r")"; done
+  echo "$f: $(wc -l < "$f") lines, $(wc -w < "$f") words, $(wc -m < "$f") characters"
+  for r in "$cfg"/rules/*.md; do [ -f "$r" ] && printf '%-48s %-13s %5s words %6s characters\n' "$r" "$(command grep -q '^paths:' "$r" && echo path-scoped || echo always-loaded)" "$(wc -w < "$r")" "$(wc -m < "$r")"; done
   awk '/^- / && NF > 60 { printf "%4d words  L%d  %s...\n", NF, NR, substr($(0), 3, 60) }' "$f"
   awk '/^## /{ if (h) printf "%5d words  %s\n", w, h; h=$(0); w=0; next } { w+=NF } END { printf "%5d words  %s\n", w, h }' "$f"
   ```
+
+  `/status` warns at 40,000 characters for a file loaded at session start; report each file against it.
 
 - **Target shape** for the global file, headings in this order:
   1. `## Working agreements`: how the user wants the agent to think, decide, and communicate, cross-cutting, one line each.
@@ -73,10 +75,10 @@ Use this mode when the target is the user-level file, `$CLAUDE_CONFIG_DIR/CLAUDE
   3. `## Style`: writing and formatting conventions.
   4. `## Index`: one table, `Topic | Where | Loads when`, with a row per user-level rule file and per command. Skills get no rows: the harness lists every skill with its description in each session, so a row would be an A4 copy. Always-loaded rules keep a row ("always") for discoverability.
   5. `## Workflows`: cross-cutting procedures that must stay global (self-improvement, memory versus constitution, parking lot), each in a few lines.
-- **On-demand homes.** A rule whose first sentence names a language, framework, file type, or tool belongs in the user-level rule with `paths:` for it (A7); a procedure belongs in a user-level skill; a fact about one project belongs in memory. Create a new path-scoped rule file when none fits, and add its Index row. Exception: a rule that fires when a file is created (a new Dockerfile, a new command file) reads no matching file first, so a path-scoped home misses it; keep a one-line pointer under Working agreements and put the detail in the rule.
-- **Incident-derived bullets.** The rule stays in one or two sentences; the incident shrinks to a trailing parenthesis of the date plus a few words, so the growth pattern stays visible.
+- **On-demand homes.** A rule whose first sentence names a language, framework, file type, or tool belongs in the user-level rule with `paths:` for it (A7); a procedure belongs in a user-level skill; a fact about one project belongs in memory. Create a new path-scoped rule file when none fits, and add its Index row. Exception: a rule that fires when a file is created (a new Dockerfile, a new command file) reads no matching file first, so a path-scoped home misses it; keep a one-line pointer under Working agreements and put the detail in the rule. A rule about a command-line tool or a service has no file to match either. Its on-demand home is a reference file beside the user-level skill that triggers on that tool; leave one line in the always-loaded rule when the mistake can happen before that skill loads (printing a secret, a hand install).
+- **Incident-derived bullets.** The rule stays in one or two sentences; the incident shrinks to a trailing parenthesis of the date, with a few words only where the rule is unclear without them, so the growth pattern stays visible.
 - **Rubric adjustments.** A3 is for instructions that differ; an identical copy is A4. A5 means derivable from files under the config directory (commands, scripts, hooks). Phase 2 checks only statements that name a file, command, or tool; behavioural preferences are not listed under "Not checked". Not applicable: rubric B, A10 (the word limits above stand in for it), A6 unless a tool writes the file, the `/doctor` pointer, Phase 5 steps 3 and 4.
-- **Report and closing check.** Use the Phase 4 template with word counts in place of line counts and the global target shape in "Proposed shape". Resolve Index rows with `cd "$cfg"` and `[ -e "$w" ]`, no OpenSpec branch.
+- **Report and closing check.** Use the Phase 4 template with word counts in place of line counts and the global target shape in "Proposed shape". Resolve Index rows from the config directory in a subshell (`( cd "$cfg" && [ -e "$w" ] )`), no OpenSpec branch. The report goes to `~/.claude/reviews/` under the dated naming; it quotes private rule files, so it stays out of the public repository.
 - **Recommend the routing rule** in the report when the file grew by incident bullets: new rules go to the matching path-scoped file by default, and only cross-cutting agreements stay global. Changing that is the user's decision.
 
 ## Phase 1: measure

@@ -26,10 +26,10 @@ locks (MyISAM) a slow `SELECT` holds a read lock for its whole run, every write
 queues behind it, and every later read queues behind those writes, so one
 careless statement stalls the application.
 
-Worked example (2026-10-05): `SELECT COUNT(*) FROM student_finances` on a
-legacy MariaDB 5.5 looked like a one-table count. The name was a view over a
-four-table `DISTINCT` join, ran for more than two minutes, and 46 production
-queries, logins among them, waited behind its table locks.
+Worked example (2026-10-05): a `SELECT COUNT(*)` on a name that read like a
+table's, on a legacy MariaDB 5.5, looked like a one-table count. The name was
+a view over a four-table `DISTINCT` join, ran for more than two minutes, and
+46 production queries, logins among them, waited behind its table locks.
 
 - **Know what the object is before reading it.** For any table you have not
   queried before, read `TABLE_TYPE`, `ENGINE` and `TABLE_ROWS` from
