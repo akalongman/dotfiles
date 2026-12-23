@@ -282,5 +282,33 @@ AWAKE_WATCH=0 "$A" --for 1s >/dev/null
 assert_eq "$?" "0" "a bare lock has no levels and starts"
 wait_for 3 no_holds
 
+# --- the session lock and the screen ---------------------------------------
+
+screen_calls() { grep -E 'set-property|ScreenSaver' "$T/busctl.log"; }
+
+mkroot; : > "$T/busctl.log"; sleeper_hold
+setlid closed
+assert_ok "lid closed locks the session" wait_for 2 grep -q 'org.gnome.ScreenSaver Lock' "$T/busctl.log"
+assert_ok "lid closed turns the panel off" wait_for 2 grep -q 'PowerSaveMode i 3' "$T/busctl.log"
+assert_ok "lid closed is logged" wait_for 2 grep -qP '\tlid-closed\t' "$log"
+assert_contains "$(screen_calls | head -n 1)" "ScreenSaver Lock" "the session is locked before the panel goes off"
+setlid open
+assert_ok "lid open turns the panel on" wait_for 2 grep -q 'PowerSaveMode i 0' "$T/busctl.log"
+assert_ok "lid open is logged" wait_for 2 grep -qP '\tlid-open\t' "$log"
+sleep 0.3
+assert_eq "$(count 'ScreenSaver Lock' "$T/busctl.log")" "1" "one lock per closing"
+assert_eq "$(count 'PowerSaveMode i' "$T/busctl.log")" "2" "one panel call per lid change"
+"$A" --release all >/dev/null; kill "$p"
+
+mkroot; setlid closed; : > "$T/busctl.log"; sleeper_hold
+assert_ok "a hold started under a closed lid turns the panel off" wait_for 2 grep -q 'PowerSaveMode i 3' "$T/busctl.log"
+"$A" --release all >/dev/null
+assert_contains "$(screen_calls | tail -n 1)" "PowerSaveMode i 0" "a hold that ends under a closed lid turns the panel on last"
+kill "$p"
+
+mkroot; setlid closed; : > "$T/busctl.log"
+AWAKE_WATCH=0 "$A" --for 1s >/dev/null; wait_for 3 no_holds
+assert_eq "$(screen_calls | wc -l)" "0" "a bare lock makes no lock and no panel call"
+
 "$A" --release all >/dev/null 2>&1
 finish

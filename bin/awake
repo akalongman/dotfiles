@@ -63,7 +63,7 @@ record() { printf '%s/%s.hold' "$RUN_DIR" "$1"; }
 field() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1; } # file key; empty when the hold just ended
 
 alive() { # id: a supervisor of ours still runs under that PID
-    [ -r "/proc/$1/cmdline" ] && tr '\0' ' ' < "/proc/$1/cmdline" | grep -q ' __supervise '
+    [ -r "/proc/$1/cmdline" ] && tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -q ' __supervise '
 }
 
 live_ids() { # prints the ids of the live holds and drops the records of dead ones
@@ -300,6 +300,48 @@ notice() { # reason: left on screen for the owner who opens the lid
         "Reason: $1. Peak board sensor: $peak. Log: $LOG" >/dev/null 2>&1
 }
 
+# --- the watcher: the session lock and the screen ---------------------------
+# A closed lid under a hold must not leave an unlocked desktop or a lit panel
+# behind: the session is locked as a suspend would have locked it, and the
+# panel is switched off through the compositor until the lid opens again.
+
+LAST_LID=open SCREEN_OFF=0 SCREEN_FAILED=0
+MUTTER=(org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig)
+
+session_lock() {
+    timeout 5 busctl --user call org.gnome.ScreenSaver /org/gnome/ScreenSaver \
+        org.gnome.ScreenSaver Lock >/dev/null 2>&1
+}
+
+screen_set() { # off|on: the compositor's power-save mode, 3 off and 0 on
+    local mode=0 off=0
+    if [ "$1" = off ]; then mode=3 off=1; fi
+    if timeout 5 busctl --user set-property "${MUTTER[@]}" PowerSaveMode i "$mode" >/dev/null 2>&1; then
+        SCREEN_OFF=$off
+    elif [ "$SCREEN_FAILED" = 0 ]; then
+        SCREEN_FAILED=1
+        log_event sample "the panel call failed"
+    fi
+}
+
+lid_step() { # every tick: acts on a change of the lid
+    lid_read
+    [ "$LID" != "$LAST_LID" ] || return 0
+    case $LID in
+        closed)
+            session_lock
+            screen_set off
+            log_event lid-closed
+            ;;
+        open)
+            screen_set on
+            log_event lid-open
+            ;;
+        *) return 0 ;;
+    esac
+    LAST_LID=$LID
+}
+
 # --- the supervisor --------------------------------------------------------
 
 watching() { [ "$WATCH" != 0 ]; }
@@ -319,7 +361,10 @@ on_start() {
     log_event start "$detail"
 }
 
-on_tick() { :; }
+on_tick() {
+    watching || return 0
+    lid_step
+}
 
 on_sample() {
     local reason
@@ -338,6 +383,8 @@ on_sample() {
 on_end() { # reason [detail]
     watching || return 0
     profile_drop
+    # Back on before the lock goes: after a resume nobody else would do it.
+    [ "$SCREEN_OFF" = 1 ] && screen_set on
     case $1 in heat | battery) notice "$2" ;; esac
     log_event end "$1"
 }
