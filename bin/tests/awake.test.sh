@@ -25,16 +25,29 @@ fake() { # name log body: a stand-in that appends its arguments to $T/<log>.log,
 # The two launchers run what follows their options, as the real ones do.
 # shellcheck disable=SC2016  # the bodies are the fakes' own code, expanded when they run
 {
-fake systemd-inhibit inhibit 'while [ $# -gt 0 ]; do case $1 in --*) shift ;; *) break ;; esac; done; exec "$@"'
+# systemd-inhibit starts its command as a child, and only once logind has
+# granted the lock. Two marker files make it refuse, at once or after a while.
+fake systemd-inhibit inhibit '
+if [ -e '"$T"'/inhibit-refuse ]; then
+    [ -e '"$T"'/inhibit-slow ] && sleep 0.6
+    echo "Failed to inhibit: Access denied" >&2
+    exit 1
+fi
+while [ $# -gt 0 ]; do case $1 in --*) shift ;; *) break ;; esac; done
+"$@" & c=$!
+trap "kill $c 2>/dev/null" TERM
+wait $c'
 # The profile daemon, as far as awake meets it: the active profile is a file,
-# a hold is a marker, and the end of a hold falls back to balanced, which is
-# what the real daemon does when no profile was set through it since it started.
+# every hold is a file, a set drops all holds, and the end of the last hold
+# falls back to balanced, which is what the real daemon does when no profile
+# was set through it since it started.
 fake powerprofilesctl powerprofilesctl '
-P='"$T"'/profile; H='"$T"'/profile-hold
+P='"$T"'/profile; D='"$T"'/profile-holds; H=$D/$$
+mkdir -p "$D"
 case $1 in
     get) cat "$P" ;;
-    set) echo "$2" > "$P"; rm -f "$H" ;;
-    list-holds) [ -e "$H" ] && cat "$H" ;;
+    set) echo "$2" > "$P"; rm -f "$D"/* ;;
+    list-holds) cat "$D"/* 2>/dev/null ;;
     launch)
         shift
         while [ $# -gt 0 ]; do
@@ -47,10 +60,20 @@ case $1 in
         trap "kill \$c 2>/dev/null" TERM
         "$@" & c=$!
         wait $c; wait $c
-        if [ -e "$H" ]; then rm -f "$H"; echo balanced > "$P"; fi
+        if [ -e "$H" ]; then
+            rm -f "$H"
+            [ -n "$(ls "$D")" ] || echo balanced > "$P"
+        fi
         ;;
 esac'
-fake busctl busctl 'case "$*" in *get-property*) echo "i 0" ;; esac'
+# The compositor remembers the panel's power-save mode; logind reports a dock
+# or an external display when the marker file exists.
+fake busctl busctl '
+case "$*" in
+    *get-property*Docked*) if [ -e '"$T"'/docked ]; then echo "b true"; else echo "b false"; fi ;;
+    *get-property*PowerSaveMode*) echo "i $(cat '"$T"'/panel 2>/dev/null || echo 0)" ;;
+    *set-property*PowerSaveMode*) for a; do last=$a; done; echo "$last" > '"$T"'/panel ;;
+esac'
 fake paplay paplay ''
 fake notify-send notify-send ''
 }
@@ -148,7 +171,8 @@ setlid() { printf 'state:      %s\n' "$1" > "$T/root/proc/acpi/button/lid/LID/st
 settemp() { echo "$1" > "$T/root/sys/class/thermal/thermal_zone0/temp"; }
 mkroot() { # a laptop on the charger at 80%, lid open, SEN1 at 56 C
     local r="$T/root"
-    rm -rf "$r"
+    rm -rf "$r" "$T/docked"
+    echo 0 > "$T/panel"
     mkdir -p "$r/proc/acpi/button/lid/LID" "$r/sys/class/power_supply/AC" \
         "$r/sys/class/power_supply/BAT0" "$r/sys/class/hwmon/hwmon0"
     zone 0 SEN1 56000 passive 65000 hot 75000 critical 80000
@@ -309,6 +333,53 @@ kill "$p"
 mkroot; setlid closed; : > "$T/busctl.log"
 AWAKE_WATCH=0 "$A" --for 1s >/dev/null; wait_for 3 no_holds
 assert_eq "$(screen_calls | wc -l)" "0" "a bare lock makes no lock and no panel call"
+
+# --- more than one hold, a docked laptop, a refused lock --------------------
+
+two_holds() { # two holds with no cap on one sleeper: sets p, id1, id2
+    sleep 30 & p=$!
+    "$A" --pid "$p" --for 0 >/dev/null; id1=$(holds)
+    "$A" --pid "$p" --for 0 >/dev/null; id2=$(holds | grep -vx "$id1")
+}
+
+mkroot; : > "$T/busctl.log"; two_holds
+setlid closed
+# shellcheck disable=SC2016
+assert_ok "both holds see the lid close" wait_for 2 sh -c '[ "$(grep -c "PowerSaveMode i 3" "$0")" -ge 2 ]' "$T/busctl.log"
+"$A" --release "$id1" >/dev/null
+assert_eq "$(cat "$T/panel")" "3" "a hold that ends under a closed lid leaves the panel off for the other"
+echo 0 > "$T/panel"
+assert_ok "a panel that came back on under the closed lid is switched off again" wait_for 2 grep -qx 3 "$T/panel"
+"$A" --release "$id2" >/dev/null
+assert_eq "$(cat "$T/panel")" "0" "the last hold to end switches the panel on"
+kill "$p"
+
+mkroot; echo performance > "$T/profile"; two_holds
+settemp 70000
+# shellcheck disable=SC2016
+assert_ok "both holds take the profile" wait_for 3 sh -c '[ "$(ls "$0" | wc -l)" -eq 2 ]' "$T/profile-holds"
+"$A" --release "$id1" >/dev/null
+assert_eq "$(cat "$T/profile")" "power-saver" "the end of one hold leaves the other's power-saver in place"
+assert_eq "$(find "$T/profile-holds" -type f | wc -l)" "1" "and leaves the other's hold with the daemon"
+"$A" --release "$id2" >/dev/null
+assert_eq "$(cat "$T/profile")" "performance" "the last hold to end puts the first profile back"
+kill "$p"
+
+mkroot; touch "$T/docked"; : > "$T/busctl.log"; sleeper_hold
+setlid closed
+assert_ok "a docked lid close is logged" wait_for 2 grep -qP '\tlid-closed\tdocked' "$log"
+assert_eq "$(screen_calls | wc -l)" "0" "a docked laptop is neither locked nor blanked"
+"$A" --release all >/dev/null; kill "$p"
+
+mkroot; touch "$T/inhibit-refuse"
+assert_fail "a refused lock fails the hold" "$A" --for 30s
+assert_contains "$("$A" --for 30s 2>&1)" "Access denied" "the refusal passes logind's reason on"
+touch "$T/inhibit-slow"
+out=$("$A" --for 30s 2>/dev/null)
+assert_eq "$?" "1" "a lock refused after a while fails the hold"
+assert_eq "$out" "" "and no hold is announced for it"
+assert_eq "$(holds | wc -l)" "0" "a refused lock leaves no hold"
+rm -f "$T/inhibit-refuse" "$T/inhibit-slow"
 
 "$A" --release all >/dev/null 2>&1
 finish

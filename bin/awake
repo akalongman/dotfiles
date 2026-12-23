@@ -35,6 +35,7 @@ SOUND_LIMIT=/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga
 RUN_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/awake
 LOCK_PID=''
 HOLD_ID=''
+WHY_NOT=''
 
 die() { echo "$NAME: $*" >&2; exit 1; }
 
@@ -197,8 +198,12 @@ log_event() { # event [detail]: one line from the last sample, synced so it surv
 # logind then suspends, with the lid open nothing more happens.
 
 LEVELS=off WARN_MC=0 CLEAR_MC=0 LIMIT_MC=0
-HEAT=ok WARN_AT=0 NOW_MS=0 PEAK_MC=0 PEAK_NAME='' PROFILE_PID='' PROFILE_BEFORE=''
-PROFILE_REASON="awake: board sensor at warn level"
+HEAT=ok WARN_AT=0 NOW_MS=0 PEAK_MC=0 PEAK_NAME='' PROFILE_PID=''
+# The reason names the hold, so each supervisor finds its own hold in the
+# daemon's list; the profile from before the first of them is kept in a file
+# all share, behind a lock, and set again by the last one to end.
+PROFILE_REASON="awake $$: board sensor at warn level"
+PROFILE_ANY='awake [0-9]+: board sensor at warn level'
 
 now_ms() { local t=${EPOCHREALTIME/[.,]/}; NOW_MS=$((10#$t / 1000)); }
 
@@ -241,35 +246,63 @@ limit_sound() { # in the foreground: it finishes before the lock is dropped
     for _ in 1 2 3; do timeout 10 paplay "$SOUND_LIMIT" >/dev/null 2>&1; done
 }
 
+profile_holds() { timeout 5 powerprofilesctl list-holds 2>/dev/null; }
+
+profile_lock() { exec 9> "$RUN_DIR/profile.lock" && flock -w 10 9; }
+
+profile_unlock() {
+    flock -u 9 2>/dev/null
+    exec 9>&-
+}
+
 profile_take() { # the power-saver profile, once per hold. The daemon drops it when the holder ends.
     [ -z "$PROFILE_PID" ] || return 0
     command -v powerprofilesctl >/dev/null || return 0
-    PROFILE_BEFORE=$(timeout 5 powerprofilesctl get 2>/dev/null)
+    profile_lock
+    # No hold of ours with the daemon: the active profile is the one to return to.
+    if ! profile_holds | grep -qE "$PROFILE_ANY"; then
+        timeout 5 powerprofilesctl get > "$RUN_DIR/profile-before" 2>/dev/null
+    fi
     setsid powerprofilesctl launch --profile power-saver --reason "$PROFILE_REASON" \
-        tail --pid="$$" -f /dev/null </dev/null >/dev/null 2>&1 &
+        tail --pid="$$" -f /dev/null </dev/null >/dev/null 2>&1 9>&- &
     PROFILE_PID=$!
-}
-
-profile_held() { timeout 5 powerprofilesctl list-holds 2>/dev/null | grep -qF "$PROFILE_REASON"; }
-
-profile_drop() {
-    local ours=0
-    [ -n "$PROFILE_PID" ] || return 0
-    # A profile the owner picks during the hold makes the daemon drop the hold:
-    # then the choice stands and nothing is restored.
-    profile_held && ours=1
-    kill -- "-$PROFILE_PID" 2>/dev/null
-    PROFILE_PID=''
-    [ "$ours" = 1 ] && [ -n "$PROFILE_BEFORE" ] || return 0
     for _ in $(seq 20); do
-        profile_held || break
+        profile_holds | grep -qF "$PROFILE_REASON" && break
+        [ -d "/proc/$PROFILE_PID" ] || break
         sleep 0.1
     done
+    profile_unlock
+}
+
+profile_drop() {
+    local ours=0 before
+    [ -n "$PROFILE_PID" ] || return 0
+    profile_lock
+    # A profile the owner picks during the hold makes the daemon drop every
+    # hold: then the choice stands and nothing is restored.
+    profile_holds | grep -qF "$PROFILE_REASON" && ours=1
+    kill -- "-$PROFILE_PID" 2>/dev/null
+    PROFILE_PID=''
+    for _ in $(seq 20); do
+        profile_holds | grep -qF "$PROFILE_REASON" || break
+        sleep 0.1
+    done
+    # Another hold of ours still has the profile: it restores when it ends.
+    if profile_holds | grep -qE "$PROFILE_ANY"; then
+        profile_unlock
+        return 0
+    fi
+    before=$(first "$RUN_DIR/profile-before")
+    rm -f "$RUN_DIR/profile-before"
     # At the end of a hold the daemon returns to the profile last set through
     # it, balanced when none was since it started, and not to the one that
-    # was active (power-profiles-daemon 0.30, release_profile_hold).
-    [ "$(timeout 5 powerprofilesctl get 2>/dev/null)" = "$PROFILE_BEFORE" ] ||
-        timeout 5 powerprofilesctl set "$PROFILE_BEFORE" >/dev/null 2>&1
+    # was active (power-profiles-daemon 0.30, release_profile_hold). A set
+    # drops every hold, so none is made while another program holds one.
+    if [ "$ours" = 1 ] && [ "$before" != NA ] && [ -z "$(profile_holds)" ] &&
+        [ "$(timeout 5 powerprofilesctl get 2>/dev/null)" != "$before" ]; then
+        timeout 5 powerprofilesctl set "$before" >/dev/null 2>&1
+    fi
+    profile_unlock
 }
 
 warn_step() { # after a sample that is under the limit
@@ -305,7 +338,7 @@ notice() { # reason: left on screen for the owner who opens the lid
 # behind: the session is locked as a suspend would have locked it, and the
 # panel is switched off through the compositor until the lid opens again.
 
-LAST_LID=open SCREEN_OFF=0 SCREEN_FAILED=0
+LAST_LID=open SCREEN_OFF=0 SCREEN_WANT_OFF=0 SCREEN_FAILED=0
 MUTTER=(org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig)
 
 session_lock() {
@@ -314,14 +347,40 @@ session_lock() {
 }
 
 screen_set() { # off|on: the compositor's power-save mode, 3 off and 0 on
-    local mode=0 off=0
-    if [ "$1" = off ]; then mode=3 off=1; fi
+    local mode=0
+    # Noted before the call: an end that lands during it still switches the panel on.
+    if [ "$1" = off ]; then mode=3 SCREEN_OFF=1; fi
     if timeout 5 busctl --user set-property "${MUTTER[@]}" PowerSaveMode i "$mode" >/dev/null 2>&1; then
-        SCREEN_OFF=$off
+        [ "$1" = off ] || SCREEN_OFF=0
     elif [ "$SCREEN_FAILED" = 0 ]; then
         SCREEN_FAILED=1
         log_event sample "the panel call failed"
     fi
+}
+
+docked() { # logind's own test for a dock or an external display, where a closed lid suspends nothing
+    [ "$(timeout 5 busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
+        org.freedesktop.login1.Manager Docked 2>/dev/null)" = "b true" ]
+}
+
+other_watchers() { # another hold with a watcher is live: it still wants the panel off
+    local id
+    for id in $(live_ids); do
+        [ "$id" != "$$" ] && [ -n "$(field "$(record "$id")" log)" ] && return 0
+    done
+    return 1
+}
+
+screen_keep_off() { # after a sample: a panel that came back on under the closed lid goes off again
+    [ "$SCREEN_WANT_OFF" = 1 ] && [ "$LID" = closed ] && [ "$PANEL" = 0 ] && screen_set off
+    return 0
+}
+
+screen_end() { # at the end of a hold: on again, unless the lid is closed and another hold watches
+    [ "$SCREEN_OFF" = 1 ] || return 0
+    lid_read
+    [ "$LID" = closed ] && other_watchers && return 0
+    screen_set on
 }
 
 lid_step() { # every tick: acts on a change of the lid
@@ -329,12 +388,20 @@ lid_step() { # every tick: acts on a change of the lid
     [ "$LID" != "$LAST_LID" ] || return 0
     case $LID in
         closed)
-            session_lock
-            screen_set off
-            log_event lid-closed
+            if docked; then
+                log_event lid-closed "docked: no lock, panel left alone"
+            else
+                SCREEN_WANT_OFF=1
+                session_lock
+                screen_set off
+                log_event lid-closed
+            fi
             ;;
         open)
-            screen_set on
+            if [ "$SCREEN_WANT_OFF" = 1 ] || [ "$SCREEN_OFF" = 1 ]; then
+                SCREEN_WANT_OFF=0
+                screen_set on
+            fi
             log_event lid-open
             ;;
         *) return 0 ;;
@@ -377,6 +444,7 @@ on_sample() {
         hold_end "${reason%% *}" "$reason"
     fi
     warn_step
+    screen_keep_off
     log_event sample
 }
 
@@ -384,7 +452,7 @@ on_end() { # reason [detail]
     watching || return 0
     profile_drop
     # Back on before the lock goes: after a resume nobody else would do it.
-    [ "$SCREEN_OFF" = 1 ] && screen_set on
+    screen_end
     case $1 in heat | battery) notice "$2" ;; esac
     log_event end "$1"
 }
@@ -392,8 +460,18 @@ on_end() { # reason [detail]
 lock_take() { # why. In a session of its own, so lock_drop reaches the waiter too.
     setsid systemd-inhibit --what=handle-lid-switch --mode=block \
         --who="awake $$" --why="$1" \
-        tail --pid="$$" -f /dev/null </dev/null >/dev/null 2>&1 &
+        tail --pid="$$" -f /dev/null </dev/null >/dev/null 2> "$RUN_DIR/$$.lockerr" &
     LOCK_PID=$!
+}
+
+lock_wait() { # succeeds once logind has granted the lock: only then does the launcher start its waiter
+    for _ in $(seq 100); do
+        # The waiter by name: before the grant the launcher may have other children (a polkit agent).
+        pgrep -P "$LOCK_PID" -x tail >/dev/null 2>&1 && return 0
+        [ -d "/proc/$LOCK_PID" ] || return 1
+        sleep 0.1
+    done
+    return 1
 }
 
 lock_drop() {
@@ -413,9 +491,15 @@ supervise() { # kind target seconds label token
     local kind=$1 target=$2 secs=$3 label=$4 token=$5 tick=0 ends=0 ends_ms=0
     trap 'hold_end released' TERM INT HUP
     lock_take "$label"
-    # A refused lock (no polkit grant, no logind) dies at once: leave no record.
-    sleep 0.3
-    [ -d "/proc/$LOCK_PID" ] || exit 1
+    # A refused lock (no polkit grant, no logind) leaves no record, only its
+    # reason for the front end.
+    if ! lock_wait; then
+        { grep -m 1 . "$RUN_DIR/$$.lockerr" 2>/dev/null || echo "no answer from logind"; } > "$RUN_DIR/$token.fail"
+        lock_drop
+        rm -f "$RUN_DIR/$$.lockerr"
+        exit 1
+    fi
+    rm -f "$RUN_DIR/$$.lockerr"
     HOLD_KIND=$kind
     watch_init
     # The cap counts from here, in milliseconds: the setup above must not eat
@@ -448,17 +532,23 @@ supervise() { # kind target seconds label token
 
 # --- the front end ---------------------------------------------------------
 
-start_hold() { # kind target seconds label: sets HOLD_ID once the supervisor holds the lock
+start_hold() { # kind target seconds label: sets HOLD_ID once the supervisor holds the lock, WHY_NOT when it cannot
     local token="$$.$RANDOM" f
+    WHY_NOT="no answer from the supervisor"
     mkdir -p "$RUN_DIR" || die "cannot create $RUN_DIR"
     setsid -f "$SELF" __supervise "$1" "$2" "$3" "$4" "$token" </dev/null >/dev/null 2>&1
-    for _ in $(seq 60); do
+    for _ in $(seq 300); do
         for f in "$RUN_DIR"/*.hold; do
             if [ -e "$f" ] && [ "$(field "$f" token)" = "$token" ]; then
                 HOLD_ID=${f##*/}; HOLD_ID=${HOLD_ID%.hold}
                 return 0
             fi
         done
+        if [ -e "$RUN_DIR/$token.fail" ]; then
+            WHY_NOT=$(first "$RUN_DIR/$token.fail")
+            rm -f "$RUN_DIR/$token.fail"
+            return 1
+        fi
         sleep 0.05
     done
     return 1
@@ -559,7 +649,7 @@ case $mode in
             [ ${#pids[@]} -eq 0 ] || die "--pid cannot be used with a command"
             precheck
             # The supervisor watches this PID, which the command inherits.
-            start_hold command $$ 0 "${cmd[0]}" || die "failed to take the lid lock"
+            start_hold command $$ 0 "${cmd[0]}" || die "failed to take the lid lock: $WHY_NOT"
             announce $$ 0 "${cmd[0]}" >&2
             exec "${cmd[@]}"
         fi
@@ -575,7 +665,7 @@ case $mode in
         precheck
         if [ ${#pids[@]} -eq 0 ]; then
             [ "$secs" -gt 0 ] || die "--for 0 needs --pid or a command: nothing else would end the hold"
-            start_hold time - "$secs" "${dur:-$DEFAULT_FOR}" || die "failed to take the lid lock"
+            start_hold time - "$secs" "${dur:-$DEFAULT_FOR}" || die "failed to take the lid lock: $WHY_NOT"
             announce - "$secs" ''
             exit 0
         fi
@@ -588,7 +678,7 @@ case $mode in
             if start_hold pid "$pid" "$secs" "process $pid ($comm)"; then
                 announce "$pid" "$secs" "process $pid"
             else
-                echo "$NAME: failed to take the lid lock for $pid" >&2
+                echo "$NAME: failed to take the lid lock for $pid: $WHY_NOT" >&2
                 rc=1
             fi
         done
