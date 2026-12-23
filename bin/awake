@@ -1,0 +1,270 @@
+#!/bin/bash
+# Keeps this laptop running with the lid closed. Takes a logind
+# handle-lid-switch inhibitor (the only kind logind honours for the lid;
+# plain sleep inhibitors are ignored because LidSwitchIgnoreInhibited
+# defaults to yes) and lets it end on its own: after a time, when a process
+# exits, or when a command finishes. Every hold is one detached supervisor,
+# and the lock's waiter is `tail --pid=<supervisor>`, so the lock can never
+# outlive it. Holds stack: the lid suspends again once the last one is gone.
+#
+# Usage:
+#   awake [--for DURATION]              hold for a time (default 4h)
+#   awake --pid PID [--for DURATION]    hold until PID exits or the time passes
+#   awake -- COMMAND [ARG...]           hold while COMMAND runs
+#   awake --list                        show the holds
+#   awake --release ID...|all           end holds early
+#
+# DURATION is a number with an optional s, m, h or d (30m, 4h). 0 means no
+# cap and needs a PID. Under the name claude-awake a bare PID is a Claude
+# Code session to hold for, and no PID means the nearest `claude` ancestor.
+set -u
+
+NAME=${0##*/}
+SELF=$(realpath -- "$0" 2>/dev/null) || SELF=$0
+DEFAULT_FOR=4h
+TICK=${AWAKE_TICK:-2}
+SAMPLE_EVERY=${AWAKE_SAMPLE_EVERY:-5}
+RUN_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/awake
+LOCK_PID=''
+HOLD_ID=''
+
+die() { echo "$NAME: $*" >&2; exit 1; }
+
+usage() {
+    awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"
+    exit "${1:-0}"
+}
+
+parse_duration() { # prints the seconds in 90, 90s, 2m, 4h, 1d or 0
+    local n
+    [[ $1 =~ ^([0-9]+)([smhd]?)$ ]] || return 1
+    n=$((10#${BASH_REMATCH[1]}))
+    case ${BASH_REMATCH[2]} in
+        m) n=$((n * 60)) ;;
+        h) n=$((n * 3600)) ;;
+        d) n=$((n * 86400)) ;;
+    esac
+    printf '%d' "$n"
+}
+
+# --- hold records ----------------------------------------------------------
+# One file per hold, named by the supervisor's PID, which is the hold's id.
+
+record() { printf '%s/%s.hold' "$RUN_DIR" "$1"; }
+
+field() { sed -n "s/^$2=//p" "$1" | head -n 1; } # file key
+
+alive() { # id: a supervisor of ours still runs under that PID
+    [ -r "/proc/$1/cmdline" ] && tr '\0' ' ' < "/proc/$1/cmdline" | grep -q ' __supervise '
+}
+
+live_ids() { # prints the ids of the live holds and drops the records of dead ones
+    local f id
+    for f in "$RUN_DIR"/*.hold; do
+        [ -e "$f" ] || continue
+        id=${f##*/}; id=${id%.hold}
+        if alive "$id"; then echo "$id"; else rm -f "$f"; fi
+    done
+}
+
+claude_ancestor() { # prints the nearest ancestor whose comm is claude
+    local p=$PPID
+    for _ in 1 2 3 4 5 6 7 8; do
+        [ "$p" -gt 1 ] 2>/dev/null || return 1
+        if [ "$(ps -o comm= -p "$p" 2>/dev/null)" = claude ]; then printf '%s' "$p"; return 0; fi
+        p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+    done
+    return 1
+}
+
+# --- the supervisor --------------------------------------------------------
+
+# Filled by the watcher; a bare lock leaves them empty.
+on_start() { :; }
+on_tick() { :; }
+on_sample() { :; }
+on_end() { :; } # reason detail
+
+lock_take() { # why. In a session of its own, so lock_drop reaches the waiter too.
+    setsid systemd-inhibit --what=handle-lid-switch --mode=block \
+        --who="awake $$" --why="$1" \
+        tail --pid="$$" -f /dev/null </dev/null >/dev/null 2>&1 &
+    LOCK_PID=$!
+}
+
+lock_drop() {
+    [ -n "$LOCK_PID" ] && kill -- "-$LOCK_PID" 2>/dev/null
+    LOCK_PID=''
+}
+
+hold_end() { # reason [detail]: the only way a hold ends
+    trap '' TERM INT HUP
+    on_end "$1" "${2:-}"
+    lock_drop
+    rm -f "$(record $$)"
+    exit 0
+}
+
+supervise() { # kind target seconds label token
+    local kind=$1 target=$2 secs=$3 label=$4 token=$5 tick=0 ends=0
+    [ "$secs" -gt 0 ] && ends=$((EPOCHSECONDS + secs))
+    trap 'hold_end released' TERM INT HUP
+    lock_take "$label"
+    # A refused lock (no polkit grant, no logind) dies at once: leave no record.
+    sleep 0.3
+    [ -d "/proc/$LOCK_PID" ] || exit 1
+    if ! printf 'kind=%s\ntarget=%s\nlabel=%s\nstarted=%s\nends=%s\nlog=\ntoken=%s\n' \
+        "$kind" "$target" "$label" "$EPOCHSECONDS" "$ends" "$token" > "$(record $$).tmp" ||
+        ! mv "$(record $$).tmp" "$(record $$)"; then
+        lock_drop
+        exit 1
+    fi
+    on_start
+    while :; do
+        [ "$ends" -gt 0 ] && [ "$EPOCHSECONDS" -ge "$ends" ] && hold_end time
+        [ "$target" != - ] && [ ! -d "/proc/$target" ] && hold_end target-exit
+        [ -d "/proc/$LOCK_PID" ] || hold_end lock-lost
+        on_tick
+        [ $((tick % SAMPLE_EVERY)) -eq 0 ] && on_sample
+        tick=$((tick + 1))
+        # In the background, so a signal ends the wait and the trap runs at once.
+        sleep "$TICK" &
+        wait $!
+    done
+}
+
+# --- the front end ---------------------------------------------------------
+
+start_hold() { # kind target seconds label: sets HOLD_ID once the supervisor holds the lock
+    local token="$$.$RANDOM" f
+    mkdir -p "$RUN_DIR" || die "cannot create $RUN_DIR"
+    setsid -f "$SELF" __supervise "$1" "$2" "$3" "$4" "$token" </dev/null >/dev/null 2>&1
+    for _ in $(seq 60); do
+        for f in "$RUN_DIR"/*.hold; do
+            if [ -e "$f" ] && [ "$(field "$f" token)" = "$token" ]; then
+                HOLD_ID=${f##*/}; HOLD_ID=${HOLD_ID%.hold}
+                return 0
+            fi
+        done
+        sleep 0.05
+    done
+    return 1
+}
+
+announce() { # target seconds label
+    local until=''
+    [ "$2" -gt 0 ] && until=$(printf '%(%H:%M)T' $((EPOCHSECONDS + $2)))
+    if [ "$1" != - ]; then until="${until:+$until or }$3 ends"; fi
+    echo "holding the lid lock until $until (hold $HOLD_ID)"
+}
+
+do_list() {
+    local id f ends found=0
+    for id in $(live_ids); do
+        f=$(record "$id")
+        found=1
+        ends=$(field "$f" ends)
+        if [ "${ends:-0}" -gt 0 ]; then ends=$(printf '%(%H:%M)T' "$ends"); else ends=-; fi
+        printf 'hold %s  %s  target %s  until %s  (%s)\n' \
+            "$id" "$(field "$f" kind)" "$(field "$f" target)" "$ends" "$(field "$f" label)"
+    done
+    [ "$found" = 1 ] || echo "no holds"
+}
+
+do_release() { # id...|all; under the name claude-awake the numbers are session PIDs
+    local want=" $* " id key left released=()
+    for id in $(live_ids); do
+        key=$id
+        [ "$NAME" = claude-awake ] && key=$(field "$(record "$id")" target)
+        case $want in
+            *" all "* | *" $key "*)
+                kill "$id" 2>/dev/null && { released+=("$id"); echo "released hold $id"; }
+                ;;
+        esac
+    done
+    [ ${#released[@]} -gt 0 ] || { echo "nothing to release"; return 1; }
+    # Return once the supervisors have finished their end work.
+    for _ in $(seq 100); do
+        left=0
+        for id in "${released[@]}"; do [ -e "$(record "$id")" ] && left=1; done
+        [ "$left" = 0 ] && break
+        sleep 0.05
+    done
+}
+
+if [ "${1:-}" = __supervise ]; then
+    shift
+    supervise "$@"
+    exit
+fi
+
+mode=hold dur='' pids=() nums=() cmd=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        -h | --help) usage ;;
+        --for) [ $# -ge 2 ] || usage 1; dur=$2; shift ;;
+        --for=*) dur=${1#--for=} ;;
+        --pid) [ $# -ge 2 ] || usage 1; pids+=("$2"); shift ;;
+        --pid=*) pids+=("${1#--pid=}") ;;
+        --list) mode=list ;;
+        --release) mode=release ;;
+        --) shift; cmd=("$@"); break ;;
+        all) nums+=(all) ;;
+        -*) echo "$NAME: unknown option: $1" >&2; usage 1 ;;
+        *) nums+=("$1") ;;
+    esac
+    shift
+done
+for n in "${pids[@]}" "${nums[@]}"; do
+    [[ $n =~ ^[0-9]+$ ]] || [ "$n" = all ] || die "not a number: $n"
+done
+
+case $mode in
+    list) do_list ;;
+    release)
+        if [ ${#nums[@]} -eq 0 ]; then
+            [ "$NAME" = claude-awake ] || die "which hold? pass an id from --list, or all"
+            nums=("$(claude_ancestor)") || die "which session? pass a pid or all"
+        fi
+        do_release "${nums[@]}"
+        ;;
+    hold)
+        if [ ${#cmd[@]} -gt 0 ]; then
+            [ -z "$dur" ] || die "--for cannot be used with a command: it would kill the command"
+            [ ${#pids[@]} -eq 0 ] || die "--pid cannot be used with a command"
+            # The supervisor watches this PID, which the command inherits.
+            start_hold command $$ 0 "${cmd[0]}" || die "failed to take the lid lock"
+            announce $$ 0 "${cmd[0]}" >&2
+            exec "${cmd[@]}"
+        fi
+        secs=$(parse_duration "${dur:-$DEFAULT_FOR}") || die "not a duration: $dur (use 90, 30m, 4h)"
+        if [ "$NAME" = claude-awake ]; then
+            pids+=("${nums[@]}")
+            if [ ${#pids[@]} -eq 0 ]; then
+                pids=("$(claude_ancestor)") || die "not inside a claude session; pass a pid"
+            fi
+        elif [ ${#nums[@]} -gt 0 ]; then
+            die "unexpected argument: ${nums[0]} (a process to hold for goes after --pid)"
+        fi
+        if [ ${#pids[@]} -eq 0 ]; then
+            [ "$secs" -gt 0 ] || die "--for 0 needs --pid or a command: nothing else would end the hold"
+            start_hold time - "$secs" "${dur:-$DEFAULT_FOR}" || die "failed to take the lid lock"
+            announce - "$secs" ''
+            exit 0
+        fi
+        rc=0
+        for pid in "${pids[@]}"; do
+            comm=$(ps -o comm= -p "$pid" 2>/dev/null) || { echo "$NAME: no such process: $pid" >&2; rc=1; continue; }
+            if [ "$NAME" = claude-awake ] && [ "$comm" != claude ]; then
+                echo "note: $pid is '$comm', not a claude session; holding anyway" >&2
+            fi
+            if start_hold pid "$pid" "$secs" "process $pid ($comm)"; then
+                announce "$pid" "$secs" "process $pid"
+            else
+                echo "$NAME: failed to take the lid lock for $pid" >&2
+                rc=1
+            fi
+        done
+        exit $rc
+        ;;
+esac
