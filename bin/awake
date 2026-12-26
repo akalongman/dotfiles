@@ -136,7 +136,7 @@ claude_ancestor() { # prints the nearest ancestor whose comm is claude
 
 LOG='' HOLD_KIND=''
 ZONE_DIRS=() ZONE_NAMES=() FAN_DIR='' GPU_DEV=''
-LID=NA AC=NA BAT_PCT=NA BAT_W=NA LOAD1=NA HOT_NAME='' HOT_MC=0 ZONE_VALUES='' FAN1=NA FAN2=NA PANEL=NA GPU=NA
+LID=NA AC=NA BAT_PCT=NA BAT_W=NA LOAD1=NA HOT_NAME='' HOT_MC=0 ZONE_VALUES='' FAN1=NA FAN2=NA PANEL=NA GPU=NA KBD=NA
 
 first() { # file: prints its first line, NA when it cannot be read
     local v
@@ -193,7 +193,7 @@ sample_read() {
     local d v
     lid_read
     zones_read
-    AC=NA BAT_PCT=NA BAT_W=NA LOAD1=NA FAN1=NA FAN2=NA PANEL=NA GPU=NA
+    AC=NA BAT_PCT=NA BAT_W=NA LOAD1=NA FAN1=NA FAN2=NA PANEL=NA GPU=NA KBD=NA
     for d in "$ROOT"/sys/class/power_supply/A*/online; do AC=$(first "$d"); done
     for d in "$ROOT"/sys/class/power_supply/BAT*; do
         [ -d "$d" ] || continue
@@ -212,6 +212,8 @@ sample_read() {
     [ -n "$PANEL" ] || PANEL=NA
     # The GPU's power state only: asking its driver for a temperature would wake it.
     [ -n "$GPU_DEV" ] && GPU=$(first "$GPU_DEV/power/runtime_status")
+    # The keyboard light's level, 0 off: the panel's power-save mode does not cover it.
+    for d in "$ROOT"/sys/class/leds/*kbd_backlight/brightness; do KBD=$(first "$d"); done
 }
 
 log_open() { # starts this hold's log and removes all but the newest KEEP_LOGS
@@ -221,7 +223,7 @@ log_open() { # starts this hold's log and removes all but the newest KEEP_LOGS
     {
         printf 'time\tevent\tdetail\tlid\tac\tbat_pct\tbat_w\tload1\thottest'
         [ ${#ZONE_NAMES[@]} -eq 0 ] || printf '\t%s' "${ZONE_NAMES[@]}"
-        printf '\tfan1_rpm\tfan2_rpm\tdisplay\tgpu_power\n'
+        printf '\tfan1_rpm\tfan2_rpm\tdisplay\tgpu_power\tkbd_light\n'
     } > "$LOG" || return 1
     files=("$STATE_DIR"/*.tsv)
     n=$((${#files[@]} - KEEP_LOGS))
@@ -231,9 +233,9 @@ log_open() { # starts this hold's log and removes all but the newest KEEP_LOGS
 
 log_event() { # event [detail]: one line from the last sample, synced so it survives a power-off
     [ -n "$LOG" ] || return 0
-    printf '%(%Y-%m-%dT%H:%M:%S)T\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s%s\t%s\t%s\t%s\t%s\n' -1 \
+    printf '%(%Y-%m-%dT%H:%M:%S)T\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s%s\t%s\t%s\t%s\t%s\t%s\n' -1 \
         "$1" "${2:-}" "$LID" "$AC" "$BAT_PCT" "$BAT_W" "$LOAD1" "$(hottest)" "$ZONE_VALUES" \
-        "$FAN1" "$FAN2" "$PANEL" "$GPU" >> "$LOG"
+        "$FAN1" "$FAN2" "$PANEL" "$GPU" "$KBD" >> "$LOG"
     sync "$LOG"
 }
 
