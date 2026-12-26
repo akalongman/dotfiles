@@ -209,7 +209,13 @@ mkroot() { # a laptop on the charger at 80%, lid open, SEN1 at 56 C
     echo 2500 > "$r/sys/class/hwmon/hwmon0/fan2_input"
     mkdir -p "$r/sys/class/leds/tpacpi::kbd_backlight"
     echo 2 > "$r/sys/class/leds/tpacpi::kbd_backlight/brightness"
+    mkdir -p "$r/sys/firmware/acpi"
+    echo balanced > "$r/sys/firmware/acpi/platform_profile"
 }
+# log column: the named column of the log's first sample line
+sample_col() { python3 -I -c 'import csv,sys
+for r in csv.DictReader(open(sys.argv[1]), delimiter="\t"):
+    if r["event"] == "sample": print(r.get(sys.argv[2], "no such column")); break' "$1" "$2"; }
 logof() { ls "$T"/state/awake/*-"$1".tsv 2>/dev/null; }
 export AWAKE_WATCH=1
 mkroot
@@ -224,12 +230,14 @@ assert_contains "$(grep -P '\tsample\t' "$log" | head -n 1)" "$(printf '\tNA\t')
 assert_contains "$(grep -P '\tsample\t' "$log" | head -n 1)" "$(printf '\t2400\t2500\t0\t')" "a sample has the fans and the display power"
 assert_eq "$(tail -n 1 "$log" | cut -f2,3)" "$(printf 'end\ttime')" "the last line is the end with its reason"
 assert_eq "$(python3 -I -c 'import csv,sys; print(len({len(r) for r in csv.reader(open(sys.argv[1]), delimiter="\t")}))' "$log")" "1" "every line has the header's column count"
-assert_eq "$(head -n 1 "$log" | rev | cut -f1 | rev)" "kbd_light" "the last column is the keyboard light"
-assert_eq "$(grep -P '\tsample\t' "$log" | head -n 1 | rev | cut -f1 | rev)" "2" "a sample has the keyboard light's level"
+assert_contains "$(head -n 1 "$log")" "$(printf '\tgpu_power\tkbd_light\tprofile')" "the header ends with the keyboard light and the profile"
+assert_eq "$(sample_col "$log" kbd_light)" "2" "a sample has the keyboard light's level"
+assert_eq "$(sample_col "$log" profile)" "balanced" "a sample has the firmware's power profile"
 
-rm -r "$T/root/sys/class/leds"
+rm -r "$T/root/sys/class/leds" "$T/root/sys/firmware"
 "$A" --for 1s >/dev/null; id=$(holds); log=$(logof "$id"); wait_for 3 no_holds
-assert_eq "$(grep -P '\tsample\t' "$log" | head -n 1 | rev | cut -f1 | rev)" "NA" "a laptop without a keyboard light reads NA"
+assert_eq "$(sample_col "$log" kbd_light)" "NA" "a laptop without a keyboard light reads NA"
+assert_eq "$(sample_col "$log" profile)" "NA" "a laptop without a firmware profile reads NA"
 mkroot
 
 for i in $(seq 10 31); do : > "$T/state/awake/2026-01-$i-0000-1.tsv"; done
