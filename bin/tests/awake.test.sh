@@ -335,6 +335,7 @@ wait_for 3 no_holds
 # --- the session lock and the screen ---------------------------------------
 
 screen_calls() { grep -E 'set-property|ScreenSaver' "$T/busctl.log"; }
+guard_gone() { ! pgrep -f "awake __guard $1\$" >/dev/null; } # id: the hold's panel guard no longer runs
 
 mkroot; : > "$T/busctl.log"; sleeper_hold
 setlid closed
@@ -352,8 +353,50 @@ assert_eq "$(count 'PowerSaveMode i' "$T/busctl.log")" "2" "one panel call per l
 
 mkroot; setlid closed; : > "$T/busctl.log"; sleeper_hold
 assert_ok "a hold started under a closed lid turns the panel off" wait_for 2 grep -q 'PowerSaveMode i 3' "$T/busctl.log"
+id=$(holds)
 "$A" --release all >/dev/null
-assert_contains "$(screen_calls | tail -n 1)" "PowerSaveMode i 0" "a hold that ends under a closed lid turns the panel on last"
+sleep 1
+assert_eq "$(count 'PowerSaveMode i 0' "$T/busctl.log")" "0" "a hold that ends under a closed lid leaves the panel off"
+setlid open
+assert_ok "and the panel comes back when the lid opens" wait_for 3 grep -qx 0 "$T/panel"
+assert_ok "and nothing of the hold is left running" wait_for 3 guard_gone "$id"
+kill "$p"
+
+# A supervisor that dies without its end (kill -9, a fault): the panel it
+# switched off stays off while the lid is closed and comes back when it opens.
+mkroot; : > "$T/busctl.log"; sleeper_hold
+setlid closed
+wait_for 2 grep -qx 3 "$T/panel"
+kill -9 "$id"
+sleep 1.5
+assert_eq "$(count 'PowerSaveMode i 0' "$T/busctl.log")" "0" "a killed supervisor's panel stays off under the closed lid"
+setlid open
+assert_ok "and comes back when the lid opens" wait_for 3 grep -qx 0 "$T/panel"
+assert_ok "and its guard ends" wait_for 3 guard_gone "$id"
+assert_nofile "$T/run/awake/$id.panel" "and its panel mark is gone"
+kill "$p"
+
+mkroot; : > "$T/busctl.log"; sleeper_hold
+kill -9 "$id"
+assert_ok "a supervisor killed with the panel on leaves no guard" wait_for 3 guard_gone "$id"
+assert_eq "$(screen_calls | wc -l)" "0" "and its guard makes no panel call"
+kill "$p"
+
+mkroot; : > "$T/busctl.log"; sleeper_hold
+"$A" --release all >/dev/null
+assert_ok "a hold that ends with the panel on leaves no guard" wait_for 3 guard_gone "$id"
+kill "$p"
+
+# The mark is the guard's order: without it the guard touches nothing.
+mkroot; : > "$T/busctl.log"; sleeper_hold
+setlid closed
+wait_for 2 grep -qx 3 "$T/panel"
+kill -9 "$id"
+rm -f "$T/run/awake/$id.panel"
+assert_ok "a guard whose mark was removed ends" wait_for 3 guard_gone "$id"
+setlid open
+sleep 0.5
+assert_eq "$(count 'PowerSaveMode i 0' "$T/busctl.log")" "0" "and switches nothing on"
 kill "$p"
 
 mkroot; setlid closed; : > "$T/busctl.log"
@@ -377,7 +420,10 @@ assert_eq "$(cat "$T/panel")" "3" "a hold that ends under a closed lid leaves th
 echo 0 > "$T/panel"
 assert_ok "a panel that came back on under the closed lid is switched off again" wait_for 2 grep -qx 3 "$T/panel"
 "$A" --release "$id2" >/dev/null
-assert_eq "$(cat "$T/panel")" "0" "the last hold to end switches the panel on"
+sleep 1
+assert_eq "$(cat "$T/panel")" "3" "the last hold to end under a closed lid leaves the panel off too"
+setlid open
+assert_ok "and the panel comes back when the lid opens" wait_for 3 grep -qx 0 "$T/panel"
 kill "$p"
 
 mkroot; echo performance > "$T/profile"; two_holds

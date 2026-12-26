@@ -443,9 +443,12 @@ session_retry() { # after a sample: a lock that failed at the closing is tried a
 screen_set() { # off|on: the compositor's power-save mode, 3 off and 0 on
     local mode=0
     # Noted before the call: an end that lands during it still switches the panel on.
-    if [ "$1" = off ]; then mode=3 SCREEN_OFF=1; fi
+    if [ "$1" = off ]; then
+        mode=3 SCREEN_OFF=1
+        : > "$(panel_mark $$)"
+    fi
     if timeout 5 busctl --user set-property "${MUTTER[@]}" PowerSaveMode i "$mode" >/dev/null 2>&1; then
-        [ "$1" = off ] || SCREEN_OFF=0
+        [ "$1" = off ] || { SCREEN_OFF=0; rm -f "$(panel_mark "${GUARDED:-$$}")"; }
     elif [ "$SCREEN_FAILED" = 0 ]; then
         SCREEN_FAILED=1
         log_event sample "the panel call failed"
@@ -457,24 +460,48 @@ docked() { # logind's own test for a dock or an external display, where a closed
         org.freedesktop.login1.Manager Docked 2>/dev/null)" = "b true" ]
 }
 
-other_watchers() { # another hold with a watcher is live: it still wants the panel off
-    local id
-    for id in $(live_ids); do
-        [ "$id" != "$$" ] && [ -n "$(field "$(record "$id")" log)" ] && return 0
-    done
-    return 1
-}
-
 screen_keep_off() { # after a sample: a panel that came back on under the closed lid goes off again
     [ "$SCREEN_WANT_OFF" = 1 ] && [ "$LID" = closed ] && [ "$PANEL" = 0 ] && screen_set off
     return 0
 }
 
-screen_end() { # at the end of a hold: on again, unless the lid is closed and another hold watches
+screen_end() { # at the end of a hold: on again, but never under a closed lid. There the guard does it once the lid opens.
     [ "$SCREEN_OFF" = 1 ] || return 0
     lid_read
-    [ "$LID" = closed ] && other_watchers && return 0
-    screen_set on
+    [ "$LID" = closed ] || screen_set on
+    return 0
+}
+
+# The panel guard: one small process per watching hold, in a session of its
+# own. It waits for the supervisor to go, by its end or by a kill -9, and
+# while the panel mark of that hold exists it waits for the lid to open, then
+# switches the panel on. It never does so under a closed lid: a lit panel
+# there is heat nobody sees. Removing the mark calls the guard off.
+panel_mark() { printf '%s/%s.panel' "$RUN_DIR" "$1"; }
+
+guard_start() {
+    rm -f "$(panel_mark $$)"
+    setsid "$SELF" __guard $$ </dev/null >/dev/null 2>&1 &
+}
+
+guard() { # id of the supervisor
+    local mark n
+    GUARDED=$1
+    mark=$(panel_mark "$1")
+    tail --pid="$1" -s 0.5 -f /dev/null 2>/dev/null
+    SCREEN_OFF=1
+    for n in $(seq 20); do # 20 tries at a bus that fails, then the mark goes and the guard with it
+        while [ -e "$mark" ]; do
+            lid_read
+            [ "$LID" = closed ] || break
+            sleep 0.5
+        done
+        [ -e "$mark" ] || return 0
+        screen_set on
+        [ -e "$mark" ] || return 0
+        sleep 0.5
+    done
+    rm -f "$mark"
 }
 
 lid_step() { # every tick: acts on a change of the lid
@@ -519,6 +546,7 @@ watch_init() { # before the hold's record is written
 on_start() {
     local detail=$HOLD_KIND
     watching || return 0
+    guard_start
     [ "$LEVELS" = on ] || detail+="; heat levels off"
     sample_read
     log_event start "$detail"
@@ -551,7 +579,7 @@ on_sample() {
 on_end() { # reason [detail]
     watching || return 0
     profile_drop
-    # Back on before the lock goes: after a resume nobody else would do it.
+    # On again under an open lid. Under a closed one the guard does it later.
     screen_end
     case $1 in heat | battery) notice "$2" ;; esac
     log_event end "$1"
@@ -722,6 +750,11 @@ do_release() { # id...|all; under the name claude-awake the numbers are session 
         sleep 0.05
     done
 }
+
+if [ "${1:-}" = __guard ]; then
+    guard "$2"
+    exit
+fi
 
 if [ "${1:-}" = __supervise ]; then
     shift
