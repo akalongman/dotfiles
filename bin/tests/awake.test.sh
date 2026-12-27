@@ -59,8 +59,10 @@ case $1 in
     list-holds) cat "$D"/* 2>/dev/null; : ;; # an empty list is an answer too: the real one exits 0
 esac'
 # The compositor remembers the panel's power-save mode; logind reports a dock
-# or an external display when the marker file exists. With bus-fail every
-# call that changes something fails, as on a session bus that is gone.
+# or an external display when the marker file exists; UPower sets the
+# keyboard light, whose level is a file of the tree. With bus-fail every
+# call that changes something fails, as on a session bus that is gone, and
+# with kbd-fail the keyboard light's alone.
 fake busctl busctl '
 case "$*" in
     *set-property*|*" call "*|call*) [ ! -e '"$T"'/bus-fail ] || exit 1 ;;
@@ -69,6 +71,9 @@ case "$*" in
     *get-property*Docked*) if [ -e '"$T"'/docked ]; then echo "b true"; else echo "b false"; fi ;;
     *get-property*PowerSaveMode*) echo "i $(cat '"$T"'/panel 2>/dev/null || echo 0)" ;;
     *set-property*PowerSaveMode*) for a; do last=$a; done; echo "$last" > '"$T"'/panel ;;
+    *KbdBacklight*SetBrightness*)
+        [ ! -e '"$T"'/kbd-fail ] || exit 1
+        for a; do last=$a; done; echo "$last" > '"$T"'/root/sys/class/leds/tpacpi::kbd_backlight/brightness ;;
 esac'
 fake paplay paplay '[ ! -e '"$T"'/paplay-slow ] || sleep 0.4'
 fake notify-send notify-send ''
@@ -205,7 +210,10 @@ mkroot() { # a laptop on the charger at 80%, lid open, SEN1 at 56 C
     wait_for 3 no_marks
     echo 0 > "$T/panel"
 }
-no_marks() { ! ls "$T"/run/awake/*.panel "$T"/run/awake/*.kbd >/dev/null 2>&1; }
+no_marks() { # no panel mark and no keyboard note is left
+    local f
+    for f in "$T"/run/awake/*.panel "$T"/run/awake/*.kbd; do [ ! -e "$f" ] || return 1; done
+}
 setprofile() { # what the owner or the desktop does: the daemon's profile, and the firmware's name for it
     echo "$1" > "$T/profile"
     case $1 in power-saver) echo low-power ;; *) echo "$1" ;; esac > "$T/root/sys/firmware/acpi/platform_profile"
@@ -303,11 +311,12 @@ assert_eq "$(count dialog-warning "$T/paplay.log")" "$n" "the sound stops after 
 settemp 60000
 assert_ok "calm for its time goes one rung up" wait_for 3 grep -qP '\tstep\tbalanced: calm' "$log"
 assert_ok "and after the same time again, to the top" wait_for 3 grep -qP '\tstep\tperformance: calm' "$log"
+sleep 0.3
 assert_eq "$(ladder wait)" "600" "the wait is the calm time until a step up is undone"
 settemp 82000
 assert_ok "82 C from the top goes to power-saver" wait_for 2 grep -qx power-saver "$T/profile"
 assert_eq "$(steps | tail -n 2 | cut -d: -f1 | tr '\n' ' ')" "performance power-saver " "in one step, over the rung between"
-assert_eq "$(ladder wait)" "1200" "a step down after a step up doubles the wait"
+assert_ok "a step down after a step up doubles the wait" wait_for 2 ladder_is wait 1200
 setlid open
 assert_ok "at the opening the top rung's profile is set again" wait_for 2 grep -qx performance "$T/profile"
 assert_ok "and the ladder's state is gone" wait_for 2 test ! -e "$T/run/awake/ladder"
@@ -360,7 +369,7 @@ settemp 76000
 wait_for 2 grep -qx balanced "$T/profile"
 setprofile power-saver
 assert_ok "a profile picked during the hold is seen" wait_for 2 grep -qP '\tstep\tpower-saver: picked' "$log"
-assert_eq "$(ladder top)" "power-saver" "and becomes the top rung"
+assert_ok "and becomes the top rung" wait_for 2 ladder_is top power-saver
 settemp 60000; sleep 1.2
 assert_eq "$(cat "$T/profile")" "power-saver" "so calm does not go above it"
 "$A" --release all >/dev/null
@@ -537,12 +546,12 @@ mkroot; : > "$T/busctl.log"; sleeper_hold
 assert_ok "a hold that ends with the panel on leaves no guard" wait_for 3 guard_gone "$id"
 kill "$p"
 
-# The mark is the guard's order: without it the guard touches nothing.
+# The mark and the note are the guard's order: without them it touches nothing.
 mkroot; : > "$T/busctl.log"; sleeper_hold
 setlid closed
 wait_for 2 grep -qx 3 "$T/panel"
 kill -9 "$id"
-rm -f "$T/run/awake/$id.panel"
+rm -f "$T/run/awake/$id.panel" "$T/run/awake/$id.kbd"
 assert_ok "a guard whose mark was removed ends" wait_for 3 guard_gone "$id"
 setlid open
 sleep 0.5
@@ -790,6 +799,75 @@ setlid open
 wait_for 2 grep -qP '\tlid-open\t' "$log"
 rm "$T/bus-fail"
 assert_ok "a panel call that failed at the opening is tried again" wait_for 3 grep -qx 0 "$T/panel"
+"$A" --release all >/dev/null; kill "$p"
+
+# --- the keyboard light -----------------------------------------------------
+
+kbd() { cat "$T/root/sys/class/leds/tpacpi::kbd_backlight/brightness"; }
+kbd_is() { [ "$(kbd)" = "$1" ]; }
+there_and_back() { setlid closed; wait_for 2 grep -qP '\tlid-closed\t' "$log"; setlid open; wait_for 2 grep -qP '\tlid-open\t' "$log"; }
+
+mkroot; sleeper_hold
+setlid closed
+assert_ok "lid closed puts the keyboard light out" wait_for 2 kbd_is 0
+assert_eq "$(cat "$T/run/awake/$id.kbd" 2>&1)" "2" "and notes the level it had"
+setlid open
+assert_ok "lid open sets the noted level again" wait_for 2 kbd_is 2
+assert_ok "and the note is gone" wait_for 2 test ! -e "$T/run/awake/$id.kbd"
+"$A" --release all >/dev/null; kill "$p"
+
+mkroot; sleeper_hold
+setlid closed; wait_for 2 kbd_is 0
+"$A" --release all >/dev/null; sleep 1
+assert_eq "$(kbd)" "0" "a hold that ends under a closed lid leaves the keyboard light off"
+setlid open
+assert_ok "and the guard sets it again when the lid opens" wait_for 3 kbd_is 2
+kill "$p"
+
+mkroot; sleeper_hold
+setlid closed; wait_for 2 kbd_is 0
+kill -9 "$id"; sleep 1.5
+assert_eq "$(kbd)" "0" "a killed supervisor's keyboard light stays off under the closed lid"
+setlid open
+assert_ok "and comes back when the lid opens" wait_for 3 kbd_is 2
+assert_ok "and that guard ends" wait_for 3 guard_gone "$id"
+kill "$p"
+
+mkroot; two_holds
+setlid closed; wait_for 2 kbd_is 0; sleep 0.5
+setlid open
+assert_ok "two holds set the level again that the light had" wait_for 3 kbd_is 2
+sleep 0.5
+assert_eq "$(kbd)" "2" "and neither puts it out after the other"
+"$A" --release all >/dev/null; kill "$p"
+
+mkroot; echo 0 > "$T/root/sys/class/leds/tpacpi::kbd_backlight/brightness"; : > "$T/busctl.log"; sleeper_hold
+there_and_back
+assert_eq "$(count SetBrightness "$T/busctl.log")" "0" "a keyboard light that is off is left alone"
+"$A" --release all >/dev/null; kill "$p"
+
+mkroot; rm -r "$T/root/sys/class/leds"; : > "$T/busctl.log"; sleeper_hold
+there_and_back
+assert_eq "$(count SetBrightness "$T/busctl.log")" "0" "a laptop without a keyboard light gets no call"
+"$A" --release all >/dev/null; kill "$p"
+
+mkroot; touch "$T/docked"; sleeper_hold
+setlid closed; wait_for 2 grep -qP '\tlid-closed\tdocked' "$log"; sleep 0.3
+assert_eq "$(kbd)" "2" "a docked laptop keeps its keyboard light"
+"$A" --release all >/dev/null; kill "$p"
+
+mkroot; touch "$T/kbd-fail"; sleeper_hold
+setlid closed
+assert_ok "a keyboard light call that fails is logged" wait_for 2 grep -qP '\tsample\tthe keyboard light call failed\t' "$log"
+sleep 0.5
+assert_eq "$(events 'sample\tthe keyboard light call failed')" "1" "once"
+rm "$T/kbd-fail"
+assert_ok "and tried again until the light is out" wait_for 2 kbd_is 0
+touch "$T/kbd-fail"
+setlid open; wait_for 2 grep -qP '\tlid-open\t' "$log"; sleep 0.3
+assert_eq "$(kbd)" "0" "precondition: the call at the opening failed"
+rm "$T/kbd-fail"
+assert_ok "a call that failed at the opening is tried again too" wait_for 2 kbd_is 2
 "$A" --release all >/dev/null; kill "$p"
 
 # --- the report ------------------------------------------------------------

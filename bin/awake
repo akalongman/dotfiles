@@ -363,6 +363,19 @@ blind_step() { # after a sample: says once that a level lost its readings, and o
 # killed leaves the laptop on the rung it was on, the cool side.
 
 LADDER="$RUN_DIR/ladder" LIMIT_MARK="$RUN_DIR/limit" ADOPTED=0
+# A release that lands in the middle of a step waits for its end: a step cut
+# off between the daemon's answer and the state's file would leave a profile
+# set that the ladder knows nothing of.
+IN_STEP=0 RELEASE_DUE=0 ENDING=0
+
+on_signal() { if [ "$IN_STEP" = 1 ]; then RELEASE_DUE=1; else hold_end released; fi; }
+
+step_done() { # the end of a step: the lock goes, and a release that waited is acted on
+    ladder_unlock
+    IN_STEP=0
+    [ "$RELEASE_DUE" = 1 ] && [ "$ENDING" = 0 ] && hold_end released
+    return 0
+}
 declare -A L=()
 LADDER_KEYS=(top rung asked ease_since warn_since calm_since wait upped warn warn_at last retry_at rests
     ease_mc warn_mc limit_mc ease_ms warn_ms calm_ms members)
@@ -441,7 +454,8 @@ ladder_set() { # profile why: asks the daemon, and believes the firmware's file
 ladder_step() { # after a sample under a closed lid: one step of the ladder, under its lock
     local m was=0 thr want='' lvl up
     [ "$LEVELS" = on ] || return 0
-    ladder_lock || return 0
+    IN_STEP=1
+    ladder_lock || { step_done; return 0; }
     now_ms
     profile_now
     if ladder_load; then
@@ -531,12 +545,13 @@ ladder_step() { # after a sample under a closed lid: one step of the ladder, und
         fi
     fi
     ladder_save
-    ladder_unlock
+    step_done
 }
 
 ladder_out() { # open|end: this hold leaves the ladder. At the opening, or as its last member, the top rung's profile is set again.
     [ "$LEVELS" = on ] || return 0
-    ladder_lock || return 0
+    IN_STEP=1
+    ladder_lock || { step_done; return 0; }
     now_ms
     if ladder_load; then
         members_prune
@@ -550,12 +565,13 @@ ladder_out() { # open|end: this hold leaves the ladder. At the opening, or as it
             ladder_save
         fi
     fi
-    ladder_unlock
+    step_done
 }
 
 limit_end() { # reason: a limit under a closed lid, which is the machine's: power-saver, the alarm, every hold ended, the suspend asked for
     local id t follow=0
     # From here a release changes nothing: the end keeps its reason, its alarm and its notice.
+    ENDING=1
     trap : TERM INT HUP
     log_event limit "$1"
     if ladder_lock; then
@@ -627,6 +643,44 @@ screen_set() { # off|on: the compositor's power-save mode, 3 off and 0 on
     fi
 }
 
+# The keyboard light is not the panel's: under a closed lid it burns on. A
+# hold that finds it above 0 notes the level in a file of its own and puts it
+# out; the hold that noted a level sets it again under an open lid. A second
+# hold finds 0 and notes nothing, so two holds cannot hand each other the
+# wrong level.
+KBD_FAILED=0
+KBD_CALL=(org.freedesktop.UPower /org/freedesktop/UPower/KbdBacklight org.freedesktop.UPower.KbdBacklight)
+
+kbd_note() { printf '%s/%s.kbd' "$RUN_DIR" "$1"; }
+
+kbd_set() { timeout -k 2 5 busctl --system call "${KBD_CALL[@]}" SetBrightness i "$1" >/dev/null 2>&1; }
+
+kbd_failed() {
+    [ "$KBD_FAILED" = 0 ] || return 0
+    KBD_FAILED=1
+    log_event sample "the keyboard light call failed"
+}
+
+kbd_off() { # under a closed lid, at the closing and at every sample: also a light that came back
+    local d v=NA
+    for d in "$ROOT"/sys/class/leds/*kbd_backlight/brightness; do v=$(first "$d"); done
+    { [[ $v =~ ^[0-9]+$ ]] && [ "$v" -gt 0 ]; } || return 0
+    [ -e "$(kbd_note $$)" ] || printf '%s\n' "$v" > "$(kbd_note $$)"
+    kbd_set 0 || kbd_failed
+}
+
+kbd_on() { # id: under an open lid, the level that hold noted; the note goes once the call worked
+    local f v
+    f=$(kbd_note "$1")
+    [ -e "$f" ] || return 0
+    v=$(first "$f")
+    if [[ $v =~ ^[0-9]+$ ]] && ! kbd_set "$v"; then
+        kbd_failed
+        return 1
+    fi
+    rm -f "$f"
+}
+
 docked() { # logind's own test for a dock or an external display, where a closed lid suspends nothing
     [ "$(timeout -k 2 5 busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
         org.freedesktop.login1.Manager Docked 2>/dev/null)" = "b true" ]
@@ -634,54 +688,59 @@ docked() { # logind's own test for a dock or an external display, where a closed
 
 screen_keep() { # after a sample: the panel follows the lid, also after a call that failed
     if [ "$LID" = closed ]; then
-        # A panel that came back on under the closed lid goes off again.
+        # A panel that came back on under the closed lid goes off again, and so does the keyboard light.
         [ "$SCREEN_WANT_OFF" = 1 ] && [ "$PANEL" = 0 ] && screen_set off
-    elif [ "$LID" = open ] && [ "$LAST_LID" = open ] && [ "$SCREEN_OFF" = 1 ]; then
-        # The call at the opening failed (the opening itself is lid_step's): no key
+        [ "$UNDER" = 1 ] && kbd_off
+    elif [ "$LID" = open ] && [ "$LAST_LID" = open ]; then
+        # A call at the opening failed (the opening itself is lid_step's): no key
         # press wakes this panel, so it is tried until it works.
-        screen_set on
+        [ "$SCREEN_OFF" = 1 ] && screen_set on
+        kbd_on $$
     fi
     return 0
 }
 
-screen_end() { # at the end of a hold: on again under a lid that reads open. Under a closed or unreadable one the guard does it later.
-    [ "$SCREEN_OFF" = 1 ] || return 0
+screen_end() { # at the end of a hold: panel and keyboard light on again under a lid that reads open. Under a closed or unreadable one the guard does it later.
     lid_read
-    [ "$LID" = open ] && screen_set on
+    [ "$LID" = open ] || return 0
+    [ "$SCREEN_OFF" = 1 ] && screen_set on
+    kbd_on $$
     return 0
 }
 
 # The panel guard: one small process per watching hold, in a session of its
 # own. It waits for the supervisor to go, by its end or by a kill -9, and
-# while the panel mark of that hold exists it waits for the lid to open, then
-# switches the panel on. It never does so under a closed lid: a lit panel
-# there is heat nobody sees. Removing the mark calls the guard off.
+# while that hold's panel mark or keyboard note exists it waits for the lid to
+# read open, then switches the panel on and sets the keyboard light again. It
+# never does so under a closed lid: light there is heat nobody sees. Removing
+# the mark and the note calls the guard off.
 panel_mark() { printf '%s/%s.panel' "$RUN_DIR" "$1"; }
 
 guard_start() {
-    rm -f "$(panel_mark $$)"
+    rm -f "$(panel_mark $$)" "$(kbd_note $$)"
     setsid "$SELF" __guard $$ </dev/null >/dev/null 2>&1 &
 }
 
 guard() { # id of the supervisor
-    local mark n
+    local mark note n
     GUARDED=$1
-    mark=$(panel_mark "$1")
+    mark=$(panel_mark "$1") note=$(kbd_note "$1")
     tail --pid="$1" -s 0.5 -f /dev/null 2>/dev/null
     SCREEN_OFF=1
-    for n in $(seq 1200); do # ten minutes of tries at a bus that fails, then the mark goes and the guard with it
-        while [ -e "$mark" ]; do
+    for n in $(seq 1200); do # ten minutes of tries at a bus that fails, then mark and note go and the guard with them
+        while [ -e "$mark" ] || [ -e "$note" ]; do
             lid_read
             # Only a lid that reads open: one that cannot be read may be closed.
             [ "$LID" = open ] && break
             sleep 0.5
         done
-        [ -e "$mark" ] || return 0
-        screen_set on
-        [ -e "$mark" ] || return 0
+        [ -e "$mark" ] || [ -e "$note" ] || return 0
+        [ ! -e "$mark" ] || screen_set on
+        kbd_on "$1"
+        [ -e "$mark" ] || [ -e "$note" ] || return 0
         sleep 0.5
     done
-    rm -f "$mark"
+    rm -f "$mark" "$note"
 }
 
 lid_step() { # every tick: acts on a change of the lid
@@ -697,6 +756,7 @@ lid_step() { # every tick: acts on a change of the lid
                 SCREEN_WANT_OFF=1
                 session_lock || { LOCK_OWED=1; detail="the session lock failed"; }
                 screen_set off
+                kbd_off
                 log_event lid-closed "$detail"
             fi
             ;;
@@ -710,6 +770,7 @@ lid_step() { # every tick: acts on a change of the lid
                 SCREEN_WANT_OFF=0
                 screen_set on
             fi
+            kbd_on $$
             log_event lid-open
             ;;
         *) return 0 ;;
@@ -804,6 +865,7 @@ lock_drop() {
 hold_end() { # reason [detail]: the only way a hold ends
     # A handler that does nothing, not an ignored signal: a child would
     # inherit that, and no `timeout` below could end one that hangs.
+    ENDING=1
     trap : TERM INT HUP
     on_end "$1" "${2:-}"
     lock_drop
@@ -820,7 +882,7 @@ supervise() { # kind target seconds label token start
     # The label is free text (a command or a process name): no control
     # character of it may reach the record, where a newline would start a field.
     local kind=$1 target=$2 secs=$3 label=${4//[[:cntrl:]]/ } token=$5 tstart=${6:-} tick=0 ends=0 ends_ms=0
-    trap 'hold_end released' TERM INT HUP
+    trap on_signal TERM INT HUP
     lock_take "$label"
     # A refused lock (no polkit grant, no logind) leaves no record, only its
     # reason for the front end.
