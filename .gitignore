@@ -210,7 +210,6 @@ __pycache__/
 # link script and are never tracked (not even the symlinks).
 bin/*
 !bin/awake
-!bin/claude-awake
 !bin/disable-kvm
 !bin/elk-start
 !bin/elk-stop

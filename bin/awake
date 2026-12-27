@@ -21,9 +21,7 @@
 #   awake --release ID...|all           end holds early
 #
 # DURATION is a number with an optional s, m, h or d (30m, 4h). 0 means no
-# cap and needs a PID. Under the name claude-awake a bare PID is a Claude
-# Code session to hold for, no PID means the nearest `claude` ancestor, and a
-# session gets one hold only.
+# cap and needs a PID.
 set -u
 
 NAME=${0##*/}
@@ -125,28 +123,6 @@ live_ids() { # prints the ids of the live holds and drops the records of dead on
         id=${f##*/}; id=${id%.hold}
         if alive "$id"; then echo "$id"; else rm -f "$f"; fi
     done
-}
-
-hold_for() { # pid: prints the id of a live hold on that process
-    local id f
-    for id in $(live_ids); do
-        f=$(record "$id")
-        if [ "$(field "$f" kind)" = pid ] && [ "$(field "$f" target)" = "$1" ]; then
-            printf '%s' "$id"
-            return 0
-        fi
-    done
-    return 1
-}
-
-claude_ancestor() { # prints the nearest ancestor whose comm is claude
-    local p=$PPID
-    for _ in 1 2 3 4 5 6 7 8; do
-        [ "$p" -gt 1 ] 2>/dev/null || return 1
-        if [ "$(ps -o comm= -p "$p" 2>/dev/null)" = claude ]; then printf '%s' "$p"; return 0; fi
-        p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
-    done
-    return 1
 }
 
 # --- the watcher: samples and the log ---------------------------------------
@@ -1258,13 +1234,11 @@ do_report() { # [n]: the newest hold's log summed up, or the nth newest
         }' "$f"
 }
 
-do_release() { # id...|all; under the name claude-awake the numbers are session PIDs
-    local want=" $* " id key left released=()
+do_release() { # id...|all
+    local want=" $* " id left released=()
     for id in $(live_ids); do
-        key=$id
-        [ "$NAME" = claude-awake ] && key=$(field "$(record "$id")" target)
         case $want in
-            *" all "* | *" $key "*)
+            *" all "* | *" $id "*)
                 kill "$id" 2>/dev/null && { released+=("$id"); echo "released hold $id"; }
                 ;;
         esac
@@ -1317,10 +1291,7 @@ case $mode in
     list) do_list ;;
     report) do_report "${nums[0]:-1}" ;;
     release)
-        if [ ${#nums[@]} -eq 0 ]; then
-            [ "$NAME" = claude-awake ] || die "which hold? pass an id from --list, or all"
-            nums=("$(claude_ancestor)") || die "which session? pass a pid or all"
-        fi
+        [ ${#nums[@]} -gt 0 ] || die "which hold? pass an id from --list, or all"
         do_release "${nums[@]}"
         ;;
     hold)
@@ -1336,14 +1307,7 @@ case $mode in
             exec "${cmd[@]}"
         fi
         secs=$(parse_duration "${dur:-$DEFAULT_FOR}") || die "not a duration: $dur (use 90, 30m, 4h)"
-        if [ "$NAME" = claude-awake ]; then
-            pids+=("${nums[@]}")
-            if [ ${#pids[@]} -eq 0 ]; then
-                pids=("$(claude_ancestor)") || die "not inside a claude session; pass a pid"
-            fi
-        elif [ ${#nums[@]} -gt 0 ]; then
-            die "unexpected argument: ${nums[0]} (a process to hold for goes after --pid)"
-        fi
+        [ ${#nums[@]} -eq 0 ] || die "unexpected argument: ${nums[0]} (a process to hold for goes after --pid)"
         precheck
         if [ ${#pids[@]} -eq 0 ]; then
             [ "$secs" -gt 0 ] || die "--for 0 needs --pid or a command: nothing else would end the hold"
@@ -1356,12 +1320,7 @@ case $mode in
         rc=0
         for pid in "${pids[@]}"; do
             comm=$(ps -o comm= -p "$pid" 2>/dev/null) || { echo "$NAME: no such process: $pid" >&2; rc=1; continue; }
-            if [ "$NAME" = claude-awake ] && [ "$comm" != claude ]; then
-                echo "note: $pid is '$comm', not a claude session; holding anyway" >&2
-            fi
-            if [ "$NAME" = claude-awake ] && held=$(hold_for "$pid"); then
-                echo "already held for session $pid (hold $held)"
-            elif start_hold pid "$pid" "$secs" "process $pid ($comm)"; then
+            if start_hold pid "$pid" "$secs" "process $pid ($comm)"; then
                 announce "$pid" "$secs" "process $pid"
             else
                 echo "$NAME: failed to take the lid lock for $pid: $WHY_NOT" >&2

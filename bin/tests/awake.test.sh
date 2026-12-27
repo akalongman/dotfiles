@@ -85,8 +85,6 @@ fake notify-send notify-send ''
 fake systemctl systemctl ''
 }
 ln -s "$A" "$T/bin/awake"
-ln -s "$A" "$T/bin/claude-awake"
-cp /bin/bash "$T/claude"
 
 export PATH="$T/bin:$PATH" XDG_RUNTIME_DIR="$T/run" XDG_STATE_HOME="$T/state" AWAKE_ROOT="$T/root"
 export AWAKE_TICK=0.1 AWAKE_SAMPLE_EVERY=1 AWAKE_WATCH=0
@@ -189,17 +187,8 @@ kill -9 "$id"
 assert_ok "a killed supervisor does not leak the lock" wait_for 3 sh -c '! pgrep -f "^tail --pid=$0 " >/dev/null' "$id"
 assert_eq "$(holds | wc -l)" "0" "a killed supervisor's record is dropped from the list"
 
-# claude-awake: with no argument the nearest ancestor named claude is the
-# target; a copy of bash under that name stands in for a session.
-out=$("$T/claude" -c 'echo $$; claude-awake >/dev/null; awake --list; :')
-assert_contains "$out" "target $(printf '%s\n' "$out" | head -n 1)" "claude-awake with no argument holds for the claude ancestor"
-assert_ok "that hold ends with the session" wait_for 3 no_holds
-sleep 30 & p=$!
-claude-awake "$p" >/dev/null 2>&1
-assert_contains "$("$A" --list)" "target $p" "claude-awake takes a session pid"
-claude-awake --release "$p" >/dev/null
-assert_eq "$(holds | wc -l)" "0" "claude-awake releases by session pid"
-kill "$p"
+assert_fail "a release that names no hold is refused" "$A" --release
+assert_contains "$("$A" --release 2>&1)" "which hold" "and asks which one"
 
 # --- samples and the log ----------------------------------------------------
 
@@ -898,17 +887,6 @@ mv "$T/root/sys/class/power_supply/AC/online" "$T/ac-online"
 assert_ok "a charger state that cannot be read is logged" wait_for 2 grep -qP '\tsample\tbattery level blind' "$log"
 mv "$T/ac-online" "$T/root/sys/class/power_supply/AC/online"
 assert_ok "its return is logged" wait_for 2 grep -qP '\tsample\tbattery level back\t' "$log"
-"$A" --release all >/dev/null; kill "$p"
-
-# claude-awake: one hold per session, as the script it replaces had it.
-mkroot; sleep 30 & p=$!
-claude-awake "$p" >/dev/null 2>&1
-out=$(claude-awake "$p" 2>/dev/null)
-assert_eq "$?" "0" "claude-awake for a session already held succeeds"
-assert_contains "$out" "already held" "and says so"
-assert_eq "$(holds | wc -l)" "1" "and stacks no second hold"
-"$A" --pid "$p" >/dev/null
-assert_eq "$(holds | wc -l)" "2" "awake itself still stacks holds"
 "$A" --release all >/dev/null; kill "$p"
 
 # The command form: a failure of awake itself is told apart from the command's.
