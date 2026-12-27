@@ -106,10 +106,14 @@ ours() { # pid text: that PID still runs a command line with the text in it, so 
 
 PROC_START=''
 proc_start() { # pid: sets PROC_START to the process's start time, which tells it from a later one with its number
-    local s f
+    local s='' f
     PROC_START=''
-    { IFS= read -r s < "/proc/$1/stat"; } 2>/dev/null || return 1
-    read -r -a f <<< "${s##*) }" # past the name, which may hold spaces
+    # The whole file: the name in it may hold a newline, and spaces.
+    { IFS= read -r -d '' s < "/proc/$1/stat"; } 2>/dev/null
+    [ -n "$s" ] || return 1
+    read -r -a f <<< "${s##*) }" # past the name
+    # Exited and not yet collected by its parent: its number and start time are still there, the process is not.
+    [ "${f[0]:-}" != Z ] || return 1
     PROC_START=${f[19]:-}
     [ -n "$PROC_START" ]
 }
@@ -208,7 +212,11 @@ sample_read() {
     lid_read
     zones_read
     AC=NA BAT_PCT=NA BAT_W=NA LOAD1=NA FAN1=NA FAN2=NA PANEL=NA GPU=NA KBD=NA PROFILE=NA
-    for d in "$ROOT"/sys/class/power_supply/A*/online; do AC=$(first "$d"); done
+    # On the charger when any charger says so: a second one that is not plugged in changes nothing.
+    for d in "$ROOT"/sys/class/power_supply/A*/online; do
+        v=$(first "$d")
+        if [ "$v" = 1 ] || [ "$AC" != 1 ]; then AC=$v; fi
+    done
     for d in "$ROOT"/sys/class/power_supply/BAT*; do
         [ -d "$d" ] || continue
         BAT_PCT=$(first "$d/capacity")
@@ -231,10 +239,11 @@ sample_read() {
     profile_now
 }
 
-log_open() { # starts this hold's log and removes all but the newest KEEP_LOGS
-    local files n
+log_open() { # starts this hold's log and removes all but the newest KEEP_LOGS, never one a live hold writes
+    local files f id n
     mkdir -p "$STATE_DIR" || return 1
-    LOG="$STATE_DIR/$(printf '%(%Y-%m-%d-%H%M)T' -1)-$$.tsv"
+    # To the second, so the names sort by start; the supervisor's number ends the name.
+    LOG="$STATE_DIR/$(printf '%(%Y-%m-%d-%H%M%S)T' -1)-$$.tsv"
     {
         printf 'time\tevent\tdetail\tlid\tac\tbat_pct\tbat_w\tload1\thottest'
         [ ${#ZONE_NAMES[@]} -eq 0 ] || printf '\t%s' "${ZONE_NAMES[@]}"
@@ -242,7 +251,13 @@ log_open() { # starts this hold's log and removes all but the newest KEEP_LOGS
     } > "$LOG" || return 1
     files=("$STATE_DIR"/*.tsv)
     n=$((${#files[@]} - KEEP_LOGS))
-    [ "$n" -gt 0 ] && rm -f "${files[@]:0:n}"
+    for f in "${files[@]}"; do
+        [ "$n" -gt 0 ] || break
+        id=${f##*-}
+        { [ "$f" = "$LOG" ] || alive "${id%.tsv}"; } && continue
+        rm -f "$f"
+        n=$((n - 1))
+    done
     return 0
 }
 
@@ -1070,7 +1085,8 @@ supervise() { # kind target seconds label token start
         now_ms
         [ "$ends_ms" -gt 0 ] && [ "$NOW_MS" -ge "$ends_ms" ] && hold_end time
         target_runs "$target" "$tstart" || hold_end target-exit
-        [ -d "/proc/$LOCK_PID" ] || hold_end lock-lost
+        # The launcher itself, not just its number: another program under it holds no lock.
+        ours "$LOCK_PID" "--who=awake $$ " || hold_end lock-lost
         on_tick
         if [ $((tick % SAMPLE_EVERY)) -eq 0 ] || [ "$SAMPLE_NOW" = 1 ]; then
             SAMPLE_NOW=0
@@ -1173,6 +1189,8 @@ span() { # seconds: 40s, 36m43s, 1h02m
 
 do_report() { # [n]: the newest hold's log summed up, or the nth newest
     local n=${1:-1} files f id t0 t1 secs=0
+    [[ $n =~ ^[0-9]{1,6}$ ]] || die "which hold? a number: 1 is the newest, 2 the one before"
+    n=$((10#$n))
     files=("$STATE_DIR"/*.tsv)
     [ -e "${files[0]}" ] || die "no log yet in $STATE_DIR"
     { [ "$n" -ge 1 ] && [ "$n" -le ${#files[@]} ]; } || die "there are ${#files[@]} logs, and no number $n"
@@ -1181,7 +1199,8 @@ do_report() { # [n]: the newest hold's log summed up, or the nth newest
     t0=$(awk -F'\t' 'NR == 2 { print $1; exit }' "$f")
     t1=$(awk -F'\t' 'NR > 1 { t = $1 } END { print t }' "$f")
     [ -n "$t0" ] || die "the log holds no line yet: $f"
-    secs=$(($(date -d "${t1/T/ }" +%s) - $(date -d "${t0/T/ }" +%s))) || secs=0
+    secs=$(($(date -d "${t1/T/ }" +%s 2>/dev/null || echo 0) - $(date -d "${t0/T/ }" +%s 2>/dev/null || echo 0)))
+    [ "$secs" -ge 0 ] || secs=0 # a clock that was set back in between
     awk -F'\t' -v id="${id%.tsv}" -v secs="$secs" -v spans="$(span "$secs")" -v file="$f" '
         function share(k) { return sprintf("%d%%", n ? 100 * k / n + 0.5 : 0) }
         function part(k,    s) { # seconds, written as span() of the shell writes them
@@ -1204,13 +1223,13 @@ do_report() { # [n]: the newest hold's log summed up, or the nth newest
         NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; cpu = ("TCPU" in col) ? col["TCPU"] : col["x86_pkg_temp"]; next }
         NR == 2 { first = $1 }
         { last = $1; ended = ($2 == "end") ? $3 : "" }
-        ($2 != "sample" && $2 != "start") || ($2 == "sample" && $3 != "") { events = events sprintf("  %s %s %s\n", substr($1, 12), $2, $3) }
-        $2 != "sample" { next }
+        # A sample line that says something (a call that failed, a sensor that went silent) repeats the readings of the one before: it is an event, not a measurement.
+        $2 != "sample" || $3 != "" { events = events sprintf("  %s %s %s\n", substr($1, 12), $2, $3); next }
         {
             n++
             if ($(col["lid"]) == "closed") closed++
             if ($(col["ac"]) == "0") battery++
-            if ($(col["display"]) == "3") dark++
+            if (("display" in col) && $(col["display"]) == "3") dark++
             if (("kbd_light" in col) && $(col["kbd_light"]) == "0") unlit++
             if ("profile" in col) { p = $(col["profile"]); if (p == "low-power") p = "power-saver"; if (!(p in prof)) order[++np] = p; prof[p]++ }
             split($(col["hottest"]), h, " ")
@@ -1222,7 +1241,7 @@ do_report() { # [n]: the newest hold's log summed up, or the nth newest
         END {
             day = substr(first, 1, 10); to = (substr(last, 1, 10) == day) ? substr(last, 12) : substr(last, 1, 10) " " substr(last, 12)
             printf "hold %s: %s %s to %s, %s, %s\n", id, day, substr(first, 12), to, spans, (ended != "") ? "ended: " ended : "no end line: still running or cut off"
-            if (!n) { print "no sample yet"; print "log: " file; exit }
+            if (!n) { print "no sample yet"; if (events != "") printf "events:\n%s", events; print "log: " file; exit }
             printf "lid closed %s (%s), on battery %s", share(closed), part(closed), share(battery)
             if (bat0 != "") printf ", battery %s%% to %s%%", bat0, bat1
             print ""

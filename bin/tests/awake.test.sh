@@ -241,16 +241,17 @@ mkroot() { # a laptop on the charger at 80%, lid open, SEN1 at 56 C
     echo 2500 > "$r/sys/class/hwmon/hwmon0/fan2_input"
     mkdir -p "$r/sys/class/leds/tpacpi::kbd_backlight"
     echo 2 > "$r/sys/class/leds/tpacpi::kbd_backlight/brightness"
+    # A hold that ended under a closed lid left its guard waiting for this
+    # open lid: once its notes are gone, none of its calls can land in the next
+    # test. The profile comes after that: the guard finds none to compare with.
+    wait_for 3 no_marks
     mkdir -p "$r/sys/firmware/acpi"
     setprofile balanced
-    # A hold that ended under a closed lid left its guard waiting for this
-    # open lid: once its mark is gone, its panel call cannot land in the next test.
-    wait_for 3 no_marks
     echo 0 > "$T/panel"
 }
-no_marks() { # no panel mark and no keyboard note is left
+no_marks() { # no panel mark, no keyboard note and no profile note is left
     local f
-    for f in "$T"/run/awake/*.panel "$T"/run/awake/*.kbd; do [ ! -e "$f" ] || return 1; done
+    for f in "$T"/run/awake/*.panel "$T"/run/awake/*.kbd "$T"/run/awake/*.profile; do [ ! -e "$f" ] || return 1; done
 }
 setprofile() { # what the owner or the desktop does: the daemon's profile, and the firmware's name for it
     echo "$1" > "$T/profile"
@@ -404,7 +405,8 @@ assert_eq "$(sets)" "0" "and sets nothing"
 # A profile picked under the closed lid becomes the top rung.
 closed_hold
 settemp 76000
-wait_for 2 grep -qx balanced "$T/profile"
+# The step's own log line, not the daemon's file: the stand-in writes that before the firmware's.
+wait_for 2 grep -qP '\tstep\tbalanced: SEN1' "$log"
 setprofile power-saver
 assert_ok "a profile picked during the hold is seen" wait_for 2 grep -qP '\tstep\tpower-saver: picked' "$log"
 assert_ok "and becomes the top rung" wait_for 2 ladder_is top power-saver
@@ -448,7 +450,7 @@ assert_ok "once that hold is gone the step is made" wait_for 3 grep -qx balanced
 
 # Another program's hold that moves the profile is not the owner's pick: the top rung stays.
 closed_hold balanced
-settemp 81000; wait_for 2 grep -qx power-saver "$T/profile"
+settemp 81000; wait_for 2 grep -qP '\tstep\tpower-saver: SEN1' "$log"
 mkdir -p "$T/profile-holds"; echo "Reason: a game" > "$T/profile-holds/other"; setprofile performance
 assert_ok "a profile moved by another program's hold makes the ladder rest" wait_for 2 grep -qP '\tstep\tnone: another program holds a profile' "$log"
 sleep 0.5
@@ -839,11 +841,41 @@ sleep 0.5
 assert_ok "a target whose number went to another process ends the hold" wait_for 2 no_holds
 "$A" --release all >/dev/null 2>&1; kill "$p"
 
-mkroot; touch "$T/inhibit-stranger"; sleeper_hold; rm "$T/inhibit-stranger"
+mkroot; touch "$T/inhibit-stranger"
+sleep 30 & p=$!
+out=$("$A" --pid "$p" --for 0); rm "$T/inhibit-stranger"
+id=${out##*hold }; log=$(logof "${id%)}") # from the answer: this hold may be over before it can be listed
 s=$(cat "$T/stranger.pid")
-"$A" --release all >/dev/null
-assert_ok "a program under the lock launcher's old number is left alone" kill -0 "$s"
+assert_ok "a lock launcher that is another program by now ends the hold" wait_for 3 no_holds
+assert_eq "$(tail -n 1 "$log" | cut -f2,3)" "$(printf 'end\tlock-lost')" "as a lost lock"
+assert_ok "and that program is left alone" kill -0 "$s"
 kill "$s" "$p"
+
+# A target that has exited but was not collected by its parent no longer runs.
+mkroot
+( sleep 1 & echo $! > "$T/zombie.pid"; exec sleep 30 ) & holder=$!
+wait_for 2 test -s "$T/zombie.pid"
+"$A" --pid "$(cat "$T/zombie.pid")" --for 0 >/dev/null
+assert_eq "$(holds | wc -l)" "1" "precondition: a hold on a process that will not be collected"
+assert_ok "a target that exited ends the hold, collected or not" wait_for 4 no_holds
+kill "$holder" 2>/dev/null
+
+# A second charger that is not plugged in does not put the laptop on battery.
+closed_hold
+mkdir "$T/root/sys/class/power_supply/ADP1"; echo 0 > "$T/root/sys/class/power_supply/ADP1/online"
+echo 5 > "$T/root/sys/class/power_supply/BAT0/capacity"; sleep 0.6
+assert_eq "$(holds | wc -l)" "1" "one charger that is plugged in is enough"
+"$A" --release all >/dev/null; kill "$p"
+
+# The 20 newest logs are kept, but never at the cost of a hold that still writes its own.
+mkroot; sleeper_hold
+assert_ok "a log's name carries the second of its start" test -n "$(basename "$log" | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}-[0-9]+\.tsv$')"
+for i in $(seq 10 34); do : > "$T/state/awake/2099-01-$i-000000-1.tsv"; done
+sleep 30 & q=$!
+"$A" --pid "$q" --for 0 >/dev/null
+assert_ok "a live hold's log outlives the pruning" test -s "$log"
+"$A" --release all >/dev/null; kill "$p" "$q"
+rm -f "$T"/state/awake/2099-*
 
 # Readings that vanish during a hold: the log says which level is blind, a
 # warn is not cleared by a sensor that stopped answering, and nothing steps up.
@@ -1082,6 +1114,29 @@ assert_contains "$out" "load          min 1.00  mean 2.50  max 4.00" "and the lo
 assert_contains "$out" "balanced 50%" "the report gives the share of each profile"
 assert_contains "$out" "10:00:05 lid-closed" "the report lists the events"
 assert_contains "$out" "$T/state/awake/2099-01-01-1000-1.tsv" "and names the log"
+{
+    row time event detail lid ac bat_pct bat_w load1 hottest SEN1 TCPU fan1_rpm fan2_rpm display gpu_power kbd_light profile
+    row 2099-01-01T10:00:00 start 'time; ladder off' open 0 90 0.0 1.00 'SEN1 50.0' 50.0 60.0 2000 2000 0 suspended 2 performance
+    row 2099-01-01T10:00:10 sample '' closed 0 90 10.0 2.00 'SEN1 60.0' 60.0 80.0 3000 3000 3 suspended 0 performance
+    row 2099-01-01T10:00:11 sample 'the panel call failed' closed 0 90 10.0 9.00 'SEN1 99.0' 99.0 99.0 9000 9000 0 suspended 2 balanced
+    row 2099-01-01T10:00:20 sample '' closed 0 88 10.0 4.00 'SEN1 70.0' 70.0 100.0 4000 4000 3 suspended 0 performance
+    row 2099-01-01T10:00:20 end time closed 0 88 10.0 4.00 'SEN1 70.0' 70.0 100.0 4000 4000 3 suspended 0 performance
+} > "$T/state/awake/2099-01-02-100000-3.tsv"
+out=$("$A" --report)
+assert_contains "$out" "board sensor  min 60  mean 65  max 70" "a line that says something is not counted as a measurement"
+assert_contains "$out" "10:00:11 sample the panel call failed" "and is listed with the events"
+assert_contains "$out" "10:00:00 start time; ladder off" "the start line is listed with what it says"
+{
+    row time event detail lid ac bat_pct bat_w load1 hottest SEN1 TCPU fan1_rpm fan2_rpm display gpu_power kbd_light profile
+    row 2099-01-03T10:00:00 start time open 0 90 0.0 1.00 'SEN1 50.0' 50.0 60.0 2000 2000 0 suspended 2 performance
+    row 2099-01-03T10:00:02 lid-closed '' closed 0 90 0.0 1.00 'SEN1 50.0' 50.0 60.0 2000 2000 0 suspended 2 performance
+    row 2099-01-03T10:00:03 end released closed 0 90 0.0 1.00 'SEN1 50.0' 50.0 60.0 2000 2000 0 suspended 2 performance
+} > "$T/state/awake/2099-01-03-100000-4.tsv"
+out=$("$A" --report)
+assert_contains "$out" "10:00:02 lid-closed" "a hold without a sample still shows its events"
+assert_contains "$("$A" --report all 2>&1)" "number" "a report asked for by a word is refused with the reason"
+assert_contains "$("$A" --report 09 2>&1)" "no number 9" "a number with a leading zero is read as decimal"
+rm "$T/state/awake/2099-01-02-100000-3.tsv" "$T/state/awake/2099-01-03-100000-4.tsv"
 out=$("$A" --report 2)
 assert_contains "$out" "hold 2: 2098-01-01 10:00:00" "report 2 is the hold before the newest"
 assert_contains "$out" "still running or cut off" "a log without an end says so"
