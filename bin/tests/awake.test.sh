@@ -40,36 +40,23 @@ if [ -e '"$T"'/inhibit-stranger ]; then echo $$ > '"$T"'/stranger.pid; exec slee
 trap "kill $c 2>/dev/null" TERM
 wait $c'
 # The profile daemon, as far as awake meets it: the active profile is a file,
-# every hold is a file, a set drops all holds, and the end of the last hold
-# falls back to balanced, which is what the real daemon does when no profile
-# was set through it since it started. One marker file makes every question
-# to it hang, another hands the launcher's number to another program.
+# a set drops every hold and reaches the firmware's own file, where the
+# lowest profile has another name. Holds are files that a test writes for
+# another program. Marker files make every question hang, or keep a set from
+# reaching the firmware.
 fake powerprofilesctl powerprofilesctl '
-P='"$T"'/profile; D='"$T"'/profile-holds; H=$D/$$
+P='"$T"'/profile; D='"$T"'/profile-holds; F='"$T"'/root/sys/firmware/acpi/platform_profile
 mkdir -p "$D"
-if [ "$1" != launch ] && [ -e '"$T"'/pp-hang ]; then exec sleep 30; fi
+if [ -e '"$T"'/pp-hang ]; then exec sleep 30; fi
 case $1 in
     get) cat "$P" ;;
-    set) echo "$2" > "$P"; rm -f "$D"/* ;;
-    list-holds) cat "$D"/* 2>/dev/null; : ;; # an empty list is an answer too: the real one exits 0
-    launch)
-        shift
-        while [ $# -gt 0 ]; do
-            case $1 in
-                --profile) echo "$2" > "$P"; shift 2 ;;
-                --reason) echo "Reason: $2" > "$H"; shift 2 ;;
-                *) break ;;
-            esac
-        done
-        if [ -e '"$T"'/pp-stranger ]; then echo $$ > '"$T"'/stranger.pid; exec sleep 30; fi
-        trap "kill \$c 2>/dev/null" TERM
-        "$@" & c=$!
-        wait $c; wait $c
-        if [ -e "$H" ]; then
-            rm -f "$H"
-            [ -n "$(ls "$D")" ] || echo balanced > "$P"
+    set)
+        echo "$2" > "$P"; rm -f "$D"/*
+        if [ ! -e '"$T"'/pp-noshow ] && [ -d "${F%/*}" ]; then
+            case $2 in power-saver) echo low-power > "$F" ;; *) echo "$2" > "$F" ;; esac
         fi
         ;;
+    list-holds) cat "$D"/* 2>/dev/null; : ;; # an empty list is an answer too: the real one exits 0
 esac'
 # The compositor remembers the panel's power-save mode; logind reports a dock
 # or an external display when the marker file exists. With bus-fail every
@@ -85,6 +72,8 @@ case "$*" in
 esac'
 fake paplay paplay '[ ! -e '"$T"'/paplay-slow ] || sleep 0.4'
 fake notify-send notify-send ''
+# logind, asked to suspend: it only notes the request, or refuses it.
+fake systemctl systemctl '[ ! -e '"$T"'/suspend-refuse ] || exit 1'
 }
 ln -s "$A" "$T/bin/awake"
 ln -s "$A" "$T/bin/claude-awake"
@@ -93,8 +82,8 @@ cp /bin/bash "$T/claude"
 export PATH="$T/bin:$PATH" XDG_RUNTIME_DIR="$T/run" XDG_STATE_HOME="$T/state" AWAKE_ROOT="$T/root"
 export AWAKE_TICK=0.1 AWAKE_SAMPLE_EVERY=1 AWAKE_WATCH=0
 # Each stand-in must be the one a call finds: a real one would take a real
-# lid lock, blank the real panel or sound a real alarm.
-for f in systemd-inhibit powerprofilesctl busctl paplay notify-send; do
+# lid lock, blank the real panel, sound a real alarm or suspend the machine.
+for f in systemd-inhibit powerprofilesctl busctl paplay notify-send systemctl; do
     if [ "$(command -v "$f")" != "$T/bin/$f" ]; then
         echo "awake.test.sh: $f on PATH is not the stand-in; refusing to run" >&2
         exit 1
@@ -210,7 +199,16 @@ mkroot() { # a laptop on the charger at 80%, lid open, SEN1 at 56 C
     mkdir -p "$r/sys/class/leds/tpacpi::kbd_backlight"
     echo 2 > "$r/sys/class/leds/tpacpi::kbd_backlight/brightness"
     mkdir -p "$r/sys/firmware/acpi"
-    echo balanced > "$r/sys/firmware/acpi/platform_profile"
+    setprofile balanced
+    # A hold that ended under a closed lid left its guard waiting for this
+    # open lid: once its mark is gone, its panel call cannot land in the next test.
+    wait_for 3 no_marks
+    echo 0 > "$T/panel"
+}
+no_marks() { ! ls "$T"/run/awake/*.panel "$T"/run/awake/*.kbd >/dev/null 2>&1; }
+setprofile() { # what the owner or the desktop does: the daemon's profile, and the firmware's name for it
+    echo "$1" > "$T/profile"
+    case $1 in power-saver) echo low-power ;; *) echo "$1" ;; esac > "$T/root/sys/firmware/acpi/platform_profile"
 }
 # log column: the named column of the log's first sample line
 sample_col() { python3 -I -c 'import csv,sys
@@ -249,89 +247,233 @@ AWAKE_WATCH=0 "$A" --for 1s >/dev/null; id=$(holds)
 assert_eq "$(logof "$id" | wc -l)" "0" "a bare lock writes no log"
 wait_for 3 no_holds
 
-# --- heat and battery levels, sounds, the profile and the notice ------------
+# --- heat and battery levels, the ladder, sounds and the notice -------------
 
-export AWAKE_WARN_REPEAT=0.3
+export AWAKE_WARN_REPEAT=0.3 AWAKE_EASE_AFTER=0.3 AWAKE_WARN_AFTER=0.3 AWAKE_CALM_FOR=0.6
 sleeper_hold() { # a hold with no cap on a process that outlives it: sets p, id, log
     sleep 30 & p=$!
     "$A" --pid "$p" --for 0 >/dev/null
     id=$(holds); log=$(logof "$id")
 }
 events() { grep -cP "\t$1\t" "$log"; }
+steps() { grep -P '\tstep\t' "$log" | cut -f3; }
+ladder() { sed -n "s/^$1=//p" "$T/run/awake/ladder" 2>/dev/null; } # one field of the ladder's state
+ladder_is() { [ "$(ladder "$1")" = "$2" ]; }
+ladder_runs() { local v; v=$(ladder "$1"); [ -n "$v" ] && [ "$v" -gt 0 ]; } # a clock of the ladder runs
+sets() { grep -c '^set ' "$T/powerprofilesctl.log"; }
+closed_hold() { # [profile]: a hold under a closed lid, performance unless named: sets p, id, log
+    mkroot; setprofile "${1:-performance}"
+    : > "$T/powerprofilesctl.log"; : > "$T/paplay.log"; : > "$T/notify-send.log"; : > "$T/systemctl.log"
+    sleeper_hold
+    setlid closed
+    wait_for 2 grep -qP '\tlid-closed\t' "$log"
+}
 
-mkroot; echo performance > "$T/profile"; sleeper_hold
-settemp 70000
-assert_ok "70 C logs a warn" wait_for 2 grep -qP '\twarn\tSEN1 70.0\t' "$log"
-assert_ok "the warn level switches the profile" wait_for 2 grep -qx power-saver "$T/profile"
+# With the lid open the watcher only writes its log.
+mkroot; setprofile performance; : > "$T/powerprofilesctl.log"; : > "$T/paplay.log"; sleeper_hold
+settemp 90000; sleep 1
+assert_eq "$(holds | wc -l)" "1" "90 C under an open lid does not end the hold"
+assert_eq "$(events step)$(events warn)$(events limit)" "000" "and brings no step, no warn and no limit"
+assert_eq "$(sets)" "0" "and sets no profile"
+assert_eq "$(count dialog-warning "$T/paplay.log")" "0" "and plays no sound"
+echo 0 > "$T/root/sys/class/power_supply/AC/online"; echo 5 > "$T/root/sys/class/power_supply/BAT0/capacity"; sleep 0.5
+assert_eq "$(holds | wc -l)" "1" "5% on battery under an open lid does not end the hold either"
+"$A" --release all >/dev/null; kill "$p"
+
+# One hold down the ladder and up again, then to the limit.
+closed_hold
+settemp 76000
+assert_ok "76 C held for its time sets balanced" wait_for 2 grep -qP '\tstep\tbalanced: SEN1 76' "$log"
+assert_eq "$(cat "$T/profile")" "balanced" "the daemon was asked for balanced"
+sleep 0.8
+assert_eq "$(count dialog-warning "$T/paplay.log")" "0" "the ease level makes no sound"
+assert_eq "$(cat "$T/profile")$(events warn)" "balanced0" "76 C goes no further down"
+settemp 81000
+assert_ok "81 C held for its time logs a warn" wait_for 2 grep -qP '\twarn\tSEN1 81.0\t' "$log"
+assert_ok "and sets power-saver" wait_for 2 grep -qx power-saver "$T/profile"
 # shellcheck disable=SC2016  # $0 is the inner shell's argument
 assert_ok "the warn sound repeats" wait_for 2 sh -c '[ "$(grep -c dialog-warning "$0")" -ge 2 ]' "$T/paplay.log"
-assert_contains "$(cat "$T/powerprofilesctl.log")" "launch --profile power-saver" "the warn level takes the power-saver profile"
-settemp 68000; sleep 0.5
-assert_eq "$(events warn-clear)" "0" "68 C is inside the hysteresis"
-settemp 66900
-assert_ok "below 67 C the warn clears" wait_for 2 grep -qP '\twarn-clear\t' "$log"
+settemp 78000; sleep 0.8
+assert_eq "$(events warn-clear)" "0" "78 C is inside the hysteresis"
+assert_eq "$(cat "$T/profile")" "power-saver" "and the ease level never raises a profile"
+settemp 76900
+assert_ok "below 77 C the warn clears" wait_for 2 grep -qP '\twarn-clear\t' "$log"
 sleep 0.2; n=$(count dialog-warning "$T/paplay.log"); sleep 0.8
 assert_eq "$(count dialog-warning "$T/paplay.log")" "$n" "the sound stops after the clear"
-settemp 70000
-# shellcheck disable=SC2016
-assert_ok "a second warn is logged" wait_for 2 sh -c '[ "$(grep -cP "\twarn\t" "$0")" -eq 2 ]' "$log"
-settemp 75000
-assert_ok "75 C ends the hold" wait_for 2 no_holds
-assert_contains "$(tail -n 2 "$log")" "$(printf 'limit\theat SEN1 75.0')" "the limit is logged with its reason"
+settemp 60000
+assert_ok "calm for its time goes one rung up" wait_for 3 grep -qP '\tstep\tbalanced: calm' "$log"
+assert_ok "and after the same time again, to the top" wait_for 3 grep -qP '\tstep\tperformance: calm' "$log"
+assert_eq "$(ladder wait)" "600" "the wait is the calm time until a step up is undone"
+settemp 82000
+assert_ok "82 C from the top goes to power-saver" wait_for 2 grep -qx power-saver "$T/profile"
+assert_eq "$(steps | tail -n 2 | cut -d: -f1 | tr '\n' ' ')" "performance power-saver " "in one step, over the rung between"
+assert_eq "$(ladder wait)" "1200" "a step down after a step up doubles the wait"
+setlid open
+assert_ok "at the opening the top rung's profile is set again" wait_for 2 grep -qx performance "$T/profile"
+assert_ok "and the ladder's state is gone" wait_for 2 test ! -e "$T/run/awake/ladder"
+setlid closed; wait_for 2 test -e "$T/run/awake/ladder"
+: > "$T/powerprofilesctl.log"
+settemp 86000
+assert_ok "86 C ends the hold" wait_for 3 no_holds
+assert_contains "$(cat "$log")" "$(printf 'limit\theat SEN1 86.0')" "the limit is logged with its reason"
 assert_eq "$(tail -n 1 "$log" | cut -f2,3)" "$(printf 'end\theat')" "the hold ends with the reason heat"
 assert_eq "$(count alarm-clock-elapsed "$T/paplay.log")" "3" "the limit sound plays three times"
-assert_contains "$(cat "$T/notify-send.log")" "75.0" "the notice names the peak"
+assert_eq "$(cat "$T/profile")" "power-saver" "the limit sets power-saver and leaves it"
+assert_eq "$(cat "$T/systemctl.log")" "suspend" "the limit asks logind to suspend"
+assert_ok "and the log says that it was accepted" grep -qP '\tsample\tsuspend asked: accepted\t' "$log"
+assert_contains "$(cat "$T/notify-send.log")" "86.0" "the notice names the peak"
 assert_contains "$(cat "$T/notify-send.log")" "$log" "the notice names the log"
+assert_contains "$(cat "$T/notify-send.log")" "power-saver" "the notice names the profile the laptop was left on"
 assert_ok "the target outlives the hold" kill -0 "$p"
-assert_eq "$(count launch "$T/powerprofilesctl.log")" "1" "the profile is taken once per hold"
 # shellcheck disable=SC2016
-assert_ok "the lock and the profile holder end with the hold" wait_for 3 sh -c '! pgrep -f "^tail --pid=$0 " >/dev/null' "$id"
-assert_eq "$(cat "$T/profile")" "performance" "the profile from before the hold is back, not the daemon's fallback"
+assert_ok "the lock ends with the hold" wait_for 3 sh -c '! pgrep -f "^tail --pid=$0 -f" >/dev/null' "$id"
 kill "$p"
 
-# The owner picks a profile during the hold: the daemon drops the hold, and awake leaves the choice alone.
-mkroot; echo performance > "$T/profile"; sleeper_hold
-settemp 70000
-wait_for 2 grep -qx power-saver "$T/profile"
-powerprofilesctl set balanced
+# A level that is not held for its time brings nothing.
+AWAKE_EASE_AFTER=1 closed_hold
+settemp 76000; sleep 0.3; settemp 70000; sleep 1.3
+assert_eq "$(events step)" "0" "a level that is not held for its time sets nothing"
+"$A" --release all >/dev/null; kill "$p"
+
+# The top rung is the profile at the closing.
+closed_hold balanced
+settemp 76000; sleep 0.8
+assert_eq "$(events step)" "0" "from balanced the ease level has nothing to set"
+settemp 81000
+assert_ok "from balanced the warn level sets power-saver" wait_for 2 grep -qx power-saver "$T/profile"
+settemp 60000
+assert_ok "and calm goes back to balanced" wait_for 3 grep -qP '\tstep\tbalanced: calm' "$log"
+sleep 1
+assert_eq "$(cat "$T/profile")" "balanced" "and never above the top rung"
+"$A" --release all >/dev/null; kill "$p"
+
+closed_hold power-saver
+settemp 81000
+assert_ok "in power-saver the warn level still warns" wait_for 2 grep -qP '\twarn\t' "$log"
+assert_ok "and sounds" wait_for 2 grep -q dialog-warning "$T/paplay.log"
+assert_eq "$(sets)" "0" "and sets nothing"
+"$A" --release all >/dev/null; kill "$p"
+
+# A profile picked under the closed lid becomes the top rung.
+closed_hold
+settemp 76000
+wait_for 2 grep -qx balanced "$T/profile"
+setprofile power-saver
+assert_ok "a profile picked during the hold is seen" wait_for 2 grep -qP '\tstep\tpower-saver: picked' "$log"
+assert_eq "$(ladder top)" "power-saver" "and becomes the top rung"
+settemp 60000; sleep 1.2
+assert_eq "$(cat "$T/profile")" "power-saver" "so calm does not go above it"
 "$A" --release all >/dev/null
-assert_eq "$(cat "$T/profile")" "balanced" "a profile chosen during the hold is kept"
+assert_eq "$(cat "$T/profile")" "power-saver" "and the end of the hold leaves it"
 kill "$p"
 
-mkroot; echo 0 > "$T/root/sys/class/power_supply/AC/online"; sleeper_hold
-echo 10 > "$T/root/sys/class/power_supply/BAT0/capacity"
-assert_ok "10% on battery ends the hold" wait_for 2 no_holds
-assert_contains "$(tail -n 2 "$log")" "$(printf 'limit\tbattery 10')" "the battery limit is logged"
-kill "$p"
+# A state without a living member is not a ladder.
+closed_hold
+settemp 81000
+wait_for 2 grep -qx power-saver "$T/profile"
+kill -9 "$id"; settemp 56000
+sleeper_hold
+assert_ok "a new hold starts a new ladder" wait_for 2 ladder_is top power-saver
+assert_eq "$(ladder members | wc -w)" "1" "with itself as the only member"
+"$A" --release all >/dev/null; kill "$p"
 
-mkroot; echo 5 > "$T/root/sys/class/power_supply/BAT0/capacity"; sleeper_hold
-sleep 0.5
+# A set that does not reach the firmware is no step, and is tried again.
+closed_hold
+touch "$T/pp-noshow"
+settemp 76000
+assert_ok "a set that does not show is logged" wait_for 2 grep -qP '\tstep\tbalanced did not show' "$log"
+assert_eq "$(ladder rung)" "performance" "and is no step"
+rm "$T/pp-noshow"
+assert_ok "and is tried again" wait_for 3 grep -qP '\tstep\tbalanced: SEN1 76' "$log"
+"$A" --release all >/dev/null; kill "$p"
+
+# Another program's hold with the daemon: a set would end it, so the ladder rests.
+closed_hold
+mkdir -p "$T/profile-holds"; echo "Reason: a game" > "$T/profile-holds/other"
+settemp 76000
+assert_ok "another program's hold makes the ladder rest" wait_for 2 grep -qP '\tstep\tnone: another program holds a profile' "$log"
+sleep 0.8
+assert_eq "$(cat "$T/profile")$(sets)" "performance0" "and nothing is set"
+assert_eq "$(events 'step\tnone: another program holds a profile')" "1" "and it is said once"
+rm "$T/profile-holds/other"
+assert_ok "once that hold is gone the step is made" wait_for 3 grep -qx balanced "$T/profile"
+"$A" --release all >/dev/null; kill "$p"
+
+# Without the firmware's profile file there is no ladder; the warn and the limit stay.
+mkroot; rm -r "$T/root/sys/firmware"; : > "$T/powerprofilesctl.log"; : > "$T/paplay.log"; sleeper_hold
+assert_contains "$(sed -n 2p "$log" | cut -f3)" "ladder off" "without the profile file the start line says the ladder is off"
+setlid closed; settemp 81000
+assert_ok "the warn still comes" wait_for 2 grep -qP '\twarn\t' "$log"
+assert_eq "$(sets)" "0" "and no profile is set"
+"$A" --release all >/dev/null; kill "$p"
+
+# A gap between two samples (a suspend, a clock that was set) starts the clocks anew.
+AWAKE_EASE_AFTER=30 closed_hold
+settemp 76000
+wait_for 2 ladder_runs ease_since
+since=$(ladder ease_since)
+kill -STOP "$id"; sleep 2.5; kill -CONT "$id"; sleep 0.5
+assert_ok "a gap between samples starts the clocks anew" test "$(ladder ease_since)" -gt "$since"
+"$A" --release all >/dev/null; kill "$p"
+
+# The battery limit, and a suspend that is refused.
+closed_hold
+echo 0 > "$T/root/sys/class/power_supply/AC/online"; echo 10 > "$T/root/sys/class/power_supply/BAT0/capacity"
+touch "$T/suspend-refuse"
+assert_ok "10% on battery ends the hold" wait_for 3 no_holds
+assert_contains "$(cat "$log")" "$(printf 'limit\tbattery 10')" "the battery limit is logged"
+assert_eq "$(cat "$T/profile")" "power-saver" "and sets power-saver too"
+assert_ok "a suspend that is refused is logged" grep -qP '\tsample\tsuspend asked: refused\t' "$log"
+rm "$T/suspend-refuse"; kill "$p"
+
+closed_hold
+echo 5 > "$T/root/sys/class/power_supply/BAT0/capacity"; sleep 0.5
 assert_eq "$(holds | wc -l)" "1" "5% on the charger does not end the hold"
 "$A" --release all >/dev/null; kill "$p"
 
-mkroot; settemp 25000
+# A limit is the machine's: every hold ends, the bare ones too, and the alarm sounds once.
+mkroot; setprofile performance; : > "$T/paplay.log"; : > "$T/systemctl.log"
+sleep 30 & p=$!
+"$A" --pid "$p" --for 0 >/dev/null; "$A" --pid "$p" --for 0 >/dev/null; AWAKE_WATCH=0 "$A" --pid "$p" --for 0 >/dev/null
+assert_eq "$(holds | wc -l)" "3" "precondition: two watching holds and a bare one"
+setlid closed; sleep 0.5; settemp 86000
+assert_ok "a limit ends every hold, the bare one too" wait_for 5 no_holds
+assert_eq "$(count alarm-clock-elapsed "$T/paplay.log")" "3" "with two watchers the alarm still sounds once"
+assert_eq "$(cat "$T/systemctl.log")" "suspend" "and the suspend is asked for once"
+kill "$p"
+
+mkroot; settemp 20000
 export AWAKE_WARN_C=30 AWAKE_LIMIT_C=35
-sleeper_hold
+sleeper_hold; setlid closed
 settemp 36000
-assert_ok "a limit from the variables ends the hold" wait_for 2 no_holds
-assert_contains "$(tail -n 2 "$log")" "$(printf 'limit\theat SEN1 36.0')" "the variable limit is logged"
+assert_ok "a limit from the variables ends the hold" wait_for 3 no_holds
+assert_contains "$(cat "$log")" "$(printf 'limit\theat SEN1 36.0')" "the variable limit is logged"
 unset AWAKE_WARN_C AWAKE_LIMIT_C
 kill "$p"
 
-mkroot; rm -rf "$T/root/sys/class/thermal"; zone 0 SEN1 56000 critical 80000
+# The levels come from the trips: without any there are none, with one the other is 5 C away.
+mkroot; rm -rf "$T/root/sys/class/thermal"; zone 0 SEN1 56000
 echo 0 > "$T/root/sys/class/power_supply/AC/online"
-sleeper_hold
-assert_contains "$(sed -n 2p "$log" | cut -f3)" "heat levels off" "without a hot trip the start line says the heat levels are off"
-settemp 79000; sleep 0.5
-assert_eq "$(holds | wc -l)" "1" "without a hot trip heat does not end the hold"
+sleeper_hold; setlid closed
+assert_contains "$(sed -n 2p "$log" | cut -f3)" "heat levels off" "without a trip the start line says the heat levels are off"
+settemp 95000; sleep 0.5
+assert_eq "$(holds | wc -l)" "1" "without a trip heat does not end the hold"
 echo 10 > "$T/root/sys/class/power_supply/BAT0/capacity"
-assert_ok "the battery level still works without a hot trip" wait_for 2 no_holds
+assert_ok "the battery limit still works without a trip" wait_for 3 no_holds
 kill "$p"
 
-mkroot; settemp 76000
+mkroot; rm -rf "$T/root/sys/class/thermal"; zone 0 SEN1 56000 critical 80000
+setprofile performance; sleeper_hold; setlid closed
+settemp 76000
+assert_ok "with a critical trip only, the ease level sits 5 C under it" wait_for 2 grep -qx balanced "$T/profile"
+"$A" --release all >/dev/null; kill "$p"
+
+mkroot; settemp 90000
 n=$(count handle-lid-switch "$T/inhibit.log")
-assert_fail "a hold is refused at the heat limit" "$A" --for 30s
-assert_contains "$("$A" --for 30s 2>&1)" "heat SEN1 76.0" "the refusal names the sensor"
+"$A" --for 1s >/dev/null
+assert_eq "$?" "0" "a hold starts whatever the board sensor reads"
+wait_for 3 no_holds
+n=$(count handle-lid-switch "$T/inhibit.log")
 mkroot; echo 0 > "$T/root/sys/class/power_supply/AC/online"; echo 9 > "$T/root/sys/class/power_supply/BAT0/capacity"
 assert_fail "a hold is refused under the battery floor" "$A" --for 30s
 assert_contains "$("$A" --for 30s 2>&1)" "battery 9" "the refusal names the charge"
@@ -434,15 +576,24 @@ setlid open
 assert_ok "and the panel comes back when the lid opens" wait_for 3 grep -qx 0 "$T/panel"
 kill "$p"
 
-mkroot; echo performance > "$T/profile"; two_holds
-settemp 70000
-# shellcheck disable=SC2016
-assert_ok "both holds take the profile" wait_for 3 sh -c '[ "$(ls "$0" | wc -l)" -eq 2 ]' "$T/profile-holds"
+mkroot; setprofile performance; two_holds; setlid closed
+settemp 76000
+wait_for 3 grep -qx balanced "$T/profile"; sleep 0.5
+assert_eq "$(cat "$(logof "$id1")" "$(logof "$id2")" | grep -cP '\tstep\tbalanced: ')" "1" "two holds make one step between them"
+assert_eq "$(cat "$(logof "$id1")" "$(logof "$id2")" | grep -cP '\tstep\t[^\t]*picked')" "0" "and neither reads the other's step as a pick"
+assert_eq "$(ladder members | wc -w)" "2" "both are members of the one ladder"
 "$A" --release "$id1" >/dev/null
-assert_eq "$(cat "$T/profile")" "power-saver" "the end of one hold leaves the other's power-saver in place"
-assert_eq "$(find "$T/profile-holds" -type f | wc -l)" "1" "and leaves the other's hold with the daemon"
+assert_eq "$(cat "$T/profile")" "balanced" "the end of one hold leaves the rung in place"
 "$A" --release "$id2" >/dev/null
-assert_eq "$(cat "$T/profile")" "performance" "the last hold to end puts the first profile back"
+assert_eq "$(cat "$T/profile")" "performance" "the last hold to end sets the top rung's profile again"
+assert_nofile "$T/run/awake/ladder" "and the ladder's state is gone"
+kill "$p"
+
+mkroot; setprofile performance; two_holds; setlid closed
+settemp 76000
+assert_ok "precondition: two holds stepped down" wait_for 3 grep -qx balanced "$T/profile"
+"$A" --release all >/dev/null
+assert_ok "two holds that end together still set the top rung's profile again" wait_for 2 grep -qx performance "$T/profile"
 kill "$p"
 
 mkroot; touch "$T/docked"; : > "$T/busctl.log"; sleeper_hold
@@ -482,14 +633,14 @@ assert_ok "and the panel goes off once the bus answers" wait_for 2 grep -qx 3 "$
 "$A" --release all >/dev/null; kill "$p"
 
 # A release that lands during the alarm does not turn a heat end into a release.
-mkroot; : > "$T/paplay.log"; : > "$T/notify-send.log"; touch "$T/paplay-slow"; sleeper_hold
-settemp 75000
+closed_hold; touch "$T/paplay-slow"
+settemp 86000
 wait_for 2 grep -qP '\tlimit\t' "$log"
 "$A" --release all >/dev/null
 rm "$T/paplay-slow"
 assert_eq "$(tail -n 1 "$log" | cut -f2,3)" "$(printf 'end\theat')" "a release during the limit sound does not relabel the end"
 assert_eq "$(count alarm-clock-elapsed "$T/paplay.log")" "3" "and the alarm still plays three times"
-assert_contains "$(cat "$T/notify-send.log")" "heat SEN1 75.0" "and the notice is still sent"
+assert_contains "$(cat "$T/notify-send.log")" "heat SEN1 86.0" "and the notice is still sent"
 kill "$p"
 
 # A name with a newline in it cannot write lines of its own into the record.
@@ -511,6 +662,9 @@ assert_fail "a sample interval of 0 is refused" env AWAKE_SAMPLE_EVERY=0 "$A" --
 assert_fail "a battery floor that is no number is refused" env AWAKE_BATTERY_FLOOR=10% "$A" --for 1s
 assert_fail "a heat limit that is no number is refused" env AWAKE_LIMIT_C=95C "$A" --for 1s
 assert_fail "a warn level at or above the limit is refused" env AWAKE_WARN_C=80 AWAKE_LIMIT_C=80 "$A" --for 1s
+assert_fail "an ease level at or above the warn level is refused" env AWAKE_EASE_C=80 AWAKE_WARN_C=80 "$A" --for 1s
+assert_fail "a time that is no number is refused" env AWAKE_WARN_AFTER=soon "$A" --for 1s
+assert_contains "$(AWAKE_TICK=10 AWAKE_SAMPLE_EVERY=7 "$A" --for 1s 2>&1)" "60 seconds" "a sample interval above 60 seconds is refused"
 assert_fail "a duration too long to count is refused" "$A" --for 99999999999999999999d
 wait_for 4 no_holds
 assert_eq "$(count handle-lid-switch "$T/inhibit.log")" "$n" "none of them takes a lock"
@@ -520,7 +674,7 @@ assert_eq "$(tail -n 1 "$log" | cut -f2,3)" "$(printf 'end\ttime')" "a leading z
 
 mkroot; settemp 25000
 export AWAKE_LIMIT_C=40
-sleeper_hold
+sleeper_hold; setlid closed
 settemp 36000
 assert_ok "a limit from the variable alone puts the warn level 5 C below it" wait_for 2 grep -qP '\twarn\tSEN1 36.0\t' "$log"
 unset AWAKE_LIMIT_C
@@ -528,8 +682,8 @@ unset AWAKE_LIMIT_C
 
 # A reused process number. One cannot be staged, so the supervisor is handed
 # a start time that is not the target's, which is how reuse looks to it; and
-# each launcher turns into another program under its number, which must then
-# be left alone.
+# the lock's launcher turns into another program under its number, which
+# must then be left alone.
 mkroot; sleep 30 & p=$!
 AWAKE_WATCH=0 setsid "$A" __supervise pid "$p" 0 "process $p" "t.$$" 1 </dev/null >/dev/null 2>&1 &
 sleep 0.5
@@ -542,28 +696,21 @@ s=$(cat "$T/stranger.pid")
 assert_ok "a program under the lock launcher's old number is left alone" kill -0 "$s"
 kill "$s" "$p"
 
-mkroot; echo performance > "$T/profile"; touch "$T/pp-stranger"; sleeper_hold
-settemp 70000
-wait_for 3 test -s "$T/stranger.pid"; rm "$T/pp-stranger"
-s=$(cat "$T/stranger.pid")
-"$A" --release all >/dev/null
-assert_ok "a program under the profile launcher's old number is left alone" kill -0 "$s"
-kill "$s" "$p"
-
-# Readings that vanish during a hold: the log says which level is blind, and
-# a warn is not cleared by a sensor that stopped answering.
-mkroot; sleeper_hold
+# Readings that vanish during a hold: the log says which level is blind, a
+# warn is not cleared by a sensor that stopped answering, and nothing steps up.
+closed_hold
 unreadable 0
-assert_ok "an unreadable board sensor is skipped for the hottest and reads NA" wait_for 2 grep -qP '\tSEN2 1\.0\tNA\t1\.0\t' "$log"
-readable 0 70000
-wait_for 2 grep -qP '\twarn\t' "$log"
-unreadable 0; unreadable 1
-assert_ok "board sensors that all stop answering are logged" wait_for 2 grep -qP '\tsample\theat levels blind' "$log"
-sleep 0.4
-assert_eq "$(events warn-clear)" "0" "sensors that stop answering do not clear a warn"
-assert_eq "$(events 'sample\theat levels blind[^\t]*')" "1" "the blindness is logged once"
-readable 0 70000; readable 1 1050
+assert_ok "an unreadable board sensor reads NA, and a reading under 10 C is none" wait_for 2 grep -qP '\t-\tNA\t1\.0\t' "$log"
+assert_ok "board sensors that give no reading are logged" wait_for 2 grep -qP '\tsample\theat levels blind' "$log"
+readable 0 81000
 assert_ok "their return is logged" wait_for 2 grep -qP '\tsample\theat levels back\t' "$log"
+wait_for 2 grep -qP '\twarn\t' "$log"; wait_for 2 grep -qx power-saver "$T/profile"
+unreadable 0
+sleep 1.2
+assert_eq "$(events warn-clear)" "0" "sensors that stop answering do not clear a warn"
+assert_eq "$(cat "$T/profile")" "power-saver" "and bring no step up"
+assert_eq "$(events 'sample\theat levels blind[^\t]*')" "2" "each blindness is logged once"
+readable 0 60000
 mv "$T/root/sys/class/power_supply/AC/online" "$T/ac-online"
 assert_ok "a charger state that cannot be read is logged" wait_for 2 grep -qP '\tsample\tbattery level blind' "$log"
 mv "$T/ac-online" "$T/root/sys/class/power_supply/AC/online"
@@ -597,15 +744,16 @@ assert_ok "a lost lock ends the hold" wait_for 2 no_holds
 assert_eq "$(tail -n 1 "$log" | cut -f2,3)" "$(printf 'end\tlock-lost')" "and the log names the reason"
 kill "$p"
 
-# A profile daemon that hangs costs seconds, not minutes, at the warn and at the end.
-mkroot; echo performance > "$T/profile"; sleeper_hold
+# A profile daemon that hangs costs seconds, not minutes, at the warn and at the limit.
+closed_hold
 touch "$T/pp-hang"
-settemp 70000
-wait_for 2 grep -qP '\twarn\t' "$log"
-settemp 75000
-assert_ok "a hung profile daemon delays the end of the hold by seconds only" wait_for 20 no_holds
+settemp 81000
+wait_for 8 grep -qP '\twarn\t' "$log"
+settemp 86000
+assert_ok "a hung profile daemon delays the end of the hold by seconds only" wait_for 25 no_holds
 assert_eq "$(tail -n 1 "$log" | cut -f2,3)" "$(printf 'end\theat')" "and the hold still ends on the heat"
 assert_ok "and the log says the daemon did not answer" grep -qP '\tsample\tthe profile daemon did not answer\t' "$log"
+assert_eq "$(cat "$T/systemctl.log")" "suspend" "and the suspend is still asked for"
 rm -f "$T/pp-hang"; kill "$p"
 
 # --- findings of the design review that were in the built script ------------

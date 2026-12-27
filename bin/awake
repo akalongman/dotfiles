@@ -33,6 +33,9 @@ ROOT=${AWAKE_ROOT:-}    # prefix of every /sys and /proc hardware read
 STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/awake
 KEEP_LOGS=20
 WARN_REPEAT=${AWAKE_WARN_REPEAT:-30}     # seconds between warn sounds
+EASE_AFTER=${AWAKE_EASE_AFTER:-60}       # seconds at the ease level before balanced
+WARN_AFTER=${AWAKE_WARN_AFTER:-30}       # seconds at the warn level before power-saver
+CALM_FOR=${AWAKE_CALM_FOR:-600}          # seconds of calm before one rung up
 BATTERY_FLOOR=${AWAKE_BATTERY_FLOOR:-10} # percent, on battery only
 SOUND_WARN=/usr/share/sounds/freedesktop/stereo/dialog-warning.oga
 SOUND_LIMIT=/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga
@@ -71,10 +74,15 @@ config_check() { # refuses settings the loop cannot run on, and reads a leading 
         die "AWAKE_WARN_REPEAT must be a number of seconds: $WARN_REPEAT"
     { [[ $BATTERY_FLOOR =~ ^[0-9]{1,3}$ ]] && [ "$((10#$BATTERY_FLOOR))" -le 100 ]; } ||
         die "AWAKE_BATTERY_FLOOR must be a percentage from 0 to 100: $BATTERY_FLOOR"
-    for v in AWAKE_WARN_C AWAKE_LIMIT_C; do
+    for v in AWAKE_EASE_C AWAKE_WARN_C AWAKE_LIMIT_C; do
         [ -z "${!v:-}" ] || [[ ${!v} =~ ^[0-9]{1,3}$ ]] || die "$v must be whole degrees Celsius: ${!v}"
     done
+    for v in EASE_AFTER WARN_AFTER CALM_FOR; do
+        [[ ${!v} =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "AWAKE_$v must be a number of seconds: ${!v}"
+    done
     SAMPLE_EVERY=$((10#$SAMPLE_EVERY))
+    awk -v t="$TICK" -v n="$SAMPLE_EVERY" 'BEGIN { exit !(t * n <= 60) }' ||
+        die "AWAKE_TICK times AWAKE_SAMPLE_EVERY must not be above 60 seconds: the laptop would go unwatched"
     BATTERY_FLOOR=$((10#$BATTERY_FLOOR))
 }
 
@@ -178,7 +186,8 @@ zones_read() { # sets ZONE_VALUES and the hottest board sensor (zones named SEN*
         v=$(first "${ZONE_DIRS[$i]}/temp")
         if [[ $v =~ ^[0-9]+$ ]]; then
             ZONE_VALUES+=$'\t'$(tenths "$v")
-            if [[ ${ZONE_NAMES[$i]} == SEN* ]] && [ "$v" -gt "$HOT_MC" ]; then
+            # Under 10 C is no reading: a sensor that is switched off shows 1 C here.
+            if [[ ${ZONE_NAMES[$i]} == SEN* ]] && [ "$v" -ge 10000 ] && [ "$v" -gt "$HOT_MC" ]; then
                 HOT_MC=$v HOT_NAME=${ZONE_NAMES[$i]}
             fi
         else
@@ -187,7 +196,7 @@ zones_read() { # sets ZONE_VALUES and the hottest board sensor (zones named SEN*
     done
 }
 
-hottest() { # SEN1 56.0, or - when no board sensor can be read
+hottest() { # SEN1 56.0, or - when no board sensor gives a reading
     if [ -n "$HOT_NAME" ]; then printf '%s %s' "$HOT_NAME" "$(tenths "$HOT_MC")"; else printf -- '-'; fi
 }
 
@@ -209,15 +218,14 @@ sample_read() {
         FAN2=$(first "$FAN_DIR/fan2_input")
     fi
     # The compositor's power-save mode for the displays: 0 on, 3 off.
-    read -r _ PANEL < <(timeout 5 busctl --user get-property org.gnome.Mutter.DisplayConfig \
+    read -r _ PANEL < <(timeout -k 2 5 busctl --user get-property org.gnome.Mutter.DisplayConfig \
         /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig PowerSaveMode 2>/dev/null)
     [ -n "$PANEL" ] || PANEL=NA
     # The GPU's power state only: asking its driver for a temperature would wake it.
     [ -n "$GPU_DEV" ] && GPU=$(first "$GPU_DEV/power/runtime_status")
     # The keyboard light's level, 0 off: the panel's power-save mode does not cover it.
     for d in "$ROOT"/sys/class/leds/*kbd_backlight/brightness; do KBD=$(first "$d"); done
-    # The firmware's power profile (low-power, balanced, performance): a file, so no question to the profile daemon.
-    PROFILE=$(first "$ROOT/sys/firmware/acpi/platform_profile")
+    profile_now
 }
 
 log_open() { # starts this hold's log and removes all but the newest KEEP_LOGS
@@ -245,48 +253,64 @@ log_event() { # event [detail]: one line from the last sample, synced so it surv
 
 # --- the watcher: heat and battery levels -----------------------------------
 # The heat levels come from the firmware's own trip points for the board
-# sensors: the limit is their `hot` trip, the warn level 5 C below it, cleared
-# 3 C lower. At a limit the hold ends, and that is all: with the lid closed
-# logind then suspends, with the lid open nothing more happens.
+# sensors: ease at their lowest `hot` trip, warn at their lowest `critical`
+# trip, the limit 5 C above that. They act under a closed lid only: with the
+# lid open the owner sits in front of the laptop, and the watcher only logs.
 
-LEVELS=off WARN_MC=0 CLEAR_MC=0 LIMIT_MC=0
-HEAT=ok WARN_AT=0 NOW_MS=0 PEAK_MC=0 PEAK_NAME='' PROFILE_PID=''
-# The reason names the hold, so each supervisor finds its own hold in the
-# daemon's list; the profile from before the first of them is kept in a file
-# all share, behind a lock, and set again by the last one to end.
-PROFILE_REASON="awake $$: board sensor at warn level"
-PROFILE_ANY='awake [0-9]+: board sensor at warn level'
+LEVELS=off EASE_MC=0 WARN_MC=0 LIMIT_MC=0 LIMIT_NOW=0
+EASE_MS=0 WARN_MS=0 CALM_MS=0 REPEAT_MS=0 GAP_MS=0
+NOW_MS=0 PEAK_MC=0 PEAK_NAME='' UNDER=0 CAN_SET=0 MY_START='' LEFT_ON='' LIMIT_LEAD=0 NOW_PROFILE=''
 
 now_ms() { local t=${EPOCHREALTIME/[.,]/}; NOW_MS=$((10#$t / 1000)); }
 
+ms() { awk -v s="$1" 'BEGIN { printf "%d", s * 1000 }'; } # seconds, with a fraction or not, as milliseconds
+
 levels_init() {
-    local i tp v hot=0
+    local i tp kind v hot=0 crit=0 given=0
     for i in "${!ZONE_DIRS[@]}"; do
         [[ ${ZONE_NAMES[$i]} == SEN* ]] || continue
         for tp in "${ZONE_DIRS[$i]}"/trip_point_*_type; do
-            [ "$(first "$tp")" = hot ] || continue
+            kind=$(first "$tp")
             v=$(first "${tp%_type}_temp")
             [[ $v =~ ^[0-9]+$ ]] || continue
-            if [ "$hot" -eq 0 ] || [ "$v" -lt "$hot" ]; then hot=$v; fi
+            case $kind in
+                hot) if [ "$hot" -eq 0 ] || [ "$v" -lt "$hot" ]; then hot=$v; fi ;;
+                critical) if [ "$crit" -eq 0 ] || [ "$v" -lt "$crit" ]; then crit=$v; fi ;;
+            esac
         done
     done
-    if [ "$hot" -gt 0 ]; then LIMIT_MC=$hot WARN_MC=$((hot - 5000)); fi
-    if [[ ${AWAKE_LIMIT_C:-} =~ ^[0-9]+$ ]]; then
-        LIMIT_MC=$((10#$AWAKE_LIMIT_C * 1000)) WARN_MC=$((10#$AWAKE_LIMIT_C * 1000 - 5000))
+    # With one of the two trips only, the other level is 5 C away from it.
+    if [ "$hot" -gt 0 ] && [ "$crit" -eq 0 ]; then crit=$((hot + 5000)); fi
+    if [ "$crit" -gt 0 ] && [ "$hot" -eq 0 ]; then hot=$((crit - 5000)); fi
+    if [ "$crit" -gt 0 ]; then EASE_MC=$hot WARN_MC=$crit LIMIT_MC=$((crit + 5000)); fi
+    # A level that is given wins; one that is not sits 5 C below the next one above it that is.
+    if [[ ${AWAKE_LIMIT_C:-} =~ ^[0-9]+$ ]]; then LIMIT_MC=$((10#$AWAKE_LIMIT_C * 1000)) given=1; fi
+    if [[ ${AWAKE_WARN_C:-} =~ ^[0-9]+$ ]]; then
+        WARN_MC=$((10#$AWAKE_WARN_C * 1000)) given=1
+    elif [ "$given" = 1 ]; then
+        WARN_MC=$((LIMIT_MC - 5000))
     fi
-    if [[ ${AWAKE_WARN_C:-} =~ ^[0-9]+$ ]]; then WARN_MC=$((10#$AWAKE_WARN_C * 1000)); fi
+    if [[ ${AWAKE_EASE_C:-} =~ ^[0-9]+$ ]]; then
+        EASE_MC=$((10#$AWAKE_EASE_C * 1000))
+    elif [ "$given" = 1 ]; then
+        EASE_MC=$((WARN_MC - 5000))
+    fi
+    EASE_MS=$(ms "$EASE_AFTER") WARN_MS=$(ms "$WARN_AFTER") CALM_MS=$(ms "$CALM_FOR") REPEAT_MS=$(ms "$WARN_REPEAT")
+    # Three sample intervals without a sample are a gap, and never less than 2 s.
+    GAP_MS=$(awk -v t="$TICK" -v n="$SAMPLE_EVERY" 'BEGIN { g = t * n * 3000; printf "%d", g < 2000 ? 2000 : g }')
     [ "$LIMIT_MC" -gt 0 ] || return 0
-    [ "$WARN_MC" -gt 0 ] || WARN_MC=$((LIMIT_MC - 5000))
-    CLEAR_MC=$((WARN_MC - 3000))
+    LIMIT_NOW=$LIMIT_MC
     LEVELS=on
 }
 
-levels_check() { # after a sample: prints the reason and fails when the hold must end
-    if [ "$LEVELS" = on ] && [ "$HOT_MC" -ge "$LIMIT_MC" ]; then
+battery_low() { [ "$AC" = 0 ] && [[ $BAT_PCT =~ ^[0-9]+$ ]] && [ "$BAT_PCT" -le "$BATTERY_FLOOR" ]; }
+
+levels_check() { # after a sample under a closed lid: prints the reason and fails when a limit is reached
+    if [ "$LEVELS" = on ] && [ -n "$HOT_NAME" ] && [ "$HOT_MC" -ge "$LIMIT_NOW" ]; then
         printf 'heat %s' "$(hottest)"
         return 1
     fi
-    if [ "$AC" = 0 ] && [[ $BAT_PCT =~ ^[0-9]+$ ]] && [ "$BAT_PCT" -le "$BATTERY_FLOOR" ]; then
+    if battery_low; then
         printf 'battery %s' "$BAT_PCT"
         return 1
     fi
@@ -294,10 +318,10 @@ levels_check() { # after a sample: prints the reason and fails when the hold mus
 }
 
 # Bounded, so a player without an audio server cannot stall the supervisor.
-warn_sound() { timeout 10 paplay "$SOUND_WARN" >/dev/null 2>&1 & }
+warn_sound() { timeout -k 2 10 paplay "$SOUND_WARN" >/dev/null 2>&1 & }
 
-limit_sound() { # in the foreground: it finishes before the lock is dropped
-    for _ in 1 2 3; do timeout 10 paplay "$SOUND_LIMIT" >/dev/null 2>&1; done
+limit_sound() { # in the foreground: it finishes before the hold ends
+    for _ in 1 2 3; do timeout -k 2 10 paplay "$SOUND_LIMIT" >/dev/null 2>&1; done
 }
 
 PP_OUT='' PP_HUNG=0
@@ -305,79 +329,13 @@ pp() { # args: one question to the profile daemon, its answer in PP_OUT. After o
     local rc
     PP_OUT=''
     [ "$PP_HUNG" = 0 ] || return 1
-    PP_OUT=$(timeout 5 powerprofilesctl "$@" 2>/dev/null)
+    PP_OUT=$(timeout -k 2 5 powerprofilesctl "$@" 2>/dev/null)
     rc=$?
-    if [ "$rc" = 124 ]; then
+    if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
         PP_HUNG=1
         log_event sample "the profile daemon did not answer"
     fi
     return "$rc"
-}
-
-profile_held() { pp list-holds && grep -qF -- "$PROFILE_REASON" <<< "$PP_OUT"; } # by this hold
-
-profile_held_any() { pp list-holds && grep -qE -- "$PROFILE_ANY" <<< "$PP_OUT"; } # by any hold of awake
-
-profile_lock() { exec 9> "$RUN_DIR/profile.lock" && flock -w 10 9; }
-
-profile_unlock() {
-    flock -u 9 2>/dev/null
-    exec 9>&-
-}
-
-profile_take() { # the power-saver profile, once per hold. The daemon drops it when the holder ends.
-    [ -z "$PROFILE_PID" ] || return 0
-    command -v powerprofilesctl >/dev/null || return 0
-    PP_HUNG=0
-    profile_lock
-    # No hold of ours with the daemon: the active profile is the one to return to.
-    if ! profile_held_any && [ "$PP_HUNG" = 0 ]; then
-        rm -f "$RUN_DIR/profile-before"
-        pp get && printf '%s\n' "$PP_OUT" > "$RUN_DIR/profile-before"
-    fi
-    setsid powerprofilesctl launch --profile power-saver --reason "$PROFILE_REASON" \
-        tail --pid="$$" -f /dev/null </dev/null >/dev/null 2>&1 9>&- &
-    PROFILE_PID=$!
-    for _ in $(seq 20); do
-        profile_held && break
-        [ "$PP_HUNG" = 0 ] || break
-        [ -d "/proc/$PROFILE_PID" ] || break
-        sleep 0.1
-    done
-    profile_unlock
-}
-
-profile_drop() {
-    local held=0 before
-    [ -n "$PROFILE_PID" ] || return 0
-    PP_HUNG=0
-    profile_lock
-    # A profile the owner picks during the hold makes the daemon drop every
-    # hold: then the choice stands and nothing is restored.
-    profile_held && held=1
-    ours "$PROFILE_PID" "$PROFILE_REASON" && kill -- "-$PROFILE_PID" 2>/dev/null
-    PROFILE_PID=''
-    for _ in $(seq 20); do
-        profile_held || break
-        sleep 0.1
-    done
-    # A daemon that does not answer is left alone. Another hold of ours that
-    # still has the profile restores when it ends.
-    if [ "$PP_HUNG" = 1 ] || profile_held_any; then
-        profile_unlock
-        return 0
-    fi
-    before=$(first "$RUN_DIR/profile-before")
-    rm -f "$RUN_DIR/profile-before"
-    # At the end of a hold the daemon returns to the profile last set through
-    # it, balanced when none was since it started, and not to the one that
-    # was active (power-profiles-daemon 0.30, release_profile_hold). A set
-    # drops every hold, so none is made while another program holds one.
-    if [ "$held" = 1 ] && [ "$before" != NA ] && pp list-holds && [ -z "$PP_OUT" ] &&
-        pp get && [ "$PP_OUT" != "$before" ]; then
-        pp set "$before"
-    fi
-    profile_unlock
 }
 
 HEAT_BLIND=0 BAT_BLIND=0
@@ -387,7 +345,7 @@ blind_step() { # after a sample: says once that a level lost its readings, and o
     [ "$AC" = 1 ] || { [ "$AC" = 0 ] && [[ $BAT_PCT =~ ^[0-9]+$ ]]; } || bat=1
     if [ "$heat" != "$HEAT_BLIND" ]; then
         HEAT_BLIND=$heat
-        if [ "$heat" = 1 ]; then log_event sample "heat levels blind: no board sensor can be read"; else log_event sample "heat levels back"; fi
+        if [ "$heat" = 1 ]; then log_event sample "heat levels blind: no board sensor gives a reading"; else log_event sample "heat levels back"; fi
     fi
     if [ "$bat" != "$BAT_BLIND" ]; then
         BAT_BLIND=$bat
@@ -395,33 +353,243 @@ blind_step() { # after a sample: says once that a level lost its readings, and o
     fi
 }
 
-warn_step() { # after a sample that is under the limit
-    local every
+# --- the watcher: the profile ladder -----------------------------------------
+# performance, balanced, power-saver. Under a closed lid a level that has held
+# for its time sets the profile below, and calm sets the one above again, never
+# above the profile the lid was closed on. The ladder is the machine's, not a
+# hold's: its state is one file, and every decision is one step under one
+# lock, so two holds cannot step against each other. The daemon cannot hold
+# `balanced` for a program, so the profile is set, and a supervisor that is
+# killed leaves the laptop on the rung it was on, the cool side.
+
+LADDER="$RUN_DIR/ladder" LIMIT_MARK="$RUN_DIR/limit" ADOPTED=0
+declare -A L=()
+LADDER_KEYS=(top rung asked ease_since warn_since calm_since wait upped warn warn_at last retry_at rests
+    ease_mc warn_mc limit_mc ease_ms warn_ms calm_ms members)
+
+ladder_lock() { exec 9> "$RUN_DIR/ladder.lock" && flock -w 10 9; }
+
+ladder_unlock() {
+    flock -u 9 2>/dev/null
+    exec 9>&-
+}
+
+rank() { case $1 in performance) echo 0 ;; balanced) echo 1 ;; power-saver) echo 2 ;; *) echo -1 ;; esac; }
+
+profile_now() { # PROFILE as the firmware's file has it (a file, so no question to the daemon), NOW_PROFILE as the daemon calls it
+    PROFILE=$(first "$ROOT/sys/firmware/acpi/platform_profile")
+    case $PROFILE in
+        low-power) NOW_PROFILE=power-saver ;;
+        balanced | performance) NOW_PROFILE=$PROFILE ;;
+        *) NOW_PROFILE='' ;;
+    esac
+}
+
+ladder_load() { # fills L from the state file; fails without a whole one
+    local k v
+    L=()
+    [ -r "$LADDER" ] || return 1
+    while IFS='=' read -r k v; do [ -z "$k" ] || L[$k]=$v; done < "$LADDER"
+    for k in "${LADDER_KEYS[@]}"; do [[ -v L[$k] ]] || return 1; done
+}
+
+ladder_save() { # written aside and moved into place: no reader meets half a state
+    local k
+    for k in "${LADDER_KEYS[@]}"; do printf '%s=%s\n' "$k" "${L[$k]}"; done > "$LADDER.tmp" && mv "$LADDER.tmp" "$LADDER"
+}
+
+ladder_new() { # profile: a ladder that starts there, on this hold's levels and times
+    L=([top]=$1 [rung]=$1 [asked]='' [ease_since]=0 [warn_since]=0 [calm_since]=0 [wait]=$CALM_MS [upped]=0
+        [warn]=0 [warn_at]=0 [last]=0 [retry_at]=0 [rests]=0 [ease_mc]=$EASE_MC [warn_mc]=$WARN_MC
+        [limit_mc]=$LIMIT_MC [ease_ms]=$EASE_MS [warn_ms]=$WARN_MS [calm_ms]=$CALM_MS [members]='')
+}
+
+members_prune() { # drops the members that no longer run, and this hold: a step adds it again
+    local m keep=''
+    for m in ${L[members]}; do
+        [ "$m" = "$$:$MY_START" ] && continue
+        proc_start "${m%%:*}" && [ "$PROC_START" = "${m#*:}" ] && keep+="$m "
+    done
+    L[members]=${keep% }
+}
+
+ladder_set() { # profile why: asks the daemon, and believes the firmware's file
+    [ "$CAN_SET" = 1 ] || return 1
+    PP_HUNG=0
+    # A set ends every hold a program has with the daemon: then the ladder rests.
+    if pp list-holds && [ -n "$PP_OUT" ]; then
+        [ "${L[rests]}" = 1 ] || log_event step "none: another program holds a profile"
+        L[rests]=1
+        L[retry_at]=$((NOW_MS + L[ease_ms]))
+        return 1
+    fi
+    L[rests]=0
+    pp set "$1"
+    profile_now
+    if [ "$NOW_PROFILE" = "$1" ]; then
+        L[rung]=$1
+        L[asked]=''
+        log_event step "$1: $2"
+        return 0
+    fi
+    L[asked]=$1
+    L[retry_at]=$((NOW_MS + L[ease_ms]))
+    log_event step "$1 did not show: $2"
+    return 1
+}
+
+ladder_step() { # after a sample under a closed lid: one step of the ladder, under its lock
+    local m was=0 thr want='' lvl up
     [ "$LEVELS" = on ] || return 0
-    [ -n "$HOT_NAME" ] || return 0 # no reading is no reason to clear a warn
+    ladder_lock || return 0
     now_ms
-    if [ "$HEAT" = ok ] && [ "$HOT_MC" -ge "$WARN_MC" ]; then
-        HEAT=warn WARN_AT=$NOW_MS
-        log_event warn "$(hottest)"
-        profile_take
-        warn_sound
-    elif [ "$HEAT" = warn ] && [ "$HOT_MC" -lt "$CLEAR_MC" ]; then
-        HEAT=ok
-        log_event warn-clear "$(hottest)"
-    elif [ "$HEAT" = warn ]; then
-        every=$(awk -v s="$WARN_REPEAT" 'BEGIN { printf "%d", s * 1000 }')
-        if [ $((NOW_MS - WARN_AT)) -ge "$every" ]; then
-            WARN_AT=$NOW_MS
+    profile_now
+    if ladder_load; then
+        for m in ${L[members]}; do [ "$m" = "$$:$MY_START" ] && was=1; done
+        members_prune
+        # A state without a living member is not a ladder.
+        [ "$was" = 1 ] || [ -n "${L[members]}" ] || ladder_new "$NOW_PROFILE"
+    else
+        ladder_new "$NOW_PROFILE"
+    fi
+    L[members]="${L[members]:+${L[members]} }$$:$MY_START"
+    if [ "$ADOPTED" = 0 ]; then
+        ADOPTED=1
+        if [ "${L[ease_mc]} ${L[warn_mc]} ${L[limit_mc]} ${L[ease_ms]} ${L[warn_ms]} ${L[calm_ms]}" != \
+            "$EASE_MC $WARN_MC $LIMIT_MC $EASE_MS $WARN_MS $CALM_MS" ]; then
+            log_event step "none: this hold runs on the levels and times of the ladder it found"
+        fi
+    fi
+    LIMIT_NOW=${L[limit_mc]}
+    # Time that was not watched (a suspend, a clock that was set) is neither heat nor calm.
+    if [ "${L[last]}" -gt 0 ] && { [ $((NOW_MS - L[last])) -gt "$GAP_MS" ] || [ "$NOW_MS" -lt "${L[last]}" ]; }; then
+        L[ease_since]=0 L[warn_since]=0 L[calm_since]=0
+    fi
+    L[last]=$NOW_MS
+    # The profile is no longer the rung's: the owner picked one, unless it is the one that was asked for and shows late.
+    if [ -n "$NOW_PROFILE" ] && [ "$NOW_PROFILE" != "${L[rung]}" ]; then
+        if [ "$NOW_PROFILE" != "${L[asked]}" ]; then
+            L[top]=$NOW_PROFILE L[ease_since]=0 L[warn_since]=0 L[calm_since]=0 L[retry_at]=0
+            log_event step "$NOW_PROFILE: picked by the owner"
+        fi
+        L[rung]=$NOW_PROFILE
+        L[asked]=''
+    fi
+    if [ -n "$HOT_NAME" ]; then
+        if [ "$HOT_MC" -ge "${L[ease_mc]}" ]; then [ "${L[ease_since]}" -gt 0 ] || L[ease_since]=$NOW_MS; else L[ease_since]=0; fi
+        if [ "$HOT_MC" -ge "${L[warn_mc]}" ]; then [ "${L[warn_since]}" -gt 0 ] || L[warn_since]=$NOW_MS; else L[warn_since]=0; fi
+        # Calm is 10 C under the level that led to the present rung.
+        thr=$((L[ease_mc] - 10000))
+        [ "${L[rung]}" = power-saver ] && thr=$((L[warn_mc] - 10000))
+        if [ "${L[rung]}" != "${L[top]}" ] && [ "$HOT_MC" -le "$thr" ]; then
+            [ "${L[calm_since]}" -gt 0 ] || L[calm_since]=$NOW_MS
+        else
+            L[calm_since]=0
+        fi
+    else
+        # No reading: nothing counts, and nothing steps up.
+        L[ease_since]=0 L[warn_since]=0 L[calm_since]=0
+    fi
+    if [ "${L[warn_since]}" -gt 0 ] && [ $((NOW_MS - L[warn_since])) -ge "${L[warn_ms]}" ]; then
+        want=power-saver lvl=warn
+        # The warn belongs to the level, not to the rung: it also sounds in power-saver.
+        if [ "${L[warn]}" = 0 ]; then
+            L[warn]=1 L[warn_at]=$NOW_MS
+            log_event warn "$(hottest)"
+            warn_sound
+        fi
+    elif [ "${L[ease_since]}" -gt 0 ] && [ $((NOW_MS - L[ease_since])) -ge "${L[ease_ms]}" ]; then
+        want=balanced lvl=ease
+    fi
+    if [ "$CAN_SET" = 1 ] && [ -n "${L[rung]}" ] && [ "$NOW_MS" -ge "${L[retry_at]}" ]; then
+        if [ -n "$want" ] && [ "$(rank "$want")" -gt "$(rank "${L[rung]}")" ]; then
+            # Down, and never up on a down rule. One that undoes a step up doubles the wait, to four times at most.
+            if ladder_set "$want" "$(hottest) at the $lvl level"; then
+                L[calm_since]=0
+                if [ "${L[upped]}" = 1 ]; then
+                    L[upped]=0
+                    L[wait]=$((L[wait] * 2))
+                    [ "${L[wait]}" -le $((L[calm_ms] * 4)) ] || L[wait]=$((L[calm_ms] * 4))
+                fi
+            fi
+        elif [ "${L[rung]}" != "${L[top]}" ] && [ "${L[calm_since]}" -gt 0 ] &&
+            [ $((NOW_MS - L[calm_since])) -ge "${L[wait]}" ]; then
+            up=balanced
+            [ "${L[rung]}" = balanced ] && up=${L[top]}
+            if ladder_set "$up" "calm"; then
+                L[upped]=1 L[calm_since]=0
+            fi
+        fi
+    fi
+    if [ "${L[warn]}" = 1 ]; then
+        if [ -n "$HOT_NAME" ] && [ "$HOT_MC" -lt $((L[warn_mc] - 3000)) ]; then
+            L[warn]=0
+            log_event warn-clear "$(hottest)"
+        elif [ $((NOW_MS - L[warn_at])) -ge "$REPEAT_MS" ]; then
+            L[warn_at]=$NOW_MS
             warn_sound
         fi
     fi
+    ladder_save
+    ladder_unlock
+}
+
+ladder_out() { # open|end: this hold leaves the ladder. At the opening, or as its last member, the top rung's profile is set again.
+    [ "$LEVELS" = on ] || return 0
+    ladder_lock || return 0
+    now_ms
+    if ladder_load; then
+        members_prune
+        if [ "$1" = open ] || [ -z "${L[members]}" ]; then
+            profile_now
+            if [ "${L[rung]}" != "${L[top]}" ] && [ "$NOW_PROFILE" = "${L[rung]}" ]; then
+                if [ "$1" = open ]; then ladder_set "${L[top]}" "the lid is open"; else ladder_set "${L[top]}" "the last hold ended"; fi
+            fi
+            rm -f "$LADDER"
+        else
+            ladder_save
+        fi
+    fi
+    ladder_unlock
+}
+
+limit_end() { # reason: a limit under a closed lid, which is the machine's: power-saver, the alarm, every hold ended, the suspend asked for
+    local id t follow=0
+    # From here a release changes nothing: the end keeps its reason, its alarm and its notice.
+    trap : TERM INT HUP
+    log_event limit "$1"
+    if ladder_lock; then
+        t=$(first "$LIMIT_MARK")
+        if [[ $t =~ ^[0-9]+$ ]] && [ $((EPOCHSECONDS - t)) -ge 0 ] && [ $((EPOCHSECONDS - t)) -lt 120 ]; then
+            follow=1 # another hold is at it: this one only ends
+        else
+            printf '%s\n' "$EPOCHSECONDS" > "$LIMIT_MARK"
+            # The cool profile, and it stays: with the ladder's state gone nothing sets the owner's again.
+            if [ "$CAN_SET" = 1 ]; then
+                PP_HUNG=0
+                pp set power-saver
+                profile_now
+                [ "$NOW_PROFILE" = power-saver ] && LEFT_ON=power-saver
+            fi
+            rm -f "$LADDER"
+        fi
+        ladder_unlock
+    fi
+    if [ "$follow" = 0 ]; then
+        LIMIT_LEAD=1
+        limit_sound
+        for id in $(live_ids); do
+            [ "$id" = "$$" ] || kill -TERM "$id" 2>/dev/null
+        done
+    fi
+    hold_end "${1%% *}" "$1"
 }
 
 notice() { # reason: left on screen for the owner who opens the lid
     local peak=-
     [ -n "$PEAK_NAME" ] && peak="$PEAK_NAME $(tenths "$PEAK_MC") C"
-    timeout 10 notify-send --urgency=critical "awake ended" \
-        "Reason: $1. Peak board sensor: $peak. Log: $LOG" >/dev/null 2>&1
+    timeout -k 2 10 notify-send --urgency=critical "awake ended" \
+        "Reason: $1. Peak board sensor: $peak. ${LEFT_ON:+Profile left on $LEFT_ON. }Log: $LOG" >/dev/null 2>&1
 }
 
 # --- the watcher: the session lock and the screen ---------------------------
@@ -433,7 +601,7 @@ LAST_LID=open SCREEN_OFF=0 SCREEN_WANT_OFF=0 SCREEN_FAILED=0 LOCK_OWED=0
 MUTTER=(org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig)
 
 session_lock() {
-    timeout 5 busctl --user call org.gnome.ScreenSaver /org/gnome/ScreenSaver \
+    timeout -k 2 5 busctl --user call org.gnome.ScreenSaver /org/gnome/ScreenSaver \
         org.gnome.ScreenSaver Lock >/dev/null 2>&1
 }
 
@@ -451,7 +619,7 @@ screen_set() { # off|on: the compositor's power-save mode, 3 off and 0 on
         mode=3 SCREEN_OFF=1
         : > "$(panel_mark $$)"
     fi
-    if timeout 5 busctl --user set-property "${MUTTER[@]}" PowerSaveMode i "$mode" >/dev/null 2>&1; then
+    if timeout -k 2 5 busctl --user set-property "${MUTTER[@]}" PowerSaveMode i "$mode" >/dev/null 2>&1; then
         [ "$1" = off ] || { SCREEN_OFF=0; rm -f "$(panel_mark "${GUARDED:-$$}")"; }
     elif [ "$SCREEN_FAILED" = 0 ]; then
         SCREEN_FAILED=1
@@ -460,7 +628,7 @@ screen_set() { # off|on: the compositor's power-save mode, 3 off and 0 on
 }
 
 docked() { # logind's own test for a dock or an external display, where a closed lid suspends nothing
-    [ "$(timeout 5 busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
+    [ "$(timeout -k 2 5 busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
         org.freedesktop.login1.Manager Docked 2>/dev/null)" = "b true" ]
 }
 
@@ -468,8 +636,9 @@ screen_keep() { # after a sample: the panel follows the lid, also after a call t
     if [ "$LID" = closed ]; then
         # A panel that came back on under the closed lid goes off again.
         [ "$SCREEN_WANT_OFF" = 1 ] && [ "$PANEL" = 0 ] && screen_set off
-    elif [ "$LID" = open ] && [ "$SCREEN_OFF" = 1 ]; then
-        # The call at the opening failed: no key press wakes this panel, so it is tried until it works.
+    elif [ "$LID" = open ] && [ "$LAST_LID" = open ] && [ "$SCREEN_OFF" = 1 ]; then
+        # The call at the opening failed (the opening itself is lid_step's): no key
+        # press wakes this panel, so it is tried until it works.
         screen_set on
     fi
     return 0
@@ -524,6 +693,7 @@ lid_step() { # every tick: acts on a change of the lid
             if docked; then
                 log_event lid-closed "docked: no lock, panel left alone"
             else
+                UNDER=1
                 SCREEN_WANT_OFF=1
                 session_lock || { LOCK_OWED=1; detail="the session lock failed"; }
                 screen_set off
@@ -532,6 +702,10 @@ lid_step() { # every tick: acts on a change of the lid
             ;;
         open)
             LOCK_OWED=0
+            if [ "$UNDER" = 1 ]; then
+                UNDER=0
+                ladder_out open
+            fi
             if [ "$SCREEN_WANT_OFF" = 1 ] || [ "$SCREEN_OFF" = 1 ]; then
                 SCREEN_WANT_OFF=0
                 screen_set on
@@ -551,6 +725,8 @@ watch_init() { # before the hold's record is written
     watching || return 0
     hardware_init
     levels_init
+    proc_start $$ && MY_START=$PROC_START
+    command -v powerprofilesctl >/dev/null && [ -r "$ROOT/sys/firmware/acpi/platform_profile" ] && CAN_SET=1
     log_open
 }
 
@@ -559,6 +735,7 @@ on_start() {
     watching || return 0
     guard_start
     [ "$LEVELS" = on ] || detail+="; heat levels off"
+    [ "$CAN_SET" = 1 ] || detail+="; ladder off"
     sample_read
     log_event start "$detail"
 }
@@ -573,15 +750,12 @@ on_sample() {
     watching || return 0
     sample_read
     if [ "$HOT_MC" -gt "$PEAK_MC" ]; then PEAK_MC=$HOT_MC PEAK_NAME=$HOT_NAME; fi
-    if ! reason=$(levels_check); then
-        # From here a release changes nothing: the end keeps its reason, its alarm and its notice.
-        trap : TERM INT HUP
-        log_event limit "$reason"
-        limit_sound
-        hold_end "${reason%% *}" "$reason"
+    # The levels act under a closed lid only.
+    if [ "$UNDER" = 1 ] && ! reason=$(levels_check); then
+        limit_end "$reason"
     fi
     blind_step
-    warn_step
+    [ "$UNDER" = 1 ] && ladder_step
     screen_keep
     session_retry
     log_event sample
@@ -589,10 +763,19 @@ on_sample() {
 
 on_end() { # reason [detail]
     watching || return 0
-    profile_drop
+    case $1 in heat | battery) ;; *) ladder_out end ;; esac
     # On again under an open lid. Under a closed one the guard does it later.
     screen_end
-    case $1 in heat | battery) notice "$2" ;; esac
+    if [ "$LIMIT_LEAD" = 1 ]; then
+        notice "$2"
+        # Asked for, not hoped for: another lid lock would keep a closed laptop awake.
+        if timeout -k 2 20 systemctl suspend >/dev/null 2>&1; then
+            log_event sample "suspend asked: accepted"
+        else
+            log_event sample "suspend asked: refused"
+        fi
+        rm -f "$LIMIT_MARK"
+    fi
     log_event end "$1"
 }
 
@@ -713,16 +896,15 @@ announce() { # target seconds label
     echo "holding the lid lock until $until (hold $HOLD_ID)"
 }
 
-precheck() { # refuses a hold that its first sample would end
-    local reason
+precheck() { # refuses levels that do not rise, and a hold that the first closing would end
     watching || return 0
     hardware_init
     levels_init
     sample_read
-    if [ "$LEVELS" = on ] && [ "$WARN_MC" -ge "$LIMIT_MC" ]; then
-        die "the warn level ($((WARN_MC / 1000)) C) must be below the limit ($((LIMIT_MC / 1000)) C)"
+    if [ "$LEVELS" = on ] && { [ "$EASE_MC" -ge "$WARN_MC" ] || [ "$WARN_MC" -ge "$LIMIT_MC" ]; }; then
+        die "the heat levels must rise: ease $((EASE_MC / 1000)) C, warn $((WARN_MC / 1000)) C, limit $((LIMIT_MC / 1000)) C"
     fi
-    reason=$(levels_check) || die "not starting a hold that would end at once: $reason"
+    battery_low && die "not starting a hold that would end at the first closing: battery $BAT_PCT"
 }
 
 do_list() {
