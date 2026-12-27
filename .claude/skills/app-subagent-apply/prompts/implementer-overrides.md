@@ -10,8 +10,9 @@ template your dispatch was composed from, wherever they differ.
   `task-N-*`.
 - Never tick `tasks.md`. The controller marks progress after the review.
 - Commit as you go on the current branch, path-limited: stage explicit
-  paths and commit with `git add <paths> && git commit -m "<title>" -- <paths>`,
-  per `~/.claude/rules/git.md`. Never `git add -A`, `git add .` or
+  paths and commit with `git add <paths> && git commit -F <file> -- <paths>`,
+  the message in a file outside the working tree, per
+  `~/.claude/rules/git.md`. Never `git add -A`, `git add .` or
   `git commit -a`; never create, switch or rename a branch or worktree;
   never push.
 - Run the tests that cover the files you changed, not the whole suite,

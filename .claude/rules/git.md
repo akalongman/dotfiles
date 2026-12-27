@@ -63,7 +63,7 @@ branch, branch first" behavior.
   with "pathspec did not match any files", breaking an `&&` chain; the
   path-limited commit still accepts that old path, 2026-09-24). Commit
   path-limited, in one command with the add:
-  `git add <paths> && git commit -m "<title>" -- <paths>`.
+  `git add <paths> && git commit -F <file> -- <paths>`.
   Another session can commit the shared index at any moment, so pausing to
   inspect the staged list is exactly when its plain `git commit` sweeps your
   staged files into its commit; the pathspec records only your paths whatever
@@ -78,7 +78,7 @@ branch, branch first" behavior.
 - In a checkout other sessions share, gate a commit on the branch the user
   approved, in the same command, so a switch between the check and the
   commit aborts it:
-  `[ "$(git branch --show-current)" = <branch> ] && git add <paths> && git commit -m "<title>" -- <paths>`.
+  `[ "$(git branch --show-current)" = <branch> ] && git add <paths> && git commit -F <file> -- <paths>`.
   A branch name printed earlier in the chain is not a gate (2026-11-04, a
   commit landed on a branch another session had switched to 12 s earlier).
 - Run one `git commit` per shell command, its message from a file
