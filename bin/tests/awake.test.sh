@@ -94,8 +94,24 @@ for f in systemd-inhibit powerprofilesctl busctl paplay notify-send systemctl; d
         exit 1
     fi
 done
+# What this run started in a session of its own (every supervisor, guard and
+# lock launcher) and that still runs: the processes that carry this run's root
+# in their environment and are not of this shell's session. Once finish has
+# removed $T the stand-ins are gone with it, and one that outlived them would
+# find the real lid lock, panel, alarm and suspend on PATH.
+session_of() { local s f; { IFS= read -r s < "/proc/$1/stat"; } 2>/dev/null || return 1; read -r -a f <<< "${s##*) }"; echo "${f[3]}"; }
+survivors() {
+    local d pid mine
+    mine=$(session_of $$)
+    for d in /proc/[0-9]*; do
+        pid=${d#/proc/}
+        grep -qzxF "AWAKE_ROOT=$T/root" "$d/environ" 2>/dev/null || continue
+        [ "$(session_of "$pid")" = "$mine" ] || echo "$pid"
+    done
+}
+sweep() { local pid; for pid in $(survivors); do kill -9 "$pid" 2>/dev/null; done; }
 # By path: once finish has removed $T, the trap's call fails instead of reaching a real hold.
-trap '[ -n "$T" ] && "$T/bin/awake" --release all >/dev/null 2>&1; kill $(jobs -p) 2>/dev/null' EXIT
+trap '[ -n "$T" ] && "$T/bin/awake" --release all >/dev/null 2>&1; sweep; kill $(jobs -p) 2>/dev/null' EXIT
 
 wait_for() { # seconds cmd...: polls every 0.05 s until cmd succeeds
     local n=$(($1 * 20)); shift
@@ -934,4 +950,11 @@ assert_contains "$out" "still running or cut off" "a log without an end says so"
 assert_fail "a report further back than the logs fails" "$A" --report 3
 
 "$A" --release all >/dev/null 2>&1
+
+# Nothing of the run may outlive its stand-ins: a hold that is still up is
+# swept away before the temporary folder goes.
+mkroot; sleeper_hold; setlid closed; wait_for 2 grep -qx 3 "$T/panel"
+assert_ok "precondition: a supervisor and its guard run" test "$(survivors | wc -l)" -ge 2
+sweep; sleep 0.3
+assert_eq "$(survivors | wc -l)" "0" "the sweep leaves nothing of the run behind"
 finish
