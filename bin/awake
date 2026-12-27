@@ -322,7 +322,8 @@ levels_check() { # after a sample under a closed lid: prints the reason and fail
 }
 
 # Bounded, so a player without an audio server cannot stall the supervisor.
-warn_sound() { timeout -k 2 10 paplay "$SOUND_WARN" >/dev/null 2>&1 & }
+# Without the ladder's lock: a player that outlived a supervisor would keep it locked.
+warn_sound() { timeout -k 2 10 paplay "$SOUND_WARN" >/dev/null 2>&1 9>&- & }
 
 limit_sound() { # in the foreground: it finishes before the hold ends
     for _ in 1 2 3; do timeout -k 2 10 paplay "$SOUND_LIMIT" >/dev/null 2>&1; done
@@ -387,8 +388,8 @@ step_done() { # the end of a step: the lock goes, and a release that waited is a
     return 0
 }
 declare -A L=()
-LADDER_KEYS=(top rung asked ease_since warn_since calm_since wait upped warn warn_at last retry_at rests
-    ease_mc warn_mc limit_mc ease_ms warn_ms calm_ms members)
+LADDER_KEYS=(top rung asked ease_since warn_since calm_since blind_since wait upped warn warn_at last
+    retry_at retry_for rests ease_mc warn_mc limit_mc ease_ms warn_ms calm_ms members)
 
 ladder_lock() { exec 9> "$RUN_DIR/ladder.lock" && flock -w 10 9; }
 
@@ -408,12 +409,22 @@ profile_now() { # PROFILE as the firmware's file has it (a file, so no question 
     esac
 }
 
-ladder_load() { # fills L from the state file; fails without a whole one
+ladder_load() { # fills L from the state file; fails without a whole and sound one, which is then no ladder
     local k v
     L=()
     [ -r "$LADDER" ] || return 1
-    while IFS='=' read -r k v; do [ -z "$k" ] || L[$k]=$v; done < "$LADDER"
+    while IFS='=' read -r k v; do
+        [[ $k =~ ^[a-z_]+$ ]] && L[$k]=$v
+    done < "$LADDER"
     for k in "${LADDER_KEYS[@]}"; do [[ -v L[$k] ]] || return 1; done
+    # Every value is used in arithmetic or as a profile: one that is neither would end the supervisor.
+    for k in ease_since warn_since calm_since blind_since wait warn_at last retry_at ease_mc warn_mc limit_mc ease_ms warn_ms calm_ms; do
+        [[ ${L[$k]} =~ ^(0|[1-9][0-9]{0,17})$ ]] || return 1
+    done
+    for k in upped warn rests; do [[ ${L[$k]} =~ ^[01]$ ]] || return 1; done
+    for k in top rung asked; do [[ ${L[$k]} =~ ^(performance|balanced|power-saver)?$ ]] || return 1; done
+    [[ ${L[retry_for]} =~ ^(any|performance|balanced|power-saver)?$ ]] || return 1
+    [[ ${L[members]} =~ ^([0-9]+:[0-9]+( |$))*$ ]]
 }
 
 ladder_save() { # written aside and moved into place: no reader meets half a state
@@ -422,8 +433,8 @@ ladder_save() { # written aside and moved into place: no reader meets half a sta
 }
 
 ladder_new() { # profile: a ladder that starts there, on this hold's levels and times
-    L=([top]=$1 [rung]=$1 [asked]='' [ease_since]=0 [warn_since]=0 [calm_since]=0 [wait]=$CALM_MS [upped]=0
-        [warn]=0 [warn_at]=0 [last]=0 [retry_at]=0 [rests]=0 [ease_mc]=$EASE_MC [warn_mc]=$WARN_MC
+    L=([top]=$1 [rung]=$1 [asked]='' [ease_since]=0 [warn_since]=0 [calm_since]=0 [blind_since]=0 [wait]=$CALM_MS [upped]=0
+        [warn]=0 [warn_at]=0 [last]=0 [retry_at]=0 [retry_for]='' [rests]=0 [ease_mc]=$EASE_MC [warn_mc]=$WARN_MC
         [limit_mc]=$LIMIT_MC [ease_ms]=$EASE_MS [warn_ms]=$WARN_MS [calm_ms]=$CALM_MS [members]='')
 }
 
@@ -436,33 +447,49 @@ members_prune() { # drops the members that no longer run, and this hold: a step 
     L[members]=${keep% }
 }
 
+ladder_rest() { # another program holds a profile with the daemon: said once, and nothing is set for an ease time
+    [ "${L[rests]}" = 1 ] || log_event step "none: another program holds a profile"
+    L[rests]=1 L[retry_for]=any
+    L[retry_at]=$((NOW_MS + L[ease_ms]))
+}
+
 ladder_set() { # profile why: asks the daemon, and believes the firmware's file
     [ "$CAN_SET" = 1 ] || return 1
     PP_HUNG=0
-    # A set ends every hold a program has with the daemon: then the ladder rests.
-    if pp list-holds && [ -n "$PP_OUT" ]; then
-        [ "${L[rests]}" = 1 ] || log_event step "none: another program holds a profile"
-        L[rests]=1
+    # No list, no leave: a set ends every hold a program has with the daemon.
+    if ! pp list-holds; then
+        L[retry_for]=any
         L[retry_at]=$((NOW_MS + L[ease_ms]))
         return 1
     fi
+    if [ -n "$PP_OUT" ]; then
+        ladder_rest
+        return 1
+    fi
     L[rests]=0
+    # The profile as it is at this moment: one the owner picked while the daemon was asked is not written over.
+    profile_now
+    [ "$NOW_PROFILE" = "${L[rung]}" ] || return 1
     pp set "$1"
     profile_now
     if [ "$NOW_PROFILE" = "$1" ]; then
-        L[rung]=$1
-        L[asked]=''
+        L[rung]=$1 L[asked]='' L[retry_for]=''
         log_event step "$1: $2"
         return 0
     fi
-    L[asked]=$1
+    # Its retry waits for this step only: a more urgent one is not held up.
+    L[asked]=$1 L[retry_for]=$1
     L[retry_at]=$((NOW_MS + L[ease_ms]))
     log_event step "$1 did not show: $2"
     return 1
 }
 
+may_set() { # profile: no retry is owed for it
+    [ "$NOW_MS" -ge "${L[retry_at]}" ] || { [ "${L[retry_for]}" != any ] && [ "${L[retry_for]}" != "$1" ]; }
+}
+
 ladder_step() { # after a sample under a closed lid: one step of the ladder, under its lock
-    local m was=0 thr want='' lvl up
+    local m was=0 thr want='' why='' up foreign=0
     [ "$LEVELS" = on ] || return 0
     IN_STEP=1
     ladder_lock || { step_done; return 0; }
@@ -487,17 +514,27 @@ ladder_step() { # after a sample under a closed lid: one step of the ladder, und
     LIMIT_NOW=${L[limit_mc]}
     # Time that was not watched (a suspend, a clock that was set) is neither heat nor calm.
     if [ "${L[last]}" -gt 0 ] && { [ $((NOW_MS - L[last])) -gt "$GAP_MS" ] || [ "$NOW_MS" -lt "${L[last]}" ]; }; then
-        L[ease_since]=0 L[warn_since]=0 L[calm_since]=0
+        L[ease_since]=0 L[warn_since]=0 L[calm_since]=0 L[blind_since]=0 L[retry_at]=0 L[warn_at]=$NOW_MS
     fi
     L[last]=$NOW_MS
-    # The profile is no longer the rung's: the owner picked one, unless it is the one that was asked for and shows late.
+    # The profile is no longer the rung's. It is the one that was asked for and shows late, or
+    # another program's hold moved it (then the ladder rests), or the owner picked one.
     if [ -n "$NOW_PROFILE" ] && [ "$NOW_PROFILE" != "${L[rung]}" ]; then
-        if [ "$NOW_PROFILE" != "${L[asked]}" ]; then
-            L[top]=$NOW_PROFILE L[ease_since]=0 L[warn_since]=0 L[calm_since]=0 L[retry_at]=0
-            log_event step "$NOW_PROFILE: picked by the owner"
+        if [ -z "${L[rung]}" ]; then
+            L[top]=$NOW_PROFILE L[rung]=$NOW_PROFILE # the ladder began while the profile could not be read
+        elif [ "$NOW_PROFILE" = "${L[asked]}" ]; then
+            L[rung]=$NOW_PROFILE L[asked]=''
+        else
+            PP_HUNG=0
+            if [ "$CAN_SET" = 1 ] && pp list-holds && [ -n "$PP_OUT" ]; then
+                ladder_rest
+                foreign=1
+            else
+                L[top]=$NOW_PROFILE L[rung]=$NOW_PROFILE L[asked]='' L[ease_since]=0 L[warn_since]=0 L[calm_since]=0
+                L[retry_at]=0 L[retry_for]='' L[upped]=0
+                log_event step "$NOW_PROFILE: picked by the owner"
+            fi
         fi
-        L[rung]=$NOW_PROFILE
-        L[asked]=''
     fi
     if [ -n "$HOT_NAME" ]; then
         if [ "$HOT_MC" -ge "${L[ease_mc]}" ]; then [ "${L[ease_since]}" -gt 0 ] || L[ease_since]=$NOW_MS; else L[ease_since]=0; fi
@@ -510,12 +547,14 @@ ladder_step() { # after a sample under a closed lid: one step of the ladder, und
         else
             L[calm_since]=0
         fi
+        L[blind_since]=0
     else
-        # No reading: nothing counts, and nothing steps up.
+        # No reading: no heat and no calm is counted, only the blindness itself.
         L[ease_since]=0 L[warn_since]=0 L[calm_since]=0
+        [ "${L[blind_since]}" -gt 0 ] || L[blind_since]=$NOW_MS
     fi
     if [ "${L[warn_since]}" -gt 0 ] && [ $((NOW_MS - L[warn_since])) -ge "${L[warn_ms]}" ]; then
-        want=power-saver lvl=warn
+        want=power-saver why="$(hottest) at the warn level"
         # The warn belongs to the level, not to the rung: it also sounds in power-saver.
         if [ "${L[warn]}" = 0 ]; then
             L[warn]=1 L[warn_at]=$NOW_MS
@@ -523,12 +562,16 @@ ladder_step() { # after a sample under a closed lid: one step of the ladder, und
             warn_sound
         fi
     elif [ "${L[ease_since]}" -gt 0 ] && [ $((NOW_MS - L[ease_since])) -ge "${L[ease_ms]}" ]; then
-        want=balanced lvl=ease
+        want=balanced why="$(hottest) at the ease level"
+    elif [ "${L[blind_since]}" -gt 0 ] && [ $((NOW_MS - L[blind_since])) -ge "${L[ease_ms]}" ]; then
+        # Blind for the ease time: the cool side, without a warn. Nobody knows how hot it is.
+        want=power-saver why="no board sensor gives a reading"
     fi
-    if [ "$CAN_SET" = 1 ] && [ -n "${L[rung]}" ] && [ "$NOW_MS" -ge "${L[retry_at]}" ]; then
+    # Nothing is set while another program's hold has the profile, or while the profile cannot be read.
+    if [ "$CAN_SET" = 1 ] && [ "$foreign" = 0 ] && [ -n "${L[rung]}" ] && [ "$NOW_PROFILE" = "${L[rung]}" ]; then
         if [ -n "$want" ] && [ "$(rank "$want")" -gt "$(rank "${L[rung]}")" ]; then
-            # Down, and never up on a down rule. One that undoes a step up doubles the wait, to four times at most.
-            if ladder_set "$want" "$(hottest) at the $lvl level"; then
+            # Down, and never up on a down rule. One that undoes a step up doubles the wait, up to four times the calm time.
+            if may_set "$want" && ladder_set "$want" "$why"; then
                 L[calm_since]=0
                 if [ "${L[upped]}" = 1 ]; then
                     L[upped]=0
@@ -540,7 +583,7 @@ ladder_step() { # after a sample under a closed lid: one step of the ladder, und
             [ $((NOW_MS - L[calm_since])) -ge "${L[wait]}" ]; then
             up=balanced
             [ "${L[rung]}" = balanced ] && up=${L[top]}
-            if ladder_set "$up" "calm"; then
+            if may_set "$up" && ladder_set "$up" "calm"; then
                 L[upped]=1 L[calm_since]=0
             fi
         fi
@@ -558,24 +601,56 @@ ladder_step() { # after a sample under a closed lid: one step of the ladder, und
     step_done
 }
 
-ladder_out() { # open|end: this hold leaves the ladder. At the opening, or as its last member, the top rung's profile is set again.
+profile_note() { printf '%s/%s.profile' "$RUN_DIR" "$1"; }
+
+ladder_out() { # open|end: this hold leaves the ladder. At the opening the top rung's profile is set again. A last member that ends under a closed lid leaves the rung, and a note for its guard.
+    local m was=0
     [ "$LEVELS" = on ] || return 0
     IN_STEP=1
     ladder_lock || { step_done; return 0; }
     now_ms
     if ladder_load; then
+        for m in ${L[members]}; do [ "$m" = "$$:$MY_START" ] && was=1; done
         members_prune
-        if [ "$1" = open ] || [ -z "${L[members]}" ]; then
-            profile_now
-            if [ "${L[rung]}" != "${L[top]}" ] && [ "$NOW_PROFILE" = "${L[rung]}" ]; then
-                if [ "$1" = open ]; then ladder_set "${L[top]}" "the lid is open"; else ladder_set "${L[top]}" "the last hold ended"; fi
+        profile_now
+        if [ "$1" != open ] && [ -n "${L[members]}" ]; then
+            ladder_save
+        else
+            lid_read
+            # Only a member speaks for the ladder: a state none of whose members lives is thrown away.
+            if [ "$1" = open ] || [ "$was" = 1 ]; then
+                if [ "${L[rung]}" != "${L[top]}" ] && [ "$NOW_PROFILE" = "${L[rung]}" ]; then
+                    if [ "$LID" = open ]; then
+                        ladder_set "${L[top]}" "the lid is open"
+                    else
+                        # Not under a closed lid: something else may keep this laptop awake, and hot.
+                        printf '%s %s\n' "${L[top]}" "${L[rung]}" > "$(profile_note $$)"
+                    fi
+                fi
             fi
             rm -f "$LADDER"
-        else
-            ladder_save
         fi
     fi
+    # The next closing starts from this hold's own levels again.
+    LIMIT_NOW=$LIMIT_MC ADOPTED=0
     step_done
+}
+
+profile_back() { # id: under an open lid, the top rung's profile that hold left a note of, unless a profile was picked since. Fails while it has to be tried again.
+    local f top='' rung=''
+    f=$(profile_note "$1")
+    [ -e "$f" ] || return 0
+    { read -r top rung < "$f"; } 2>/dev/null
+    profile_now
+    if [[ $top =~ ^(performance|balanced)$ ]] && [ -n "$rung" ] && [ "$NOW_PROFILE" = "$rung" ]; then
+        PP_HUNG=0
+        pp list-holds || return 1
+        [ -z "$PP_OUT" ] || return 1
+        pp set "$top"
+        profile_now
+        [ "$NOW_PROFILE" = "$top" ] || return 1
+    fi
+    rm -f "$f"
 }
 
 limit_end() { # reason: a limit under a closed lid, which is the machine's: power-saver, the alarm, every other hold ended, the suspend asked for
@@ -796,31 +871,33 @@ screen_end() { # at the end of a hold: panel and keyboard light on again under a
 panel_mark() { printf '%s/%s.panel' "$RUN_DIR" "$1"; }
 
 guard_start() {
-    rm -f "$(panel_mark $$)" "$(kbd_note $$)"
+    rm -f "$(panel_mark $$)" "$(kbd_note $$)" "$(profile_note $$)"
     setsid "$SELF" __guard $$ </dev/null >/dev/null 2>&1 &
 }
 
 guard() { # id of the supervisor
-    local mark note n
+    local mark note prof n
     GUARDED=$1
-    mark=$(panel_mark "$1") note=$(kbd_note "$1")
+    mark=$(panel_mark "$1") note=$(kbd_note "$1") prof=$(profile_note "$1")
+    owed() { [ -e "$mark" ] || [ -e "$note" ] || [ -e "$prof" ]; }
     tail --pid="$1" -s 0.5 -f /dev/null 2>/dev/null
-    SCREEN_OFF=1
-    for n in $(seq 1200); do # ten minutes of tries at a bus that fails, then mark and note go and the guard with them
-        while [ -e "$mark" ] || [ -e "$note" ]; do
+    for n in $(seq 1200); do # ten minutes of tries at a bus or a daemon that fails at once, then the notes go and the guard with them
+        while owed; do
             lid_read
             # Only a lid that reads open: one that cannot be read may be closed.
             [ "$LID" = open ] && break
             sleep 0.5
         done
-        [ -e "$mark" ] || [ -e "$note" ] || return 0
+        owed || return 0
         SCREEN_OFF=0
         [ ! -e "$mark" ] || SCREEN_OFF=1
         lights_on "$1"
-        [ -e "$mark" ] || [ -e "$note" ] || return 0
+        lid_read
+        [ "$LID" = open ] && profile_back "$1"
+        owed || return 0
         sleep 0.5
     done
-    rm -f "$mark" "$note"
+    rm -f "$mark" "$note" "$prof"
 }
 
 lid_step() { # every tick: acts on a change of the lid
@@ -866,7 +943,9 @@ watch_init() { # before the hold's record is written
     hardware_init
     levels_init
     proc_start $$ && MY_START=$PROC_START
-    command -v powerprofilesctl >/dev/null && [ -r "$ROOT/sys/firmware/acpi/platform_profile" ] && CAN_SET=1
+    # A ladder needs the firmware's profile file and a daemon that answers.
+    command -v powerprofilesctl >/dev/null && [ -r "$ROOT/sys/firmware/acpi/platform_profile" ] && pp list-holds && CAN_SET=1
+    PP_HUNG=0
     log_open
 }
 
@@ -895,8 +974,9 @@ on_sample() {
         limit_wait
     elif [ "$UNDER" = 1 ] && [ "$LID" != open ]; then
         # The levels act under a closed lid only, and a lid that reads open at this sample is not one.
-        reason=$(levels_check) || limit_end "$reason"
+        # The ladder first: its step tells this hold which limit holds for the machine.
         ladder_step
+        reason=$(levels_check) || limit_end "$reason"
     fi
     screen_keep
     session_retry

@@ -42,8 +42,9 @@ wait $c'
 # The profile daemon, as far as awake meets it: the active profile is a file,
 # a set drops every hold and reaches the firmware's own file, where the
 # lowest profile has another name. Holds are files that a test writes for
-# another program. Marker files make every question hang, or keep a set from
-# reaching the firmware.
+# another program. Marker files make every question hang, make the list of
+# holds fail, or keep a set (any, or the one to balanced) from reaching the
+# firmware.
 fake powerprofilesctl powerprofilesctl '
 P='"$T"'/profile; D='"$T"'/profile-holds; F='"$T"'/root/sys/firmware/acpi/platform_profile
 mkdir -p "$D"
@@ -53,11 +54,11 @@ case $1 in
     set)
         [ ! -e '"$T"'/pp-slow ] || sleep 0.8
         echo "$2" > "$P"; rm -f "$D"/*
-        if [ ! -e '"$T"'/pp-noshow ] && [ -d "${F%/*}" ]; then
+        if [ ! -e '"$T"'/pp-noshow ] && [ -d "${F%/*}" ] && ! { [ -e '"$T"'/pp-noshow-balanced ] && [ "$2" = balanced ]; }; then
             case $2 in power-saver) echo low-power > "$F" ;; *) echo "$2" > "$F" ;; esac
         fi
         ;;
-    list-holds) cat "$D"/* 2>/dev/null; : ;; # an empty list is an answer too: the real one exits 0
+    list-holds) [ ! -e '"$T"'/pp-list-fail ] || exit 1; cat "$D"/* 2>/dev/null; : ;; # an empty list is an answer too: the real one exits 0
 esac'
 # The compositor remembers the panel's power-save mode; logind reports a dock
 # or an external display when the marker file exists; UPower sets the
@@ -445,6 +446,70 @@ rm "$T/profile-holds/other"
 assert_ok "once that hold is gone the step is made" wait_for 3 grep -qx balanced "$T/profile"
 "$A" --release all >/dev/null; kill "$p"
 
+# Another program's hold that moves the profile is not the owner's pick: the top rung stays.
+closed_hold balanced
+settemp 81000; wait_for 2 grep -qx power-saver "$T/profile"
+mkdir -p "$T/profile-holds"; echo "Reason: a game" > "$T/profile-holds/other"; setprofile performance
+assert_ok "a profile moved by another program's hold makes the ladder rest" wait_for 2 grep -qP '\tstep\tnone: another program holds a profile' "$log"
+sleep 0.5
+assert_eq "$(events 'step\t[^\t]*picked by the owner')" "0" "and is not read as the owner's pick"
+assert_ok "so the top rung stays" ladder_is top balanced
+setprofile power-saver; rm "$T/profile-holds/other" # the hold ends: the daemon falls back to the profile last set
+settemp 60000
+assert_ok "and the ladder goes on from it afterwards" wait_for 3 grep -qP '\tstep\tbalanced: calm' "$log"
+"$A" --release all >/dev/null; kill "$p"
+
+# No list of holds, no leave to set a profile.
+closed_hold; touch "$T/pp-list-fail"
+settemp 76000; sleep 1
+assert_eq "$(sets)" "0" "a list of holds that cannot be had is no leave to set a profile"
+rm "$T/pp-list-fail"
+assert_ok "once it can be had the step is made" wait_for 3 grep -qx balanced "$T/profile"
+"$A" --release all >/dev/null; kill "$p"
+
+mkroot; touch "$T/pp-list-fail"; sleeper_hold
+assert_contains "$(sed -n 2p "$log" | cut -f3)" "ladder off" "a profile daemon that does not answer at the start means no ladder"
+rm "$T/pp-list-fail"; "$A" --release all >/dev/null; kill "$p"
+
+# A step that failed waits for its own retry, and holds up no other.
+AWAKE_EASE_AFTER=2 closed_hold
+touch "$T/pp-noshow-balanced"
+settemp 76000
+wait_for 4 grep -qP '\tstep\tbalanced did not show' "$log"
+settemp 82000
+assert_ok "a step that failed does not hold up a more urgent one" wait_for 1 grep -qx power-saver "$T/profile"
+rm "$T/pp-noshow-balanced"; "$A" --release all >/dev/null; kill "$p"
+
+# The owner's pick starts the ladder over: an earlier step up is forgotten with it.
+closed_hold
+settemp 81000; wait_for 2 grep -qx power-saver "$T/profile"
+settemp 60000; wait_for 3 grep -qP '\tstep\tbalanced: calm' "$log"; wait_for 2 ladder_is upped 1
+setprofile performance
+wait_for 2 grep -qP '\tstep\tperformance: picked' "$log"
+assert_ok "a pick forgets the step up before it" wait_for 2 ladder_is upped 0
+"$A" --release all >/dev/null; kill "$p"
+
+# A second hold with levels of its own runs on the ladder's, the limit too.
+closed_hold
+settemp 72000; sleep 0.3
+AWAKE_LIMIT_C=70 "$A" --pid "$p" --for 0 >/dev/null
+id2=$(holds | grep -vx "$id")
+sleep 1
+assert_eq "$(holds | wc -l)" "2" "a second hold does not end the holds on a limit of its own"
+assert_ok "and its log says whose levels it runs on" grep -qP '\tstep\tnone: this hold runs on the levels' "$(logof "$id2")"
+"$A" --release all >/dev/null; kill "$p"
+
+# A state file that is whole but damaged is no ladder, and no reason to die.
+closed_hold
+wait_for 2 test -e "$T/run/awake/ladder"; sleep 0.3
+cp "$T/run/awake/ladder" "$T/ladder.saved"
+setlid open; wait_for 2 test ! -e "$T/run/awake/ladder"
+sed 's/^ease_mc=.*/ease_mc=broken/' "$T/ladder.saved" > "$T/run/awake/ladder"
+setlid closed; sleep 0.8
+assert_eq "$(holds)" "$id" "a damaged state does not end the watcher"
+assert_ok "and a new ladder takes its place" ladder_is ease_mc 75000
+"$A" --release all >/dev/null; kill "$p"
+
 # Without the firmware's profile file there is no ladder; the warn and the limit stay.
 mkroot; rm -r "$T/root/sys/firmware"; : > "$T/powerprofilesctl.log"; : > "$T/paplay.log"; sleeper_hold
 assert_contains "$(sed -n 2p "$log" | cut -f3)" "ladder off" "without the profile file the start line says the ladder is off"
@@ -664,16 +729,20 @@ assert_eq "$(cat "$(logof "$id1")" "$(logof "$id2")" | grep -cP '\tstep\t[^\t]*p
 assert_eq "$(ladder members | wc -w)" "2" "both are members of the one ladder"
 "$A" --release "$id1" >/dev/null
 assert_eq "$(cat "$T/profile")" "balanced" "the end of one hold leaves the rung in place"
-"$A" --release "$id2" >/dev/null
-assert_eq "$(cat "$T/profile")" "performance" "the last hold to end sets the top rung's profile again"
+"$A" --release "$id2" >/dev/null; sleep 0.8
+assert_eq "$(cat "$T/profile")" "balanced" "the last hold to end under a closed lid leaves the rung too"
 assert_nofile "$T/run/awake/ladder" "and the ladder's state is gone"
+setlid open
+assert_ok "the top rung's profile comes back when the lid opens" wait_for 3 grep -qx performance "$T/profile"
+assert_ok "and the note of it is gone" wait_for 2 test ! -e "$T/run/awake/$id2.profile"
 kill "$p"
 
 mkroot; setprofile performance; two_holds; setlid closed
 settemp 76000
 assert_ok "precondition: two holds stepped down" wait_for 3 grep -qx balanced "$T/profile"
 "$A" --release all >/dev/null
-assert_ok "two holds that end together still set the top rung's profile again" wait_for 2 grep -qx performance "$T/profile"
+setlid open
+assert_ok "two holds that end together still bring the top rung's profile back at the opening" wait_for 3 grep -qx performance "$T/profile"
 kill "$p"
 
 mkroot; touch "$T/docked"; : > "$T/busctl.log"; sleeper_hold
@@ -782,6 +851,8 @@ closed_hold
 unreadable 0
 assert_ok "an unreadable board sensor reads NA, and a reading under 10 C is none" wait_for 2 grep -qP '\t-\tNA\t1\.0\t' "$log"
 assert_ok "board sensors that give no reading are logged" wait_for 2 grep -qP '\tsample\theat levels blind' "$log"
+assert_ok "silent sensors for the ease time set power-saver" wait_for 2 grep -qP '\tstep\tpower-saver: no board sensor' "$log"
+assert_eq "$(events warn)$(count dialog-warning "$T/paplay.log")" "00" "without a warn and without a sound"
 readable 0 81000
 assert_ok "their return is logged" wait_for 2 grep -qP '\tsample\theat levels back\t' "$log"
 wait_for 2 grep -qP '\twarn\t' "$log"; wait_for 2 grep -qx power-saver "$T/profile"
