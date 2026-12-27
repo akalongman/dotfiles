@@ -78,7 +78,11 @@ result, confirm the target changed (a non-empty `git diff` of it, or a checksum
 that differs from the original), and stop when it did not: a mutated run
 against an unchanged file is the original run again, and its result says
 nothing about the test (2026-10-20, a mutation script crashed on the last
-job, left the YAML untouched, and the "mutated" run passed).
+job, left the YAML untouched, and the "mutated" run passed). Confirm also
+that the change reached what runs: for compiled code, the built class or
+artifact contains it, since a block comment or a dead branch can swallow an
+edit (2026-12-20, a probe method inserted at a file's last brace landed in a
+trailing block comment, and the run reported nothing new).
 
 In Python, run each mutant, and the run after the original is restored, with
 a fresh `PYTHONPYCACHEPREFIX` (or `-B`). The interpreter reuses a cached `.pyc`

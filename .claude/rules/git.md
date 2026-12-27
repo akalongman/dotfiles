@@ -75,6 +75,12 @@ branch, branch first" behavior.
   autoMode block) must be committed with a plain `git commit` from the index;
   the pathspec form commits the working-tree version and bypasses the filtered
   blob (2026-09-21).
+  Second exception: when a tracked folder has been replaced by a symlink,
+  stage the path and commit from the index, gated on the branch and on the
+  staged count. The pathspec form resolves each old file path through the
+  link and records files where the link should be. Confirm mode `120000`
+  with `git ls-files -s <path>` before the commit (2026-12-26, four links
+  were recorded as files).
 - In a checkout other sessions share, gate a commit on the branch the user
   approved, in the same command, so a switch between the check and the
   commit aborts it:
@@ -188,6 +194,9 @@ branch, branch first" behavior.
 - Never mention Claude Code in PR or MR descriptions, PR or MR comments, or
   issue comments.
 - Do not include a "Test plan" section in PR or MR descriptions.
+- Thank the author of a pull or merge request from outside for their work,
+  in a comment on it, before it is merged or closed (2026-12-23, a
+  contributor's pull request was merged without a word of thanks).
 - Before merging a change that moves dependency versions or static-analysis
   tooling, make its pipeline judge the merged result: update the branch from
   its target, or confirm `git log HEAD..origin/<target>` is empty, and let
