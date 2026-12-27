@@ -13,6 +13,8 @@
 #   awake -- COMMAND [ARG...]           hold while COMMAND runs; its exit
 #                                       status, or 125 when awake cannot hold
 #   awake --list                        show the holds
+#   awake --report [N]                  sum up the newest hold's log, or the
+#                                       Nth newest (2 is the one before)
 #   awake --release ID...|all           end holds early
 #
 # DURATION is a number with an optional s, m, h or d (30m, 4h). 0 means no
@@ -462,15 +464,21 @@ docked() { # logind's own test for a dock or an external display, where a closed
         org.freedesktop.login1.Manager Docked 2>/dev/null)" = "b true" ]
 }
 
-screen_keep_off() { # after a sample: a panel that came back on under the closed lid goes off again
-    [ "$SCREEN_WANT_OFF" = 1 ] && [ "$LID" = closed ] && [ "$PANEL" = 0 ] && screen_set off
+screen_keep() { # after a sample: the panel follows the lid, also after a call that failed
+    if [ "$LID" = closed ]; then
+        # A panel that came back on under the closed lid goes off again.
+        [ "$SCREEN_WANT_OFF" = 1 ] && [ "$PANEL" = 0 ] && screen_set off
+    elif [ "$LID" = open ] && [ "$SCREEN_OFF" = 1 ]; then
+        # The call at the opening failed: no key press wakes this panel, so it is tried until it works.
+        screen_set on
+    fi
     return 0
 }
 
-screen_end() { # at the end of a hold: on again, but never under a closed lid. There the guard does it once the lid opens.
+screen_end() { # at the end of a hold: on again under a lid that reads open. Under a closed or unreadable one the guard does it later.
     [ "$SCREEN_OFF" = 1 ] || return 0
     lid_read
-    [ "$LID" = closed ] || screen_set on
+    [ "$LID" = open ] && screen_set on
     return 0
 }
 
@@ -492,10 +500,11 @@ guard() { # id of the supervisor
     mark=$(panel_mark "$1")
     tail --pid="$1" -s 0.5 -f /dev/null 2>/dev/null
     SCREEN_OFF=1
-    for n in $(seq 20); do # 20 tries at a bus that fails, then the mark goes and the guard with it
+    for n in $(seq 1200); do # ten minutes of tries at a bus that fails, then the mark goes and the guard with it
         while [ -e "$mark" ]; do
             lid_read
-            [ "$LID" = closed ] || break
+            # Only a lid that reads open: one that cannot be read may be closed.
+            [ "$LID" = open ] && break
             sleep 0.5
         done
         [ -e "$mark" ] || return 0
@@ -573,7 +582,7 @@ on_sample() {
     fi
     blind_step
     warn_step
-    screen_keep_off
+    screen_keep
     session_retry
     log_event sample
 }
@@ -732,6 +741,80 @@ do_list() {
     [ "$found" = 1 ] || echo "no holds"
 }
 
+span() { # seconds: 40s, 36m43s, 1h02m
+    if [ "$1" -ge 3600 ]; then printf '%dh%02dm' $(($1 / 3600)) $((($1 % 3600) / 60))
+    elif [ "$1" -ge 60 ]; then printf '%dm%02ds' $(($1 / 60)) $(($1 % 60))
+    else printf '%ds' "$1"; fi
+}
+
+do_report() { # [n]: the newest hold's log summed up, or the nth newest
+    local n=${1:-1} files f id t0 t1 secs=0
+    files=("$STATE_DIR"/*.tsv)
+    [ -e "${files[0]}" ] || die "no log yet in $STATE_DIR"
+    { [ "$n" -ge 1 ] && [ "$n" -le ${#files[@]} ]; } || die "there are ${#files[@]} logs, and no number $n"
+    f=${files[${#files[@]} - n]}
+    id=${f##*-}
+    t0=$(awk -F'\t' 'NR == 2 { print $1; exit }' "$f")
+    t1=$(awk -F'\t' 'NR > 1 { t = $1 } END { print t }' "$f")
+    [ -n "$t0" ] || die "the log holds no line yet: $f"
+    secs=$(($(date -d "${t1/T/ }" +%s) - $(date -d "${t0/T/ }" +%s))) || secs=0
+    awk -F'\t' -v id="${id%.tsv}" -v secs="$secs" -v spans="$(span "$secs")" -v file="$f" '
+        function share(k) { return sprintf("%d%%", n ? 100 * k / n + 0.5 : 0) }
+        function part(k,    s) { # seconds, written as span() of the shell writes them
+            s = int(n ? secs * k / n + 0.5 : 0)
+            if (s >= 3600) return sprintf("%dh%02dm", s / 3600, (s % 3600) / 60)
+            if (s >= 60) return sprintf("%dm%02ds", s / 60, s % 60)
+            return s "s"
+        }
+        function note(name, v) { # one reading into min, sum, max
+            if (v !~ /^-?[0-9.]+$/) return
+            v += 0
+            if (!(name in cnt) || v < lo[name]) lo[name] = v
+            if (!(name in cnt) || v > hi[name]) hi[name] = v
+            sum[name] += v; cnt[name]++
+        }
+        function line(label, name, fmt, unit) {
+            if (!(name in cnt)) return
+            printf "%-12s  min " fmt "  mean " fmt "  max " fmt "%s\n", label, lo[name], sum[name] / cnt[name], hi[name], unit
+        }
+        NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; cpu = ("TCPU" in col) ? col["TCPU"] : col["x86_pkg_temp"]; next }
+        NR == 2 { first = $1 }
+        { last = $1; ended = ($2 == "end") ? $3 : "" }
+        ($2 != "sample" && $2 != "start") || ($2 == "sample" && $3 != "") { events = events sprintf("  %s %s %s\n", substr($1, 12), $2, $3) }
+        $2 != "sample" { next }
+        {
+            n++
+            if ($(col["lid"]) == "closed") closed++
+            if ($(col["ac"]) == "0") battery++
+            if ($(col["display"]) == "3") dark++
+            if (("kbd_light" in col) && $(col["kbd_light"]) == "0") unlit++
+            if ("profile" in col) { p = $(col["profile"]); if (p == "low-power") p = "power-saver"; if (!(p in prof)) order[++np] = p; prof[p]++ }
+            split($(col["hottest"]), h, " ")
+            if (h[2] ~ /^[0-9.]+$/ && (!("board" in cnt) || h[2] + 0 > hi["board"])) hot = h[1]
+            note("board", h[2]); if (cpu) note("cpu", $cpu)
+            note("load", $(col["load1"])); note("fan", $(col["fan1_rpm"])); note("fan", $(col["fan2_rpm"]))
+            b = $(col["bat_pct"]); if (b ~ /^[0-9]+$/) { if (bat0 == "") bat0 = b; bat1 = b }
+        }
+        END {
+            day = substr(first, 1, 10); to = (substr(last, 1, 10) == day) ? substr(last, 12) : substr(last, 1, 10) " " substr(last, 12)
+            printf "hold %s: %s %s to %s, %s, %s\n", id, day, substr(first, 12), to, spans, (ended != "") ? "ended: " ended : "no end line: still running or cut off"
+            if (!n) { print "no sample yet"; print "log: " file; exit }
+            printf "lid closed %s (%s), on battery %s", share(closed), part(closed), share(battery)
+            if (bat0 != "") printf ", battery %s%% to %s%%", bat0, bat1
+            print ""
+            line("board sensor", "board", "%.0f", " C" (hot != "" ? " (hottest: " hot ")" : ""))
+            line("CPU", "cpu", "%.0f", " C")
+            line("load", "load", "%.2f", "")
+            line("fans", "fan", "%.0f", " rpm")
+            if (np) { printf "profiles    "; for (i = 1; i <= np; i++) printf "%s %s %s (%s)", (i > 1 ? "," : " "), order[i], share(prof[order[i]]), part(prof[order[i]]); print "" }
+            printf "panel off %s", share(dark)
+            if ("kbd_light" in col) printf ", keyboard light off %s", share(unlit)
+            print ""
+            if (events != "") printf "events:\n%s", events
+            print "log: " file
+        }' "$f"
+}
+
 do_release() { # id...|all; under the name claude-awake the numbers are session PIDs
     local want=" $* " id key left released=()
     for id in $(live_ids); do
@@ -774,6 +857,7 @@ while [ $# -gt 0 ]; do
         --pid) [ $# -ge 2 ] || usage 1; pids+=("$2"); shift ;;
         --pid=*) pids+=("${1#--pid=}") ;;
         --list) mode=list ;;
+        --report) mode=report ;;
         --release) mode=release ;;
         --) shift; cmd=("$@"); break ;;
         all) nums+=(all) ;;
@@ -788,6 +872,7 @@ done
 
 case $mode in
     list) do_list ;;
+    report) do_report "${nums[0]:-1}" ;;
     release)
         if [ ${#nums[@]} -eq 0 ]; then
             [ "$NAME" = claude-awake ] || die "which hold? pass an id from --list, or all"

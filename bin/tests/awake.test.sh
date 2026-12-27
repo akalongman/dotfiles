@@ -608,5 +608,78 @@ assert_eq "$(tail -n 1 "$log" | cut -f2,3)" "$(printf 'end\theat')" "and the hol
 assert_ok "and the log says the daemon did not answer" grep -qP '\tsample\tthe profile daemon did not answer\t' "$log"
 rm -f "$T/pp-hang"; kill "$p"
 
+# --- findings of the design review that were in the built script ------------
+
+# A lid that cannot be read is not an open lid: the panel stays off until it reads open.
+mkroot; : > "$T/busctl.log"; sleeper_hold
+setlid closed
+wait_for 2 grep -qx 3 "$T/panel"
+rm "$T/root/proc/acpi/button/lid/LID/state"
+"$A" --release all >/dev/null
+sleep 1
+assert_eq "$(count 'PowerSaveMode i 0' "$T/busctl.log")" "0" "a hold that ends with an unreadable lid leaves the panel off"
+setlid open
+assert_ok "and the panel comes back once the lid reads open" wait_for 3 grep -qx 0 "$T/panel"
+kill "$p"
+
+mkroot; : > "$T/busctl.log"; sleeper_hold
+setlid closed
+wait_for 2 grep -qx 3 "$T/panel"
+kill -9 "$id"
+rm "$T/root/proc/acpi/button/lid/LID/state"
+sleep 1.5
+assert_eq "$(count 'PowerSaveMode i 0' "$T/busctl.log")" "0" "a guard that cannot read the lid leaves the panel off"
+setlid open
+assert_ok "and switches it on once the lid reads open" wait_for 3 grep -qx 0 "$T/panel"
+kill "$p"
+
+# A panel call that fails at the opening is tried again while the hold lives.
+mkroot; : > "$T/busctl.log"; sleeper_hold
+setlid closed
+wait_for 2 grep -qx 3 "$T/panel"
+touch "$T/bus-fail"
+setlid open
+wait_for 2 grep -qP '\tlid-open\t' "$log"
+rm "$T/bus-fail"
+assert_ok "a panel call that failed at the opening is tried again" wait_for 3 grep -qx 0 "$T/panel"
+"$A" --release all >/dev/null; kill "$p"
+
+# --- the report ------------------------------------------------------------
+
+rm -rf "$T/state/awake"
+assert_fail "a report without any log fails" "$A" --report
+assert_contains "$("$A" --report 2>&1)" "no log" "and says that there is none"
+mkdir -p "$T/state/awake"
+row() { local IFS=$'\t'; printf '%s\n' "$*"; }
+{
+    row time event detail lid ac bat_pct bat_w load1 hottest SEN1 TCPU fan1_rpm fan2_rpm display gpu_power kbd_light profile
+    row 2099-01-01T10:00:00 start time open 0 90 0.0 1.00 'SEN1 50.0' 50.0 60.0 2000 2000 0 suspended 2 performance
+    row 2099-01-01T10:00:05 lid-closed '' closed 0 90 0.0 1.00 'SEN1 50.0' 50.0 60.0 2000 2000 0 suspended 2 performance
+    row 2099-01-01T10:00:10 sample '' closed 0 90 10.0 2.00 'SEN1 60.0' 60.0 80.0 3000 3000 3 suspended 0 performance
+    row 2099-01-01T10:00:20 sample '' closed 0 88 10.0 4.00 'SEN1 70.0' 70.0 100.0 4000 4000 3 suspended 0 balanced
+    row 2099-01-01T10:00:30 sample '' closed 0 86 10.0 3.00 'SEN1 62.0' 62.0 90.0 4000 4000 3 suspended 0 balanced
+    row 2099-01-01T10:00:40 sample '' open 0 85 10.0 1.00 'SEN1 52.0' 52.0 70.0 2000 2000 0 suspended 2 performance
+    row 2099-01-01T10:00:40 end time open 0 85 10.0 1.00 'SEN1 52.0' 52.0 70.0 2000 2000 0 suspended 2 performance
+} > "$T/state/awake/2099-01-01-1000-1.tsv"
+{
+    row time event detail lid ac bat_pct bat_w load1 hottest SEN1 TCPU fan1_rpm fan2_rpm display gpu_power kbd_light profile
+    row 2098-01-01T10:00:00 start time open 1 90 0.0 1.00 'SEN1 50.0' 50.0 60.0 2000 2000 0 suspended 2 performance
+    row 2098-01-01T10:00:10 sample '' open 1 90 0.0 1.00 'SEN1 50.0' 50.0 60.0 2000 2000 0 suspended 2 performance
+} > "$T/state/awake/2098-01-01-1000-2.tsv"
+out=$("$A" --report)
+assert_contains "$out" "hold 1: 2099-01-01 10:00:00 to 10:00:40, 40s, ended: time" "the report names the newest hold, its span and its end"
+assert_contains "$out" "lid closed 75%" "the report gives the share of the time under a closed lid"
+assert_contains "$out" "battery 90% to 85%" "and the charge at both ends"
+assert_contains "$out" "board sensor  min 52  mean 61  max 70" "the report gives the board sensor's range"
+assert_contains "$out" "CPU           min 70  mean 85  max 100" "and the CPU's"
+assert_contains "$out" "load          min 1.00  mean 2.50  max 4.00" "and the load's"
+assert_contains "$out" "balanced 50%" "the report gives the share of each profile"
+assert_contains "$out" "10:00:05 lid-closed" "the report lists the events"
+assert_contains "$out" "$T/state/awake/2099-01-01-1000-1.tsv" "and names the log"
+out=$("$A" --report 2)
+assert_contains "$out" "hold 2: 2098-01-01 10:00:00" "report 2 is the hold before the newest"
+assert_contains "$out" "still running or cut off" "a log without an end says so"
+assert_fail "a report further back than the logs fails" "$A" --report 3
+
 "$A" --release all >/dev/null 2>&1
 finish
