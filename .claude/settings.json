@@ -183,6 +183,7 @@
   "fallbackModel": [
     "opus"
   ],
+  "disableClaudeAiConnectors": true,
   "enableAllProjectMcpServers": false,
   "skillOverrides": {
     "app-rabbitmq-guidelines": "off",
@@ -195,11 +196,21 @@
     "app-compact-constitution": "user-invocable-only",
     "app-review-project": "off",
     "app-audit-server": "user-invocable-only",
-    "app-workstation-project": "user-invocable-only",
-    "app-ftp": "user-invocable-only",
+    "app-workstation-project": "name-only",
+    "app-ftp": "name-only",
     "security-audit": "user-invocable-only",
     "app-verify-api-docs": "user-invocable-only",
-    "humanizer": "user-invocable-only"
+    "humanizer": "user-invocable-only",
+    "anthropic-skills:android-widget-builder": "off",
+    "anthropic-skills:iphone-widget-builder": "off",
+    "anthropic-skills:computer-use": "off",
+    "anthropic-skills:built-in-browser": "off",
+    "anthropic-skills:docs": "off",
+    "anthropic-skills:google-workspace": "off",
+    "anthropic-skills:morning": "off",
+    "anthropic-skills:chrome-browser": "off",
+    "anthropic-skills:skill-creator": "off",
+    "anthropic-skills:import-memory": "off"
   },
   "hooks": {
     "Notification": [
