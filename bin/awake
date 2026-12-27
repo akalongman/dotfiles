@@ -262,7 +262,8 @@ log_event() { # event [detail]: one line from the last sample, synced so it surv
 
 LEVELS=off EASE_MC=0 WARN_MC=0 LIMIT_MC=0 LIMIT_NOW=0
 EASE_MS=0 WARN_MS=0 CALM_MS=0 REPEAT_MS=0 GAP_MS=0
-NOW_MS=0 PEAK_MC=0 PEAK_NAME='' UNDER=0 CAN_SET=0 MY_START='' LEFT_ON='' LIMIT_LEAD=0 NOW_PROFILE=''
+NOW_MS=0 PEAK_MC=0 PEAK_NAME='' UNDER=0 CAN_SET=0 MY_START='' LEFT_ON='' NOW_PROFILE=''
+LIMIT_REASON='' LIMIT_PENDING=0 LIMIT_RETRY_AT=0 SAMPLE_NOW=0 LID_BLIND=0
 
 now_ms() { local t=${EPOCHREALTIME/[.,]/}; NOW_MS=$((10#$t / 1000)); }
 
@@ -349,6 +350,12 @@ blind_step() { # after a sample: says once that a level lost its readings, and o
     if [ "$heat" != "$HEAT_BLIND" ]; then
         HEAT_BLIND=$heat
         if [ "$heat" = 1 ]; then log_event sample "heat levels blind: no board sensor gives a reading"; else log_event sample "heat levels back"; fi
+    fi
+    if [ "$LID" = NA ] && [ "$LID_BLIND" = 0 ]; then
+        LID_BLIND=1
+        log_event sample "the lid cannot be read"
+    elif [ "$LID" != NA ]; then
+        LID_BLIND=0
     fi
     if [ "$bat" != "$BAT_BLIND" ]; then
         BAT_BLIND=$bat
@@ -571,9 +578,9 @@ ladder_out() { # open|end: this hold leaves the ladder. At the opening, or as it
     step_done
 }
 
-limit_end() { # reason: a limit under a closed lid, which is the machine's: power-saver, the alarm, every hold ended, the suspend asked for
+limit_end() { # reason: a limit under a closed lid, which is the machine's: power-saver, the alarm, every other hold ended, the suspend asked for
     local id t follow=0
-    # From here a release changes nothing: the end keeps its reason, its alarm and its notice.
+    # From here a release changes nothing: the limit keeps its reason, its alarm and its notice.
     ENDING=1
     trap : TERM INT HUP
     log_event limit "$1"
@@ -583,32 +590,90 @@ limit_end() { # reason: a limit under a closed lid, which is the machine's: powe
             follow=1 # another hold is at it: this one only ends
         else
             printf '%s\n' "$EPOCHSECONDS" > "$LIMIT_MARK"
-            # The cool profile, and it stays: with the ladder's state gone nothing sets the owner's again.
-            if [ "$CAN_SET" = 1 ]; then
-                PP_HUNG=0
-                pp set power-saver
-                profile_now
-                [ "$NOW_PROFILE" = power-saver ] && LEFT_ON=power-saver
-            fi
-            rm -f "$LADDER"
         fi
+    fi
+    if [ "$follow" = 1 ]; then
         ladder_unlock
+        hold_end "${1%% *}" "$1"
     fi
-    if [ "$follow" = 0 ]; then
-        LIMIT_LEAD=1
-        limit_sound
-        for id in $(live_ids); do
-            [ "$id" = "$$" ] || kill -TERM "$id" 2>/dev/null
-        done
+    # The cool profile, and it stays: with the ladder's state gone nothing sets the
+    # owner's again. Also without the lock: at a limit the profile matters more than the state.
+    if command -v powerprofilesctl >/dev/null; then
+        PP_HUNG=0
+        pp set power-saver
+        profile_now
+        if [ "$NOW_PROFILE" = power-saver ]; then LEFT_ON=power-saver; else log_event sample "power-saver could not be set"; fi
     fi
-    hold_end "${1%% *}" "$1"
+    rm -f "$LADDER"
+    ladder_unlock
+    limit_sound
+    for id in $(live_ids); do
+        [ "$id" = "$$" ] || kill -TERM "$id" 2>/dev/null
+    done
+    LIMIT_REASON=$1
+    limit_suspend first
 }
 
-notice() { # reason: left on screen for the owner who opens the lid
+suspend_ask() { # logind itself, over the bus and without a question to the owner: through systemctl a process without a terminal would try to override other programs' blocks
+    timeout -k 2 20 busctl call org.freedesktop.login1 /org/freedesktop/login1 \
+        org.freedesktop.login1.Manager Suspend b false >/dev/null 2>&1
+}
+
+limit_over() { # the limit is dealt with and this hold goes on, as any hold
+    rm -f "$LIMIT_MARK"
+    LIMIT_PENDING=0 ENDING=0
+    trap on_signal TERM INT HUP
+    [ "$RELEASE_DUE" = 1 ] && hold_end released
+    return 0
+}
+
+limit_suspend() { # first|again: asks for the suspend. This hold ends once it is accepted: until then the laptop is awake under its lid, and somebody has to watch it.
+    lid_read
+    if [ "$LID" = open ]; then
+        # The alarm is a call for the owner, and the owner came.
+        if [ "$1" = first ]; then
+            log_event sample "the lid is open: no suspend asked"
+            notice "$LIMIT_REASON" "The lid was opened: no suspend."
+        else
+            log_event sample "the lid is open: the limit is over"
+        fi
+        limit_over
+        return 0
+    fi
+    if suspend_ask; then
+        log_event sample "suspend asked: accepted"
+        [ "$1" = again ] || notice "$LIMIT_REASON" "Suspend asked for."
+        rm -f "$LIMIT_MARK"
+        hold_end "${LIMIT_REASON%% *}" "$LIMIT_REASON"
+    fi
+    if [ "$1" = first ]; then
+        log_event sample "suspend asked: refused, asking again while the lid is closed"
+        notice "$LIMIT_REASON" "The suspend was refused: awake keeps watching and asks again."
+    fi
+    now_ms
+    LIMIT_PENDING=1 LIMIT_RETRY_AT=$((NOW_MS + EASE_MS))
+    # The owner can release this hold again; the limit itself is not asked about twice.
+    rm -f "$LIMIT_MARK"
+    ENDING=0
+    trap on_signal TERM INT HUP
+}
+
+limit_wait() { # at a sample while a suspend is owed: asks again after the ease time
+    now_ms
+    [ "$NOW_MS" -ge "$LIMIT_RETRY_AT" ] || { lid_read; [ "$LID" = open ] || return 0; }
+    # A release that lands while logind is asked waits for the answer.
+    IN_STEP=1
+    limit_suspend again
+    IN_STEP=0
+    [ "$RELEASE_DUE" = 1 ] && [ "$ENDING" = 0 ] && hold_end released
+    return 0
+}
+
+notice() { # reason what-became-of-the-suspend: left on screen for the owner who opens the lid
     local peak=-
     [ -n "$PEAK_NAME" ] && peak="$PEAK_NAME $(tenths "$PEAK_MC") C"
-    timeout -k 2 10 notify-send --urgency=critical "awake ended" \
-        "Reason: $1. Peak board sensor: $peak. ${LEFT_ON:+Profile left on $LEFT_ON. }Log: $LOG" >/dev/null 2>&1
+    timeout -k 2 10 notify-send --urgency=critical "awake: a limit was reached" \
+        "Reason: $1. Peak board sensor: $peak. ${LEFT_ON:+Profile left on $LEFT_ON. }$2 Log: $LOG" >/dev/null 2>&1
 }
 
 # --- the watcher: the session lock and the screen ---------------------------
@@ -635,10 +700,12 @@ screen_set() { # off|on: the compositor's power-save mode, 3 off and 0 on
     local mode=0
     # Noted before the call: an end that lands during it still switches the panel on.
     if [ "$1" = off ]; then
+        # No mark, no dark panel: without it nothing would switch the panel on after this hold.
+        : > "$(panel_mark $$)" || return 1
         mode=3 SCREEN_OFF=1
-        : > "$(panel_mark $$)"
     fi
     if timeout -k 2 5 busctl --user set-property "${MUTTER[@]}" PowerSaveMode i "$mode" >/dev/null 2>&1; then
+        SCREEN_FAILED=0
         [ "$1" = off ] || { SCREEN_OFF=0; rm -f "$(panel_mark "${GUARDED:-$$}")"; }
     elif [ "$SCREEN_FAILED" = 0 ]; then
         SCREEN_FAILED=1
@@ -668,8 +735,9 @@ kbd_off() { # under a closed lid, at the closing and at every sample: also a lig
     local d v=NA
     for d in "$ROOT"/sys/class/leds/*kbd_backlight/brightness; do v=$(first "$d"); done
     { [[ $v =~ ^[0-9]+$ ]] && [ "$v" -gt 0 ]; } || return 0
-    [ -e "$(kbd_note $$)" ] || printf '%s\n' "$v" > "$(kbd_note $$)"
-    kbd_set 0 || kbd_failed
+    # No note, no dark keys: without it nothing would set the level again.
+    [ -e "$(kbd_note $$)" ] || printf '%s\n' "$v" > "$(kbd_note $$)" || return 1
+    if kbd_set 0; then KBD_FAILED=0; else kbd_failed; fi
 }
 
 kbd_on() { # id: under an open lid, the level that hold noted; the note goes once the call worked
@@ -681,7 +749,20 @@ kbd_on() { # id: under an open lid, the level that hold noted; the note goes onc
         kbd_failed
         return 1
     fi
+    KBD_FAILED=0
     rm -f "$f"
+}
+
+lights_on() { # id: panel and keyboard light on again for that hold, each only under a lid that reads open at that moment
+    lid_read
+    [ "$LID" = open ] || return 0
+    if [ "$SCREEN_OFF" = 1 ]; then
+        screen_set on
+        lid_read
+        [ "$LID" = open ] || return 0
+    fi
+    kbd_on "$1"
+    return 0
 }
 
 docked() { # logind's own test for a dock or an external display, where a closed lid suspends nothing
@@ -691,24 +772,19 @@ docked() { # logind's own test for a dock or an external display, where a closed
 
 screen_keep() { # after a sample: the panel follows the lid, also after a call that failed
     if [ "$LID" = closed ]; then
-        # A panel that came back on under the closed lid goes off again, and so does the keyboard light.
-        [ "$SCREEN_WANT_OFF" = 1 ] && [ "$PANEL" = 0 ] && screen_set off
+        # A panel that is not off under the closed lid (it came back, or the call failed) goes off, and so does the keyboard light.
+        [ "$SCREEN_WANT_OFF" = 1 ] && [ "$PANEL" != 3 ] && screen_set off
         [ "$UNDER" = 1 ] && kbd_off
     elif [ "$LID" = open ] && [ "$LAST_LID" = open ]; then
         # A call at the opening failed (the opening itself is lid_step's): no key
         # press wakes this panel, so it is tried until it works.
-        [ "$SCREEN_OFF" = 1 ] && screen_set on
-        kbd_on $$
+        lights_on $$
     fi
     return 0
 }
 
 screen_end() { # at the end of a hold: panel and keyboard light on again under a lid that reads open. Under a closed or unreadable one the guard does it later.
-    lid_read
-    [ "$LID" = open ] || return 0
-    [ "$SCREEN_OFF" = 1 ] && screen_set on
-    kbd_on $$
-    return 0
+    lights_on $$
 }
 
 # The panel guard: one small process per watching hold, in a session of its
@@ -738,8 +814,9 @@ guard() { # id of the supervisor
             sleep 0.5
         done
         [ -e "$mark" ] || [ -e "$note" ] || return 0
-        [ ! -e "$mark" ] || screen_set on
-        kbd_on "$1"
+        SCREEN_OFF=0
+        [ ! -e "$mark" ] || SCREEN_OFF=1
+        lights_on "$1"
         [ -e "$mark" ] || [ -e "$note" ] || return 0
         sleep 0.5
     done
@@ -756,6 +833,7 @@ lid_step() { # every tick: acts on a change of the lid
                 log_event lid-closed "docked: no lock, panel left alone"
             else
                 UNDER=1
+                SAMPLE_NOW=1 # the closing is a sample of its own: the levels do not wait for the next one
                 SCREEN_WANT_OFF=1
                 session_lock || { LOCK_OWED=1; detail="the session lock failed"; }
                 screen_set off
@@ -765,15 +843,13 @@ lid_step() { # every tick: acts on a change of the lid
             ;;
         open)
             LOCK_OWED=0
+            # The picture first: a slow profile daemon must not keep the panel dark.
+            SCREEN_WANT_OFF=0
+            lights_on $$
             if [ "$UNDER" = 1 ]; then
                 UNDER=0
                 ladder_out open
             fi
-            if [ "$SCREEN_WANT_OFF" = 1 ] || [ "$SCREEN_OFF" = 1 ]; then
-                SCREEN_WANT_OFF=0
-                screen_set on
-            fi
-            kbd_on $$
             log_event lid-open
             ;;
         *) return 0 ;;
@@ -814,12 +890,14 @@ on_sample() {
     watching || return 0
     sample_read
     if [ "$HOT_MC" -gt "$PEAK_MC" ]; then PEAK_MC=$HOT_MC PEAK_NAME=$HOT_NAME; fi
-    # The levels act under a closed lid only.
-    if [ "$UNDER" = 1 ] && ! reason=$(levels_check); then
-        limit_end "$reason"
-    fi
     blind_step
-    [ "$UNDER" = 1 ] && ladder_step
+    if [ "$LIMIT_PENDING" = 1 ]; then
+        limit_wait
+    elif [ "$UNDER" = 1 ] && [ "$LID" != open ]; then
+        # The levels act under a closed lid only, and a lid that reads open at this sample is not one.
+        reason=$(levels_check) || limit_end "$reason"
+        ladder_step
+    fi
     screen_keep
     session_retry
     log_event sample
@@ -830,16 +908,6 @@ on_end() { # reason [detail]
     case $1 in heat | battery) ;; *) ladder_out end ;; esac
     # On again under an open lid. Under a closed one the guard does it later.
     screen_end
-    if [ "$LIMIT_LEAD" = 1 ]; then
-        notice "$2"
-        # Asked for, not hoped for: another lid lock would keep a closed laptop awake.
-        if timeout -k 2 20 systemctl suspend >/dev/null 2>&1; then
-            log_event sample "suspend asked: accepted"
-        else
-            log_event sample "suspend asked: refused"
-        fi
-        rm -f "$LIMIT_MARK"
-    fi
     log_event end "$1"
 }
 
@@ -924,7 +992,10 @@ supervise() { # kind target seconds label token start
         target_runs "$target" "$tstart" || hold_end target-exit
         [ -d "/proc/$LOCK_PID" ] || hold_end lock-lost
         on_tick
-        [ $((tick % SAMPLE_EVERY)) -eq 0 ] && on_sample
+        if [ $((tick % SAMPLE_EVERY)) -eq 0 ] || [ "$SAMPLE_NOW" = 1 ]; then
+            SAMPLE_NOW=0
+            on_sample
+        fi
         tick=$((tick + 1))
         # In the background, so a signal ends the wait and the trap runs at once.
         sleep "$TICK" &

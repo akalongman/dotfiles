@@ -51,6 +51,7 @@ if [ -e '"$T"'/pp-hang ]; then exec sleep 30; fi
 case $1 in
     get) cat "$P" ;;
     set)
+        [ ! -e '"$T"'/pp-slow ] || sleep 0.8
         echo "$2" > "$P"; rm -f "$D"/*
         if [ ! -e '"$T"'/pp-noshow ] && [ -d "${F%/*}" ]; then
             case $2 in power-saver) echo low-power > "$F" ;; *) echo "$2" > "$F" ;; esac
@@ -71,14 +72,16 @@ case "$*" in
     *get-property*Docked*) if [ -e '"$T"'/docked ]; then echo "b true"; else echo "b false"; fi ;;
     *get-property*PowerSaveMode*) echo "i $(cat '"$T"'/panel 2>/dev/null || echo 0)" ;;
     *set-property*PowerSaveMode*) for a; do last=$a; done; echo "$last" > '"$T"'/panel ;;
+    *login1.Manager*Suspend*) [ ! -e '"$T"'/suspend-refuse ] || exit 1; echo suspend >> '"$T"'/suspend.log ;;
     *KbdBacklight*SetBrightness*)
         [ ! -e '"$T"'/kbd-fail ] || exit 1
         for a; do last=$a; done; echo "$last" > '"$T"'/root/sys/class/leds/tpacpi::kbd_backlight/brightness ;;
 esac'
 fake paplay paplay '[ ! -e '"$T"'/paplay-slow ] || sleep 0.4'
 fake notify-send notify-send ''
-# logind, asked to suspend: it only notes the request, or refuses it.
-fake systemctl systemctl '[ ! -e '"$T"'/suspend-refuse ] || exit 1'
+# awake asks logind over the bus, never through systemctl, which without a
+# terminal would try to override other programs' blocks: this one is a tripwire.
+fake systemctl systemctl ''
 }
 ln -s "$A" "$T/bin/awake"
 ln -s "$A" "$T/bin/claude-awake"
@@ -305,7 +308,7 @@ ladder_runs() { local v; v=$(ladder "$1"); [ -n "$v" ] && [ "$v" -gt 0 ]; } # a 
 sets() { grep -c '^set ' "$T/powerprofilesctl.log"; }
 closed_hold() { # [profile]: a hold under a closed lid, performance unless named: sets p, id, log
     mkroot; setprofile "${1:-performance}"
-    : > "$T/powerprofilesctl.log"; : > "$T/paplay.log"; : > "$T/notify-send.log"; : > "$T/systemctl.log"
+    : > "$T/powerprofilesctl.log"; : > "$T/paplay.log"; : > "$T/notify-send.log"; : > "$T/suspend.log"
     sleeper_hold
     setlid closed
     wait_for 2 grep -qP '\tlid-closed\t' "$log"
@@ -362,7 +365,7 @@ assert_contains "$(cat "$log")" "$(printf 'limit\theat SEN1 86.0')" "the limit i
 assert_eq "$(tail -n 1 "$log" | cut -f2,3)" "$(printf 'end\theat')" "the hold ends with the reason heat"
 assert_eq "$(count alarm-clock-elapsed "$T/paplay.log")" "3" "the limit sound plays three times"
 assert_eq "$(cat "$T/profile")" "power-saver" "the limit sets power-saver and leaves it"
-assert_eq "$(cat "$T/systemctl.log")" "suspend" "the limit asks logind to suspend"
+assert_eq "$(cat "$T/suspend.log")" "suspend" "the limit asks logind to suspend"
 assert_ok "and the log says that it was accepted" grep -qP '\tsample\tsuspend asked: accepted\t' "$log"
 assert_contains "$(cat "$T/notify-send.log")" "86.0" "the notice names the peak"
 assert_contains "$(cat "$T/notify-send.log")" "$log" "the notice names the log"
@@ -459,15 +462,49 @@ kill -STOP "$id"; sleep 2.5; kill -CONT "$id"; sleep 0.5
 assert_ok "a gap between samples starts the clocks anew" test "$(ladder ease_since)" -gt "$since"
 "$A" --release all >/dev/null; kill "$p"
 
-# The battery limit, and a suspend that is refused.
+# The battery limit.
 closed_hold
 echo 0 > "$T/root/sys/class/power_supply/AC/online"; echo 10 > "$T/root/sys/class/power_supply/BAT0/capacity"
-touch "$T/suspend-refuse"
 assert_ok "10% on battery ends the hold" wait_for 3 no_holds
 assert_contains "$(cat "$log")" "$(printf 'limit\tbattery 10')" "the battery limit is logged"
 assert_eq "$(cat "$T/profile")" "power-saver" "and sets power-saver too"
-assert_ok "a suspend that is refused is logged" grep -qP '\tsample\tsuspend asked: refused\t' "$log"
-rm "$T/suspend-refuse"; kill "$p"
+kill "$p"
+
+# A suspend that is refused: the laptop is still awake under its closed lid,
+# so one hold stays, watches on and asks again.
+closed_hold
+touch "$T/suspend-refuse"
+settemp 86000
+assert_ok "a suspend that is refused is logged" wait_for 3 grep -qP '\tsample\tsuspend asked: refused' "$log"
+sleep 0.3
+assert_eq "$(holds)" "$id" "and the hold stays, to watch on"
+assert_contains "$(cat "$T/notify-send.log")" "refused" "and the notice says that the suspend was refused"
+assert_eq "$(count alarm-clock-elapsed "$T/paplay.log")" "3" "the alarm is not repeated while it waits"
+rm "$T/suspend-refuse"
+assert_ok "the suspend is asked for again, and the hold ends once it is accepted" wait_for 3 no_holds
+assert_eq "$(tail -n 1 "$log" | cut -f2,3)" "$(printf 'end\theat')" "with the limit's reason"
+kill "$p"
+
+closed_hold
+touch "$T/suspend-refuse"
+settemp 86000
+wait_for 3 grep -qP '\tsample\tsuspend asked: refused' "$log"
+setlid open
+assert_ok "a lid that opens ends the waiting for a suspend" wait_for 2 grep -qP '\tsample\tthe lid is open: the limit is over\t' "$log"
+rm "$T/suspend-refuse"; n=$(count suspend "$T/suspend.log"); sleep 0.8
+assert_eq "$(count suspend "$T/suspend.log")$(holds | wc -l)" "${n}1" "and no suspend is asked for after it, and the hold goes on"
+"$A" --release all >/dev/null; kill "$p"
+
+# The alarm is a call for the owner: a lid that is opened while it sounds is no lid to suspend under.
+closed_hold; touch "$T/paplay-slow"
+settemp 86000
+wait_for 2 grep -qP '\tlimit\t' "$log"
+setlid open
+assert_ok "a lid opened during the alarm is seen" wait_for 4 grep -qP '\tsample\tthe lid is open: no suspend asked\t' "$log"
+rm "$T/paplay-slow"; sleep 0.3
+assert_eq "$(count suspend "$T/suspend.log")" "0" "and no suspend is asked for"
+assert_eq "$(holds)" "$id" "and the hold goes on"
+"$A" --release all >/dev/null; kill "$p"
 
 closed_hold
 echo 5 > "$T/root/sys/class/power_supply/BAT0/capacity"; sleep 0.5
@@ -475,14 +512,14 @@ assert_eq "$(holds | wc -l)" "1" "5% on the charger does not end the hold"
 "$A" --release all >/dev/null; kill "$p"
 
 # A limit is the machine's: every hold ends, the bare ones too, and the alarm sounds once.
-mkroot; setprofile performance; : > "$T/paplay.log"; : > "$T/systemctl.log"
+mkroot; setprofile performance; : > "$T/paplay.log"; : > "$T/suspend.log"
 sleep 30 & p=$!
 "$A" --pid "$p" --for 0 >/dev/null; "$A" --pid "$p" --for 0 >/dev/null; AWAKE_WATCH=0 "$A" --pid "$p" --for 0 >/dev/null
 assert_eq "$(holds | wc -l)" "3" "precondition: two watching holds and a bare one"
 setlid closed; sleep 0.5; settemp 86000
 assert_ok "a limit ends every hold, the bare one too" wait_for 5 no_holds
 assert_eq "$(count alarm-clock-elapsed "$T/paplay.log")" "3" "with two watchers the alarm still sounds once"
-assert_eq "$(cat "$T/systemctl.log")" "suspend" "and the suspend is asked for once"
+assert_eq "$(cat "$T/suspend.log")" "suspend" "and the suspend is asked for once"
 kill "$p"
 
 mkroot; settemp 20000
@@ -796,7 +833,7 @@ settemp 86000
 assert_ok "a hung profile daemon delays the end of the hold by seconds only" wait_for 25 no_holds
 assert_eq "$(tail -n 1 "$log" | cut -f2,3)" "$(printf 'end\theat')" "and the hold still ends on the heat"
 assert_ok "and the log says the daemon did not answer" grep -qP '\tsample\tthe profile daemon did not answer\t' "$log"
-assert_eq "$(cat "$T/systemctl.log")" "suspend" "and the suspend is still asked for"
+assert_eq "$(cat "$T/suspend.log")" "suspend" "and the suspend is still asked for"
 rm -f "$T/pp-hang"; kill "$p"
 
 # --- findings of the design review that were in the built script ------------
@@ -842,6 +879,36 @@ mkroot
 ends_with() { [ "$(tail -n 1 "$log" | cut -f2,3)" = "$(printf 'end\t%s' "$1")" ]; } # the log's last line is the end, with that reason
 assert_ok "a replaced hold ends with that reason" wait_for 3 ends_with replaced
 "$A" --release all >/dev/null
+
+# At the opening the picture comes first: a slow profile daemon must not keep the panel dark.
+closed_hold
+settemp 81000; wait_for 2 grep -qx power-saver "$T/profile"
+touch "$T/pp-slow"
+setlid open
+assert_ok "at the opening the panel comes on" wait_for 1 grep -qx 0 "$T/panel"
+assert_eq "$(cat "$T/profile")" "power-saver" "before the profile daemon has answered"
+assert_ok "and the profile follows" wait_for 3 grep -qx performance "$T/profile"
+rm "$T/pp-slow"; "$A" --release all >/dev/null; kill "$p"
+
+# Off is mode 3: a panel in any other mode under the closed lid is switched off again.
+closed_hold
+echo 1 > "$T/panel"
+assert_ok "a panel in standby under the closed lid is switched off" wait_for 2 grep -qx 3 "$T/panel"
+"$A" --release all >/dev/null; kill "$p"
+
+# The closing is a sample of its own: the levels do not wait for the next one.
+mkroot; setprofile performance; : > "$T/suspend.log"
+AWAKE_SAMPLE_EVERY=80 sleeper_hold
+settemp 86000; sleep 0.5; setlid closed
+assert_ok "a limit is seen at the closing, not a sample interval later" wait_for 3 no_holds
+kill "$p"
+
+mkroot; sleeper_hold
+rm "$T/root/proc/acpi/button/lid/LID/state"
+assert_ok "a lid that cannot be read is logged" wait_for 2 grep -qP '\tsample\tthe lid cannot be read\t' "$log"
+sleep 0.4
+assert_eq "$(events 'sample\tthe lid cannot be read')" "1" "once"
+"$A" --release all >/dev/null; kill "$p"
 
 # --- the keyboard light -----------------------------------------------------
 
@@ -950,6 +1017,7 @@ assert_contains "$out" "still running or cut off" "a log without an end says so"
 assert_fail "a report further back than the logs fails" "$A" --report 3
 
 "$A" --release all >/dev/null 2>&1
+assert_eq "$(cat "$T/systemctl.log")" "" "systemctl was never called"
 
 # Nothing of the run may outlive its stand-ins: a hold that is still up is
 # swept away before the temporary folder goes.
