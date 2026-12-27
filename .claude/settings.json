@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
   "respectGitignore": true,
-  "cleanupPeriodDays": 1825,
+  "cleanupPeriodDays": 3650,
   "env": {
     "AZURE_MCP_COLLECT_TELEMETRY": "false",
     "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "80",
@@ -179,12 +179,12 @@
       "~/.claude4"
     ]
   },
-  "model": "opus",
+  "model": "fable",
   "fallbackModel": [
     "opus"
   ],
-  "disableClaudeAiConnectors": true,
   "enableAllProjectMcpServers": false,
+  "disableClaudeAiConnectors": true,
   "skillOverrides": {
     "app-rabbitmq-guidelines": "off",
     "app-socratic-probe": "off",
