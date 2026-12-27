@@ -136,13 +136,31 @@ assert_eq "$(count handle-lid-switch "$T/inhibit.log")" "$((n + 1))" "the comman
 assert_ok "the command hold ends with the command" wait_for 3 no_holds
 assert_fail "--for is refused with a command" "$A" --for 1h -- true
 
-"$A" --for 30s >/dev/null; "$A" --for 30s >/dev/null
+sleep 30 & p=$!
+"$A" --pid "$p" --for 0 >/dev/null; "$A" --pid "$p" --for 0 >/dev/null
 first=$(holds | head -n 1)
 "$A" --release "$first" >/dev/null
 assert_eq "$(holds | wc -l)" "1" "release by id ends one hold"
 "$A" --release all >/dev/null
 assert_eq "$(holds | wc -l)" "0" "release all ends the rest"
 assert_fail "release with nothing held fails" "$A" --release all
+kill "$p"
+
+# A plain hold has no owner: a second one is a correction, and takes its place.
+"$A" --for 30s >/dev/null; first=$(holds)
+out=$("$A" --for 60s)
+assert_eq "$(holds | wc -l)" "1" "a second plain hold leaves one hold"
+assert_ok "and it is the new one" test "$(holds)" != "$first"
+assert_contains "$out" "in place of hold $first" "and says whose place it took"
+sleep 30 & p=$!
+"$A" --pid "$p" --for 0 >/dev/null; "$A" --for 30s >/dev/null
+assert_eq "$(holds | wc -l)" "2" "a hold on a process is not replaced by a plain one"
+"$A" -- sleep 5 2>/dev/null & c=$!
+held() { [ "$(holds | wc -l)" -eq "$1" ]; }
+wait_for 3 held 3
+"$A" --for 30s >/dev/null
+assert_eq "$(holds | wc -l)" "3" "nor is a hold on a command"
+"$A" --release all >/dev/null; kill "$p" "$c" 2>/dev/null
 
 "$A" --for 30s >/dev/null; id=$(holds)
 assert_ok "precondition: the lock's waiter runs" pgrep -f "^tail --pid=$id "
@@ -800,6 +818,14 @@ wait_for 2 grep -qP '\tlid-open\t' "$log"
 rm "$T/bus-fail"
 assert_ok "a panel call that failed at the opening is tried again" wait_for 3 grep -qx 0 "$T/panel"
 "$A" --release all >/dev/null; kill "$p"
+
+# A hold that was replaced says so in its log.
+mkroot
+"$A" --for 30s >/dev/null; id=$(holds); log=$(logof "$id")
+"$A" --for 30s >/dev/null
+ends_with() { [ "$(tail -n 1 "$log" | cut -f2,3)" = "$(printf 'end\t%s' "$1")" ]; } # the log's last line is the end, with that reason
+assert_ok "a replaced hold ends with that reason" wait_for 3 ends_with replaced
+"$A" --release all >/dev/null
 
 # --- the keyboard light -----------------------------------------------------
 

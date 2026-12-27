@@ -5,10 +5,13 @@
 # defaults to yes) and lets it end on its own: after a time, when a process
 # exits, or when a command finishes. Every hold is one detached supervisor,
 # and the lock's waiter is `tail --pid=<supervisor>`, so the lock can never
-# outlive it. Holds stack: the lid suspends again once the last one is gone.
+# outlive it. Holds on a process or a command stack, and the lid suspends
+# again once the last one is gone; a plain hold for a time takes the place of
+# the plain hold before it.
 #
 # Usage:
-#   awake [--for DURATION]              hold for a time (default 4h)
+#   awake [--for DURATION]              hold for a time (default 4h), in
+#                                       place of an earlier such hold
 #   awake --pid PID [--for DURATION]    hold until PID exits or the time passes
 #   awake -- COMMAND [ARG...]           hold while COMMAND runs; its exit
 #                                       status, or 125 when awake cannot hold
@@ -863,11 +866,15 @@ lock_drop() {
 }
 
 hold_end() { # reason [detail]: the only way a hold ends
+    local reason=$1
+    # A release by a plain hold that takes this one's place is named as that.
+    if [ "$reason" = released ] && [ -e "$RUN_DIR/$$.replaced" ]; then reason=replaced; fi
+    rm -f "$RUN_DIR/$$.replaced"
     # A handler that does nothing, not an ignored signal: a child would
     # inherit that, and no `timeout` below could end one that hangs.
     ENDING=1
     trap : TERM INT HUP
-    on_end "$1" "${2:-}"
+    on_end "$reason" "${2:-}"
     lock_drop
     rm -f "$(record $$)"
     exit 0
@@ -951,11 +958,33 @@ start_hold() { # kind target seconds label: sets HOLD_ID once the supervisor hol
     return 1
 }
 
-announce() { # target seconds label
+announce() { # target seconds label [replaced ids]
     local until=''
     [ "$2" -gt 0 ] && until=$(printf '%(%H:%M)T' $((EPOCHSECONDS + $2)))
     if [ "$1" != - ]; then until="${until:+$until or }$3 ends"; fi
-    echo "holding the lid lock until $until (hold $HOLD_ID)"
+    echo "holding the lid lock until $until (hold $HOLD_ID${4:+, in place of hold $4})"
+}
+
+plain_holds() { # prints the ids of the live holds for a time only: they have no owner
+    local id
+    for id in $(live_ids); do
+        [ "$(field "$(record "$id")" kind)" = time ] && echo "$id"
+    done
+}
+
+replace() { # id...: ends the plain holds a new one takes the place of. Called once the new one holds its lock, so a closed lid is never without one.
+    local id left
+    [ $# -gt 0 ] || return 0
+    for id in "$@"; do
+        : > "$RUN_DIR/$id.replaced" # the reason for that hold's log
+        kill "$id" 2>/dev/null
+    done
+    for _ in $(seq 100); do
+        left=0
+        for id in "$@"; do [ -e "$(record "$id")" ] && left=1; done
+        [ "$left" = 0 ] && break
+        sleep 0.05
+    done
 }
 
 precheck() { # refuses levels that do not rise, and a hold that the first closing would end
@@ -1092,7 +1121,7 @@ if [ "${1:-}" = __supervise ]; then
     exit
 fi
 
-mode=hold dur='' pids=() nums=() cmd=()
+mode=hold dur='' pids=() nums=() cmd=() old=()
 while [ $# -gt 0 ]; do
     case $1 in
         -h | --help) usage ;;
@@ -1148,8 +1177,10 @@ case $mode in
         precheck
         if [ ${#pids[@]} -eq 0 ]; then
             [ "$secs" -gt 0 ] || die "--for 0 needs --pid or a command: nothing else would end the hold"
+            mapfile -t old < <(plain_holds)
             start_hold time - "$secs" "${dur:-$DEFAULT_FOR}" || die "failed to take the lid lock: $WHY_NOT"
-            announce - "$secs" ''
+            replace "${old[@]}"
+            announce - "$secs" '' "${old[*]}"
             exit 0
         fi
         rc=0
