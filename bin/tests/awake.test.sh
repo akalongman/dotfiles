@@ -356,6 +356,7 @@ assert_contains "$(cat "$log")" "$(printf 'limit\theat SEN1 86.0')" "the limit i
 assert_eq "$(tail -n 1 "$log" | cut -f2,3)" "$(printf 'end\theat')" "the hold ends with the reason heat"
 assert_eq "$(count alarm-clock-elapsed "$T/paplay.log")" "3" "the limit sound plays three times"
 assert_eq "$(cat "$T/profile")" "power-saver" "the limit sets power-saver and leaves it"
+assert_eq "$(awk -F'\t' '$2 == "step" && $3 == "power-saver: the limit" { print $NF }' "$log")" "low-power" "the limit's profile is a line of the log, with the profile as it is from then on"
 assert_eq "$(cat "$T/suspend.log")" "suspend" "the limit asks logind to suspend"
 assert_ok "and the log says that it was accepted" grep -qP '\tsample\tsuspend asked: accepted\t' "$log"
 assert_contains "$(cat "$T/notify-send.log")" "86.0" "the notice names the peak"
@@ -1074,6 +1075,7 @@ row() { local IFS=$'\t'; printf '%s\n' "$*"; }
     row 2099-01-01T10:00:10 sample '' closed 0 90 10.0 2.00 'SEN1 60.0' 60.0 80.0 3000 3000 3 suspended 0 performance
     row 2099-01-01T10:00:20 sample '' closed 0 88 10.0 4.00 'SEN1 70.0' 70.0 100.0 4000 4000 3 suspended 0 balanced
     row 2099-01-01T10:00:30 sample '' closed 0 86 10.0 3.00 'SEN1 62.0' 62.0 90.0 4000 4000 3 suspended 0 balanced
+    row 2099-01-01T10:00:35 lid-open '' open 0 86 10.0 3.00 'SEN1 62.0' 62.0 90.0 4000 4000 0 suspended 2 balanced
     row 2099-01-01T10:00:40 sample '' open 0 85 10.0 1.00 'SEN1 52.0' 52.0 70.0 2000 2000 0 suspended 2 performance
     row 2099-01-01T10:00:40 end time open 0 85 10.0 1.00 'SEN1 52.0' 52.0 70.0 2000 2000 0 suspended 2 performance
 } > "$T/state/awake/2099-01-01-1000-1.tsv"
@@ -1084,7 +1086,7 @@ row() { local IFS=$'\t'; printf '%s\n' "$*"; }
 } > "$T/state/awake/2098-01-01-1000-2.tsv"
 out=$("$A" --report)
 assert_contains "$out" "hold 1: 2099-01-01 10:00:00 to 10:00:40, 40s, ended: time" "the report names the newest hold, its span and its end"
-assert_contains "$out" "lid closed 75%" "the report gives the share of the time under a closed lid"
+assert_contains "$out" "lid closed 75% (30s)" "the report gives the share of the time under a closed lid"
 assert_contains "$out" "battery 90% to 85%" "and the charge at both ends"
 assert_contains "$out" "board sensor  min 52  mean 61  max 70" "the report gives the board sensor's range"
 assert_contains "$out" "CPU           min 70  mean 85  max 100" "and the CPU's"
@@ -1112,9 +1114,25 @@ assert_contains "$out" "10:00:00 start time; ladder off" "the start line is list
 } > "$T/state/awake/2099-01-03-100000-4.tsv"
 out=$("$A" --report)
 assert_contains "$out" "10:00:02 lid-closed" "a hold without a sample still shows its events"
+{
+    row time event detail lid ac bat_pct bat_w load1 hottest SEN1 TCPU fan1_rpm fan2_rpm display gpu_power kbd_light profile
+    row 2099-01-04T10:00:00 start time open 1 100 0.0 0.50 'SEN1 48.0' 48.0 49.0 3000 3000 0 suspended 2 performance
+    row 2099-01-04T10:00:00 sample '' open 1 100 0.0 0.50 'SEN1 48.0' 48.0 49.0 3000 3000 0 suspended 2 performance
+    row 2099-01-04T10:00:04 lid-closed '' closed 1 100 0.0 0.50 'SEN1 48.0' 48.0 49.0 3000 3000 0 suspended 2 performance
+    row 2099-01-04T10:00:04 limit 'heat SEN1 86.0' closed 1 100 0.0 0.50 'SEN1 86.0' 86.0 99.0 5000 5000 3 suspended 0 performance
+    row 2099-01-04T10:00:05 step 'power-saver: the limit' closed 1 100 0.0 0.50 'SEN1 86.0' 86.0 99.0 5000 5000 3 suspended 0 low-power
+    row 2099-01-04T10:00:24 sample 'suspend asked: accepted' closed 1 100 0.0 0.50 'SEN1 86.0' 86.0 99.0 5000 5000 3 suspended 0 low-power
+    row 2099-01-04T10:00:24 end heat closed 1 100 0.0 0.50 'SEN1 86.0' 86.0 99.0 5000 5000 3 suspended 0 low-power
+} > "$T/state/awake/2099-01-04-100000-5.tsv"
+out=$("$A" --report)
+assert_contains "$out" "lid closed 83% (20s)" "the shares are of the time: a line holds until the next one, however far that is"
+assert_contains "$out" "panel off 83%, keyboard light off 83%" "the panel's and the keyboard light's too"
+assert_contains "$out" "performance 21% (5s), power-saver 79% (19s)" "and each profile's, from the line that names it"
+assert_contains "$out" "board sensor  min 48  mean 67  max 86" "the limit's line is the sample that reached it, and counts as a measurement"
+assert_contains "$out" "10:00:04 limit heat SEN1 86.0" "and is still listed with the events"
 assert_contains "$("$A" --report all 2>&1)" "number" "a report asked for by a word is refused with the reason"
 assert_contains "$("$A" --report 09 2>&1)" "no number 9" "a number with a leading zero is read as decimal"
-rm "$T/state/awake/2099-01-02-100000-3.tsv" "$T/state/awake/2099-01-03-100000-4.tsv"
+rm "$T/state/awake/2099-01-02-100000-3.tsv" "$T/state/awake/2099-01-03-100000-4.tsv" "$T/state/awake/2099-01-04-100000-5.tsv"
 out=$("$A" --report 2)
 assert_contains "$out" "hold 2: 2098-01-01 10:00:00" "report 2 is the hold before the newest"
 assert_contains "$out" "still running or cut off" "a log without an end says so"

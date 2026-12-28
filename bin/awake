@@ -645,7 +645,7 @@ profile_back() { # id: under an open lid, the top rung's profile that hold left 
 }
 
 limit_end() { # reason: a limit under a closed lid, which is the machine's: power-saver, the alarm, every other hold ended, the suspend asked for
-    local id t follow=0
+    local id t was follow=0
     # From here a release changes nothing: the limit keeps its reason, its alarm and its notice.
     ENDING=1
     trap : TERM INT HUP
@@ -666,9 +666,17 @@ limit_end() { # reason: a limit under a closed lid, which is the machine's: powe
     # owner's again. Also without the lock: at a limit the profile matters more than the state.
     if command -v powerprofilesctl >/dev/null; then
         PP_HUNG=0
+        profile_now
+        was=$NOW_PROFILE
         pp set power-saver
         profile_now
-        if [ "$NOW_PROFILE" = power-saver ]; then LEFT_ON=power-saver; else log_event sample "power-saver could not be set"; fi
+        if [ "$NOW_PROFILE" = power-saver ]; then
+            LEFT_ON=power-saver
+            # A line of its own: the report reads each profile's time from the lines that name it.
+            [ "$was" = power-saver ] || log_event step "power-saver: the limit"
+        else
+            log_event sample "power-saver could not be set"
+        fi
     fi
     rm -f "$LADDER"
     ladder_unlock
@@ -1177,10 +1185,9 @@ do_report() { # [n]: the newest hold's log summed up, or the nth newest
     [ -n "$t0" ] || die "the log holds no line yet: $f"
     secs=$(($(date -d "${t1/T/ }" +%s 2>/dev/null || echo 0) - $(date -d "${t0/T/ }" +%s 2>/dev/null || echo 0)))
     [ "$secs" -ge 0 ] || secs=0 # a clock that was set back in between
-    awk -F'\t' -v id="${id%.tsv}" -v secs="$secs" -v spans="$(span "$secs")" -v file="$f" '
-        function share(k) { return sprintf("%d%%", n ? 100 * k / n + 0.5 : 0) }
-        function part(k,    s) { # seconds, written as span() of the shell writes them
-            s = int(n ? secs * k / n + 0.5 : 0)
+    awk -F'\t' -v id="${id%.tsv}" -v spans="$(span "$secs")" -v file="$f" '
+        function share(k) { return sprintf("%d%%", total ? 100 * k / total + 0.5 : 0) }
+        function part(s) { # seconds, written as span() of the shell writes them
             if (s >= 3600) return sprintf("%dh%02dm", s / 3600, (s % 3600) / 60)
             if (s >= 60) return sprintf("%dm%02ds", s / 60, s % 60)
             return s "s"
@@ -1199,15 +1206,30 @@ do_report() { # [n]: the newest hold's log summed up, or the nth newest
         NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; cpu = ("TCPU" in col) ? col["TCPU"] : col["x86_pkg_temp"]; next }
         NR == 2 { first = $1 }
         { last = $1; ended = ($2 == "end") ? $3 : "" }
-        # A sample line that says something (a call that failed, a sensor that went silent) repeats the readings of the one before: it is an event, not a measurement.
-        $2 != "sample" || $3 != "" { events = events sprintf("  %s %s %s\n", substr($1, 12), $2, $3); next }
+        # The shares are of the time: what a line says holds until the next line, on an event line as on a sample line.
+        # The lines are not evenly spaced: a closing, a step and a limit write theirs at once.
         {
+            at = $1; gsub(/[-T:]/, " ", at); at = mktime(at)
+            d = (seen && at > 0 && was > 0 && at > was) ? at - was : 0
+            total += d
+            if (s_lid == "closed") closed += d
+            if (s_ac == "0") battery += d
+            if (s_display == "3") dark += d
+            if (s_kbd == "0") unlit += d
+            if (seen && s_prof != "") prof[s_prof] += d
+            was = at; seen = 1
+            s_lid = $(col["lid"]); s_ac = $(col["ac"])
+            s_display = ("display" in col) ? $(col["display"]) : ""
+            s_kbd = ("kbd_light" in col) ? $(col["kbd_light"]) : ""
+            s_prof = ("profile" in col) ? $(col["profile"]) : ""
+            if (s_prof == "low-power") s_prof = "power-saver"
+            if (s_prof != "" && !(s_prof in prof)) { order[++np] = s_prof; prof[s_prof] = 0 }
+        }
+        $2 != "sample" || $3 != "" { events = events sprintf("  %s %s %s\n", substr($1, 12), $2, $3) }
+        # A sample line that says something (a call that failed, a sensor that went silent) repeats the readings
+        # of the one before: it is an event, not a measurement. The limit line is the sample that reached it.
+        ($2 == "sample" && $3 == "") || $2 == "limit" {
             n++
-            if ($(col["lid"]) == "closed") closed++
-            if ($(col["ac"]) == "0") battery++
-            if (("display" in col) && $(col["display"]) == "3") dark++
-            if (("kbd_light" in col) && $(col["kbd_light"]) == "0") unlit++
-            if ("profile" in col) { p = $(col["profile"]); if (p == "low-power") p = "power-saver"; if (!(p in prof)) order[++np] = p; prof[p]++ }
             split($(col["hottest"]), h, " ")
             if (h[2] ~ /^[0-9.]+$/ && (!("board" in cnt) || h[2] + 0 > hi["board"])) hot = h[1]
             note("board", h[2]); if (cpu) note("cpu", $cpu)
@@ -1225,7 +1247,12 @@ do_report() { # [n]: the newest hold's log summed up, or the nth newest
             line("CPU", "cpu", "%.0f", " C")
             line("load", "load", "%.2f", "")
             line("fans", "fan", "%.0f", " rpm")
-            if (np) { printf "profiles    "; for (i = 1; i <= np; i++) printf "%s %s %s (%s)", (i > 1 ? "," : " "), order[i], share(prof[order[i]]), part(prof[order[i]]); print "" }
+            shown = 0
+            for (i = 1; i <= np; i++) {
+                if (!prof[order[i]]) continue # named by a line, and over within the second
+                printf "%s %s %s (%s)", (shown++ ? "," : "profiles     "), order[i], share(prof[order[i]]), part(prof[order[i]])
+            }
+            if (shown) print ""
             printf "panel off %s", share(dark)
             if ("kbd_light" in col) printf ", keyboard light off %s", share(unlit)
             print ""
