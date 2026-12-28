@@ -12,7 +12,10 @@
 # Usage:
 #   awake [--for DURATION]              hold for a time (default 4h), in
 #                                       place of an earlier such hold
-#   awake --pid PID [--for DURATION]    hold until PID exits or the time passes
+#   awake --until HH:MM                 hold until the clock shows that time,
+#                                       tomorrow's when it has passed today
+#   awake --pid PID [--for DURATION]    hold until PID exits or the time
+#                                       passes; --until HH:MM works here too
 #   awake -- COMMAND [ARG...]           hold while COMMAND runs; its exit
 #                                       status, or 125 when awake cannot hold
 #   awake --list                        show the holds
@@ -21,7 +24,8 @@
 #   awake --release ID...|all           end holds early
 #
 # DURATION is a number with an optional s, m, h or d (30m, 4h). 0 means no
-# cap and needs a PID.
+# cap and needs a PID. HH:MM is a time of day on the 24-hour clock (7:30,
+# 23:05).
 set -u
 
 NAME=${0##*/}
@@ -63,6 +67,43 @@ parse_duration() { # prints the seconds in 90, 90s, 2m, 4h, 1d or 0
         d) n=$((n * 86400)) ;;
     esac
     printf '%d' "$n"
+}
+
+TODAY='' TOMORROW=''
+days_read() { # sets TODAY and TOMORROW, as dates. Counted from noon, so a day of 23 or 25 hours changes neither.
+    local now=$EPOCHSECONDS h m s
+    printf -v TODAY '%(%Y-%m-%d %H %M %S)T' "$now"
+    read -r TODAY h m s <<< "$TODAY"
+    printf -v TOMORROW '%(%Y-%m-%d)T' $((now - (10#$h * 3600 + 10#$m * 60 + 10#$s) + 129600))
+}
+
+parse_until() { # prints the second at which the clock next shows 7:30 or 23:05: today's, or tomorrow's when that has passed
+    local hm day at back
+    [[ $1 =~ ^([0-9]{1,2}):([0-9]{2})$ ]] || return 1
+    { [ "$((10#${BASH_REMATCH[1]}))" -le 23 ] && [ "$((10#${BASH_REMATCH[2]}))" -le 59 ]; } || return 1
+    printf -v hm '%02d:%02d' "$((10#${BASH_REMATCH[1]}))" "$((10#${BASH_REMATCH[2]}))"
+    days_read
+    for day in "$TODAY" "$TOMORROW"; do
+        at=$(date -d "$day $hm" +%s 2>/dev/null) || return 1
+        [[ $at =~ ^[0-9]{1,18}$ ]] || return 1
+        # A time the clock skips that day (the hour lost to summer time) is none, and date may answer
+        # with the hour after it. One that lies behind is passed over; one still ahead is refused.
+        printf -v back '%(%Y-%m-%d %H:%M)T' "$at"
+        [ "$back" = "$day $hm" ] || { [ "$at" -le "$EPOCHSECONDS" ] && continue; return 1; }
+        [ "$at" -gt "$EPOCHSECONDS" ] && { printf '%d' "$at"; return 0; }
+    done
+    return 1
+}
+
+when() { # second: 07:30 for an end today, tomorrow 07:30, or the date with the time
+    local d
+    days_read
+    printf -v d '%(%Y-%m-%d)T' "$1"
+    case $d in
+        "$TODAY") printf '%(%H:%M)T' "$1" ;;
+        "$TOMORROW") printf 'tomorrow %(%H:%M)T' "$1" ;;
+        *) printf '%(%Y-%m-%d %H:%M)T' "$1" ;;
+    esac
 }
 
 config_check() { # refuses settings the loop cannot run on, and reads a leading zero as decimal
@@ -1076,7 +1117,7 @@ start_hold() { # kind target seconds label: sets HOLD_ID once the supervisor hol
 
 announce() { # target seconds label [replaced ids]
     local until=''
-    [ "$2" -gt 0 ] && until=$(printf '%(%H:%M)T' $((EPOCHSECONDS + $2)))
+    [ "$2" -gt 0 ] && until=$(when $((EPOCHSECONDS + $2)))
     if [ "$1" != - ]; then until="${until:+$until or }$3 ends"; fi
     echo "holding the lid lock until $until (hold $HOLD_ID${4:+, in place of hold $4})"
 }
@@ -1123,7 +1164,7 @@ do_list() {
         [ -e "$f" ] || continue
         found=1
         ends=$(field "$f" ends)
-        if [ "${ends:-0}" -gt 0 ]; then ends=$(printf '%(%H:%M)T' "$ends"); else ends=-; fi
+        if [ "${ends:-0}" -gt 0 ]; then ends=$(when "$ends"); else ends=-; fi
         printf 'hold %s  %s  target %s  until %s  (%s)  hottest %s\n' \
             "$id" "$(field "$f" kind)" "$(field "$f" target)" "$ends" "$(field "$f" label)" "$(hottest)"
     done
@@ -1253,12 +1294,21 @@ if [ "${1:-}" = __supervise ]; then
     exit
 fi
 
-mode=hold dur='' pids=() nums=() cmd=() old=()
+mode=hold dur='' clock=0 till='' at=0 pids=() nums=() cmd=() old=()
+
+cap() { # for an end by the clock: the seconds left to it, counted just before the hold starts, and never 0, which is no cap
+    [ "$clock" = 1 ] || return 0
+    secs=$((at - EPOCHSECONDS))
+    [ "$secs" -gt 0 ] || secs=1
+}
+
 while [ $# -gt 0 ]; do
     case $1 in
         -h | --help) usage ;;
         --for) [ $# -ge 2 ] || usage 1; dur=$2; shift ;;
         --for=*) dur=${1#--for=} ;;
+        --until) [ $# -ge 2 ] || usage 1; till=$2 clock=1; shift ;;
+        --until=*) till=${1#--until=} clock=1 ;;
         --pid) [ $# -ge 2 ] || usage 1; pids+=("$2"); shift ;;
         --pid=*) pids+=("${1#--pid=}") ;;
         --list) mode=list ;;
@@ -1287,6 +1337,7 @@ case $mode in
         config_check
         if [ ${#cmd[@]} -gt 0 ]; then
             [ -z "$dur" ] || die "--for cannot be used with a command: it would kill the command"
+            [ "$clock" = 0 ] || die "--until cannot be used with a command: it would kill the command"
             [ ${#pids[@]} -eq 0 ] || die "--pid cannot be used with a command"
             precheck
             # The supervisor watches this PID, which the command inherits.
@@ -1294,13 +1345,21 @@ case $mode in
             announce $$ 0 "${cmd[0]}" >&2
             exec "${cmd[@]}"
         fi
-        secs=$(parse_duration "${dur:-$DEFAULT_FOR}") || die "not a duration: $dur (use 90, 30m, 4h)"
+        if [ "$clock" = 1 ]; then
+            [ -z "$dur" ] || die "--for and --until cannot be used together: each names the end"
+            at=$(parse_until "$till") || die "not a time of day: $till (use 7:30 or 23:05)"
+            secs=1 label="until $till"
+        else
+            secs=$(parse_duration "${dur:-$DEFAULT_FOR}") || die "not a duration: $dur (use 90, 30m, 4h)"
+            label=${dur:-$DEFAULT_FOR}
+        fi
         [ ${#nums[@]} -eq 0 ] || die "unexpected argument: ${nums[0]} (a process to hold for goes after --pid)"
         precheck
         if [ ${#pids[@]} -eq 0 ]; then
             [ "$secs" -gt 0 ] || die "--for 0 needs --pid or a command: nothing else would end the hold"
             mapfile -t old < <(plain_holds)
-            start_hold time - "$secs" "${dur:-$DEFAULT_FOR}" || die "failed to take the lid lock: $WHY_NOT"
+            cap
+            start_hold time - "$secs" "$label" || die "failed to take the lid lock: $WHY_NOT"
             replace "${old[@]}"
             announce - "$secs" '' "${old[*]}"
             exit 0
@@ -1308,6 +1367,7 @@ case $mode in
         rc=0
         for pid in "${pids[@]}"; do
             comm=$(ps -o comm= -p "$pid" 2>/dev/null) || { echo "$NAME: no such process: $pid" >&2; rc=1; continue; }
+            cap
             if start_hold pid "$pid" "$secs" "process $pid ($comm)"; then
                 announce "$pid" "$secs" "process $pid"
             else

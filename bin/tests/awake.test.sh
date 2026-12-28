@@ -184,6 +184,47 @@ wait_for 3 held 3
 assert_eq "$(holds | wc -l)" "3" "nor is a hold on a command"
 "$A" --release all >/dev/null; kill "$p" "$c" 2>/dev/null
 
+# --until names the end by the clock: the next time it shows that time, which
+# for a time that has passed today is tomorrow's. The times wanted come from
+# date, by another road than the script's.
+endof() { sed -n 's/^ends=//p' "$T/run/awake/$1.hold"; }
+near() { [ "$1" -ge "$2" ] && [ "$1" -le $(($2 + 3)) ]; } # the end is the time named, plus the supervisor's setup
+ahead() { # sets t to the clock two minutes from now and want to its second
+    t=$(printf '%(%H:%M)T' $((EPOCHSECONDS + 120)))
+    want=$(date -d "$t" +%s); [ "$want" -gt "$EPOCHSECONDS" ] || want=$(date -d "tomorrow $t" +%s)
+}
+ahead
+out=$("$A" --until "$t"); id=$(holds)
+assert_ok "--until ends the hold when the clock shows that time" near "$(endof "$id")" "$want"
+assert_contains "$out" "$t" "and announces that time"
+assert_contains "$("$A" --list)" "(until $t)" "and the list says what was asked"
+now=$(printf '%(%H:%M)T' -1)
+want=$(date -d "tomorrow $now" +%s)
+out=$("$A" --until "$now"); id2=$(holds)
+assert_ok "a time that has passed today is tomorrow's" near "$(endof "$id2")" "$want"
+assert_contains "$out" "until tomorrow $now" "and the announcement names the day"
+assert_contains "$out" "in place of hold $id" "a plain --until hold takes the place of the plain hold before it"
+assert_contains "$("$A" --list)" "until tomorrow $now" "the list names the day too"
+"$A" --until "$((10#${now%%:*})):${now#*:}" >/dev/null
+assert_ok "an hour without its leading zero is the same time" near "$(endof "$(holds)")" "$want"
+assert_contains "$("$A" --for 48h)" "until $(printf '%(%Y-%m-%d)T' $((EPOCHSECONDS + 172800))) " "an end beyond tomorrow is announced with its date"
+out=$("$A" --for 2s)
+assert_ok "an end today is announced by its time alone" grep -qE 'until [0-9]{2}:[0-9]{2} \(' <<< "$out"
+wait_for 4 no_holds
+for bad in 7 24:00 12:60 7:5 soon 1h ''; do
+    assert_contains "$("$A" --until "$bad" 2>&1)" "not a time of day" "--until refuses '$bad'"
+done
+ahead
+assert_contains "$("$A" --until "$t" --for 1h 2>&1)" "cannot be used together" "--until is refused with --for"
+"$A" --until "$t" -- true 2>/dev/null
+assert_eq "$?" "125" "--until is refused with a command"
+assert_eq "$(holds | wc -l)" "0" "a refused --until starts no hold"
+sleep 30 & p=$!
+"$A" --pid "$p" --until "$t" >/dev/null; id=$(holds)
+assert_ok "--until caps a hold on a process" near "$(endof "$id")" "$want"
+kill "$p"
+assert_ok "and that hold still ends with its process" wait_for 3 no_holds
+
 "$A" --for 30s >/dev/null; id=$(holds)
 assert_ok "precondition: the lock's waiter runs" pgrep -f "^tail --pid=$id "
 kill -9 "$id"
