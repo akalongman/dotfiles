@@ -210,7 +210,9 @@ sample_read() {
     [ -n "$PANEL" ] || PANEL=NA
     # The GPU's power state only: asking its driver for a temperature would wake it.
     [ -n "$GPU_DEV" ] && GPU=$(first "$GPU_DEV/power/runtime_status")
-    # The keyboard light's level, 0 off: the panel's power-save mode does not cover it.
+    # The keyboard light's level as the firmware reports it, 0 off. It is logged and never set:
+    # under a lid that is really closed the firmware does not let it change, and what it
+    # reports there is the level it remembers.
     for d in "$ROOT"/sys/class/leds/*kbd_backlight/brightness; do KBD=$(first "$d"); done
     profile_now
 }
@@ -797,55 +799,10 @@ screen_set() { # off|on: the compositor's power-save mode, 3 off and 0 on
     fi
 }
 
-# The keyboard light is not the panel's: under a closed lid it burns on. A
-# hold that finds it above 0 notes the level in a file of its own and puts it
-# out; the hold that noted a level sets it again under an open lid. A second
-# hold finds 0 and notes nothing, so two holds cannot hand each other the
-# wrong level.
-KBD_FAILED=0
-KBD_CALL=(org.freedesktop.UPower /org/freedesktop/UPower/KbdBacklight org.freedesktop.UPower.KbdBacklight)
-
-kbd_note() { printf '%s/%s.kbd' "$RUN_DIR" "$1"; }
-
-kbd_set() { timeout -k 2 5 busctl --system call "${KBD_CALL[@]}" SetBrightness i "$1" >/dev/null 2>&1; }
-
-kbd_failed() {
-    [ "$KBD_FAILED" = 0 ] || return 0
-    KBD_FAILED=1
-    log_event sample "the keyboard light call failed"
-}
-
-kbd_off() { # under a closed lid, at the closing and at every sample: also a light that came back
-    local d v=NA
-    for d in "$ROOT"/sys/class/leds/*kbd_backlight/brightness; do v=$(first "$d"); done
-    { [[ $v =~ ^[0-9]+$ ]] && [ "$v" -gt 0 ]; } || return 0
-    # No note, no dark keys: without it nothing would set the level again.
-    [ -e "$(kbd_note $$)" ] || printf '%s\n' "$v" > "$(kbd_note $$)" || return 1
-    if kbd_set 0; then KBD_FAILED=0; else kbd_failed; fi
-}
-
-kbd_on() { # id: under an open lid, the level that hold noted; the note goes once the call worked
-    local f v
-    f=$(kbd_note "$1")
-    [ -e "$f" ] || return 0
-    v=$(first "$f")
-    if [[ $v =~ ^[0-9]+$ ]] && ! kbd_set "$v"; then
-        kbd_failed
-        return 1
-    fi
-    KBD_FAILED=0
-    rm -f "$f"
-}
-
-lights_on() { # id: panel and keyboard light on again for that hold, each only under a lid that reads open at that moment
+panel_on() { # the panel on again, only under a lid that reads open at that moment
     lid_read
     [ "$LID" = open ] || return 0
-    if [ "$SCREEN_OFF" = 1 ]; then
-        screen_set on
-        lid_read
-        [ "$LID" = open ] || return 0
-    fi
-    kbd_on "$1"
+    [ "$SCREEN_OFF" = 0 ] || screen_set on
     return 0
 }
 
@@ -856,39 +813,38 @@ docked() { # logind's own test for a dock or an external display, where a closed
 
 screen_keep() { # after a sample: the panel follows the lid, also after a call that failed
     if [ "$LID" = closed ]; then
-        # A panel that is not off under the closed lid (it came back, or the call failed) goes off, and so does the keyboard light.
+        # A panel that is not off under the closed lid (it came back, or the call failed) goes off.
         [ "$SCREEN_WANT_OFF" = 1 ] && [ "$PANEL" != 3 ] && screen_set off
-        [ "$UNDER" = 1 ] && kbd_off
     elif [ "$LID" = open ] && [ "$LAST_LID" = open ]; then
         # A call at the opening failed (the opening itself is lid_step's): no key
         # press wakes this panel, so it is tried until it works.
-        lights_on $$
+        panel_on
     fi
     return 0
 }
 
-screen_end() { # at the end of a hold: panel and keyboard light on again under a lid that reads open. Under a closed or unreadable one the guard does it later.
-    lights_on $$
+screen_end() { # at the end of a hold: the panel on again under a lid that reads open. Under a closed or unreadable one the guard does it later.
+    panel_on
 }
 
 # The panel guard: one small process per watching hold, in a session of its
 # own. It waits for the supervisor to go, by its end or by a kill -9, and
-# while that hold's panel mark or keyboard note exists it waits for the lid to
-# read open, then switches the panel on and sets the keyboard light again. It
-# never does so under a closed lid: light there is heat nobody sees. Removing
-# the mark and the note calls the guard off.
+# while that hold's panel mark or profile note exists it waits for the lid to
+# read open, then switches the panel on and sets the profile again. It never
+# does so under a closed lid: light there is heat nobody sees. Removing the
+# mark and the note calls the guard off.
 panel_mark() { printf '%s/%s.panel' "$RUN_DIR" "$1"; }
 
 guard_start() {
-    rm -f "$(panel_mark $$)" "$(kbd_note $$)" "$(profile_note $$)"
+    rm -f "$(panel_mark $$)" "$(profile_note $$)"
     setsid "$SELF" __guard $$ </dev/null >/dev/null 2>&1 &
 }
 
 guard() { # id of the supervisor
-    local mark note prof n
+    local mark prof n
     GUARDED=$1
-    mark=$(panel_mark "$1") note=$(kbd_note "$1") prof=$(profile_note "$1")
-    owed() { [ -e "$mark" ] || [ -e "$note" ] || [ -e "$prof" ]; }
+    mark=$(panel_mark "$1") prof=$(profile_note "$1")
+    owed() { [ -e "$mark" ] || [ -e "$prof" ]; }
     tail --pid="$1" -s 0.5 -f /dev/null 2>/dev/null
     for n in $(seq 1200); do # ten minutes of tries at a bus or a daemon that fails at once, then the notes go and the guard with them
         while owed; do
@@ -900,13 +856,13 @@ guard() { # id of the supervisor
         owed || return 0
         SCREEN_OFF=0
         [ ! -e "$mark" ] || SCREEN_OFF=1
-        lights_on "$1"
+        panel_on
         lid_read
         [ "$LID" = open ] && profile_back "$1"
         owed || return 0
         sleep 0.5
     done
-    rm -f "$mark" "$note" "$prof"
+    rm -f "$mark" "$prof"
 }
 
 lid_step() { # every tick: acts on a change of the lid
@@ -923,7 +879,6 @@ lid_step() { # every tick: acts on a change of the lid
                 SCREEN_WANT_OFF=1
                 session_lock || { LOCK_OWED=1; detail="the session lock failed"; }
                 screen_set off
-                kbd_off
                 log_event lid-closed "$detail"
             fi
             ;;
@@ -931,7 +886,7 @@ lid_step() { # every tick: acts on a change of the lid
             LOCK_OWED=0
             # The picture first: a slow profile daemon must not keep the panel dark.
             SCREEN_WANT_OFF=0
-            lights_on $$
+            panel_on
             if [ "$UNDER" = 1 ]; then
                 UNDER=0
                 ladder_out open
@@ -1225,12 +1180,10 @@ do_report() { # [n]: the newest hold's log summed up, or the nth newest
             if (s_lid == "closed") closed += d
             if (s_ac == "0") battery += d
             if (s_display == "3") dark += d
-            if (s_kbd == "0") unlit += d
             if (seen && s_prof != "") prof[s_prof] += d
             was = at; seen = 1
             s_lid = $(col["lid"]); s_ac = $(col["ac"])
             s_display = ("display" in col) ? $(col["display"]) : ""
-            s_kbd = ("kbd_light" in col) ? $(col["kbd_light"]) : ""
             s_prof = ("profile" in col) ? $(col["profile"]) : ""
             if (s_prof == "low-power") s_prof = "power-saver"
             if (s_prof != "" && !(s_prof in prof)) { order[++np] = s_prof; prof[s_prof] = 0 }
@@ -1263,9 +1216,7 @@ do_report() { # [n]: the newest hold's log summed up, or the nth newest
                 printf "%s %s %s (%s)", (shown++ ? "," : "profiles     "), order[i], share(prof[order[i]]), part(prof[order[i]])
             }
             if (shown) print ""
-            printf "panel off %s", share(dark)
-            if ("kbd_light" in col) printf ", keyboard light off %s", share(unlit)
-            print ""
+            printf "panel off %s\n", share(dark)
             if (events != "") printf "events:\n%s", events
             print "log: " file
         }' "$f"

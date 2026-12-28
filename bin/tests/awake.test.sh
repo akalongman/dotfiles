@@ -61,10 +61,9 @@ case $1 in
     list-holds) [ ! -e '"$T"'/pp-list-fail ] || exit 1; cat "$D"/* 2>/dev/null; : ;; # an empty list is an answer too: the real one exits 0
 esac'
 # The compositor remembers the panel's power-save mode; logind reports a dock
-# or an external display when the marker file exists; UPower sets the
-# keyboard light, whose level is a file of the tree. With bus-fail every
-# call that changes something fails, as on a session bus that is gone, and
-# with kbd-fail the keyboard light's alone. logind says that the session is
+# or an external display when the marker file exists. With bus-fail every
+# call that changes something fails, as on a session bus that is gone.
+# logind says that the session is
 # locked when the marker file exists, and the desktop then leaves a lock
 # call without an answer, as the real one does: here it fails at once, as
 # the call's time limit would make it. With lock-late the lock takes, and
@@ -82,9 +81,6 @@ case "$*" in
     *get-property*PowerSaveMode*) echo "i $(cat '"$T"'/panel 2>/dev/null || echo 0)" ;;
     *set-property*PowerSaveMode*) for a; do last=$a; done; echo "$last" > '"$T"'/panel ;;
     *login1.Manager*Suspend*) [ ! -e '"$T"'/suspend-refuse ] || exit 1; echo suspend >> '"$T"'/suspend.log ;;
-    *KbdBacklight*SetBrightness*)
-        [ ! -e '"$T"'/kbd-fail ] || exit 1
-        for a; do last=$a; done; echo "$last" > '"$T"'/root/sys/class/leds/tpacpi::kbd_backlight/brightness ;;
 esac'
 fake paplay paplay '[ ! -e '"$T"'/paplay-slow ] || sleep 0.4'
 fake notify-send notify-send ''
@@ -246,9 +242,9 @@ mkroot() { # a laptop on the charger at 80%, lid open, SEN1 at 56 C
     setprofile balanced
     echo 0 > "$T/panel"
 }
-no_marks() { # no panel mark, no keyboard note and no profile note is left
+no_marks() { # no panel mark and no profile note is left
     local f
-    for f in "$T"/run/awake/*.panel "$T"/run/awake/*.kbd "$T"/run/awake/*.profile; do [ ! -e "$f" ] || return 1; done
+    for f in "$T"/run/awake/*.panel "$T"/run/awake/*.profile; do [ ! -e "$f" ] || return 1; done
 }
 setprofile() { # what the owner or the desktop does: the daemon's profile, and the firmware's name for it
     echo "$1" > "$T/profile"
@@ -682,12 +678,12 @@ mkroot; : > "$T/busctl.log"; sleeper_hold
 assert_ok "a hold that ends with the panel on leaves no guard" wait_for 3 guard_gone "$id"
 kill "$p"
 
-# The mark and the note are the guard's order: without them it touches nothing.
+# The mark is the guard's order: without it the guard touches nothing.
 mkroot; : > "$T/busctl.log"; sleeper_hold
 setlid closed
 wait_for 2 grep -qx 3 "$T/panel"
 kill -9 "$id"
-rm -f "$T/run/awake/$id.panel" "$T/run/awake/$id.kbd"
+rm -f "$T/run/awake/$id.panel"
 assert_ok "a guard whose mark was removed ends" wait_for 3 guard_gone "$id"
 setlid open
 sleep 0.5
@@ -1022,71 +1018,14 @@ assert_eq "$(events 'sample\tthe lid cannot be read')" "1" "once"
 
 # --- the keyboard light -----------------------------------------------------
 
-kbd() { cat "$T/root/sys/class/leds/tpacpi::kbd_backlight/brightness"; }
-kbd_is() { [ "$(kbd)" = "$1" ]; }
-there_and_back() { setlid closed; wait_for 2 grep -qP '\tlid-closed\t' "$log"; setlid open; wait_for 2 grep -qP '\tlid-open\t' "$log"; }
-
-mkroot; sleeper_hold
-setlid closed
-assert_ok "lid closed puts the keyboard light out" wait_for 2 kbd_is 0
-assert_eq "$(cat "$T/run/awake/$id.kbd" 2>&1)" "2" "and notes the level it had"
-setlid open
-assert_ok "lid open sets the noted level again" wait_for 2 kbd_is 2
-assert_ok "and the note is gone" wait_for 2 test ! -e "$T/run/awake/$id.kbd"
-"$A" --release all >/dev/null; kill "$p"
-
-mkroot; sleeper_hold
-setlid closed; wait_for 2 kbd_is 0
-"$A" --release all >/dev/null; sleep 1
-assert_eq "$(kbd)" "0" "a hold that ends under a closed lid leaves the keyboard light off"
-setlid open
-assert_ok "and the guard sets it again when the lid opens" wait_for 3 kbd_is 2
-kill "$p"
-
-mkroot; sleeper_hold
-setlid closed; wait_for 2 kbd_is 0
-kill -9 "$id"; sleep 1.5
-assert_eq "$(kbd)" "0" "a killed supervisor's keyboard light stays off under the closed lid"
-setlid open
-assert_ok "and comes back when the lid opens" wait_for 3 kbd_is 2
-assert_ok "and that guard ends" wait_for 3 guard_gone "$id"
-kill "$p"
-
-mkroot; two_holds
-setlid closed; wait_for 2 kbd_is 0; sleep 0.5
-setlid open
-assert_ok "two holds set the level again that the light had" wait_for 3 kbd_is 2
-sleep 0.5
-assert_eq "$(kbd)" "2" "and neither puts it out after the other"
-"$A" --release all >/dev/null; kill "$p"
-
-mkroot; echo 0 > "$T/root/sys/class/leds/tpacpi::kbd_backlight/brightness"; : > "$T/busctl.log"; sleeper_hold
-there_and_back
-assert_eq "$(count SetBrightness "$T/busctl.log")" "0" "a keyboard light that is off is left alone"
-"$A" --release all >/dev/null; kill "$p"
-
-mkroot; rm -r "$T/root/sys/class/leds"; : > "$T/busctl.log"; sleeper_hold
-there_and_back
-assert_eq "$(count SetBrightness "$T/busctl.log")" "0" "a laptop without a keyboard light gets no call"
-"$A" --release all >/dev/null; kill "$p"
-
-mkroot; touch "$T/docked"; sleeper_hold
-setlid closed; wait_for 2 grep -qP '\tlid-closed\tdocked' "$log"; sleep 0.3
-assert_eq "$(kbd)" "2" "a docked laptop keeps its keyboard light"
-"$A" --release all >/dev/null; kill "$p"
-
-mkroot; touch "$T/kbd-fail"; sleeper_hold
-setlid closed
-assert_ok "a keyboard light call that fails is logged" wait_for 2 grep -qP '\tsample\tthe keyboard light call failed\t' "$log"
-sleep 0.5
-assert_eq "$(events 'sample\tthe keyboard light call failed')" "1" "once"
-rm "$T/kbd-fail"
-assert_ok "and tried again until the light is out" wait_for 2 kbd_is 0
-touch "$T/kbd-fail"
+# Its level is logged and never set: under a lid that is really closed the
+# firmware does not let the level change, so a call there does nothing, and
+# one that lands as the lid opens darkens the keys in front of the owner.
+mkroot; : > "$T/busctl.log"; sleeper_hold
+setlid closed; wait_for 2 grep -qP '\tlid-closed\t' "$log"; sleep 0.5
 setlid open; wait_for 2 grep -qP '\tlid-open\t' "$log"; sleep 0.3
-assert_eq "$(kbd)" "0" "precondition: the call at the opening failed"
-rm "$T/kbd-fail"
-assert_ok "a call that failed at the opening is tried again too" wait_for 2 kbd_is 2
+assert_eq "$(count KbdBacklight "$T/busctl.log")" "0" "the keyboard light is never set, at the closing, under the lid or at the opening"
+assert_eq "$(find "$T/run/awake" -name '*.kbd' | wc -l)" "0" "and no note of its level is written"
 "$A" --release all >/dev/null; kill "$p"
 
 # --- the report ------------------------------------------------------------
@@ -1154,7 +1093,8 @@ assert_contains "$out" "10:00:02 lid-closed" "a hold without a sample still show
 } > "$T/state/awake/2099-01-04-100000-5.tsv"
 out=$("$A" --report)
 assert_contains "$out" "lid closed 83% (20s)" "the shares are of the time: a line holds until the next one, however far that is"
-assert_contains "$out" "panel off 83%, keyboard light off 83%" "the panel's and the keyboard light's too"
+assert_contains "$out" "panel off 83%" "the panel's too"
+assert_eq "$(printf '%s\n' "$out" | grep -c 'keyboard light')" "0" "the report says nothing of the keyboard light: under a closed lid its level is the one the firmware remembers"
 assert_contains "$out" "performance 21% (5s), power-saver 79% (19s)" "and each profile's, from the line that names it"
 assert_contains "$out" "board sensor  min 48  mean 67  max 86" "the limit's line is the sample that reached it, and counts as a measurement"
 assert_contains "$out" "10:00:04 limit heat SEN1 86.0" "and is still listed with the events"
