@@ -64,13 +64,21 @@ esac'
 # or an external display when the marker file exists; UPower sets the
 # keyboard light, whose level is a file of the tree. With bus-fail every
 # call that changes something fails, as on a session bus that is gone, and
-# with kbd-fail the keyboard light's alone.
+# with kbd-fail the keyboard light's alone. logind says that the session is
+# locked when the marker file exists, and the desktop then leaves a lock
+# call without an answer, as the real one does: here it fails at once, as
+# the call's time limit would make it. With lock-late the lock takes, and
+# its answer still never comes.
 fake busctl busctl '
 case "$*" in
     *set-property*|*" call "*|call*) [ ! -e '"$T"'/bus-fail ] || exit 1 ;;
 esac
 case "$*" in
     *get-property*Docked*) if [ -e '"$T"'/docked ]; then echo "b true"; else echo "b false"; fi ;;
+    *get-property*LockedHint*) if [ -e '"$T"'/locked ]; then echo "b true"; else echo "b false"; fi ;;
+    *ScreenSaver*Lock*)
+        [ ! -e '"$T"'/locked ] || exit 1
+        [ ! -e '"$T"'/lock-late ] || { touch '"$T"'/locked; exit 1; } ;;
     *get-property*PowerSaveMode*) echo "i $(cat '"$T"'/panel 2>/dev/null || echo 0)" ;;
     *set-property*PowerSaveMode*) for a; do last=$a; done; echo "$last" > '"$T"'/panel ;;
     *login1.Manager*Suspend*) [ ! -e '"$T"'/suspend-refuse ] || exit 1; echo suspend >> '"$T"'/suspend.log ;;
@@ -209,7 +217,7 @@ setlid() { printf 'state:      %s\n' "$1" > "$T/root/proc/acpi/button/lid/LID/st
 settemp() { echo "$1" > "$T/root/sys/class/thermal/thermal_zone0/temp"; }
 mkroot() { # a laptop on the charger at 80%, lid open, SEN1 at 56 C
     local r="$T/root"
-    rm -rf "$r" "$T/docked" "$T/profile-holds" "$T/stranger.pid"
+    rm -rf "$r" "$T/docked" "$T/profile-holds" "$T/stranger.pid" "$T/locked" "$T/lock-late"
     echo 0 > "$T/panel"
     mkdir -p "$r/proc/acpi/button/lid/LID" "$r/sys/class/power_supply/AC" \
         "$r/sys/class/power_supply/BAT0" "$r/sys/class/hwmon/hwmon0"
@@ -757,6 +765,26 @@ rm -f "$T/inhibit-refuse" "$T/inhibit-slow"
 
 some_holds() { [ -n "$(holds)" ]; }
 unreadable() { rm -f "$T/root/sys/class/thermal/thermal_zone$1/temp"; mkdir "$T/root/sys/class/thermal/thermal_zone$1/temp"; }
+# A session that is locked already is not asked to lock: the desktop answers
+# that call only when its lock screen comes up, so on a locked session the
+# call would wait out its time limit, at the closing and at every sample after.
+mkroot; : > "$T/busctl.log"; touch "$T/locked"; sleeper_hold
+setlid closed
+assert_ok "a lid that closes on a locked session is logged" wait_for 2 grep -qP '\tlid-closed\t' "$log"
+sleep 0.5
+assert_eq "$(count 'ScreenSaver Lock' "$T/busctl.log")" "0" "a locked session is not asked to lock again"
+assert_eq "$(events 'lid-closed\tthe session lock failed')" "0" "and its closing is not logged as a lock that failed"
+"$A" --release all >/dev/null; kill "$p"
+
+# A lock call without an answer on a session that is locked after it: the lock took.
+mkroot; : > "$T/busctl.log"; touch "$T/lock-late"; sleeper_hold
+setlid closed
+assert_ok "a lid that closes is logged when the lock call gets no answer" wait_for 2 grep -qP '\tlid-closed\t' "$log"
+sleep 0.5
+assert_eq "$(events 'lid-closed\tthe session lock failed')" "0" "a lock call without an answer is no failure once the session is locked"
+assert_eq "$(count 'ScreenSaver Lock' "$T/busctl.log")" "1" "and it is not made again"
+"$A" --release all >/dev/null; kill "$p"
+
 readable() { rmdir "$T/root/sys/class/thermal/thermal_zone$1/temp"; echo "$2" > "$T/root/sys/class/thermal/thermal_zone$1/temp"; }
 
 # A bus that fails: the log says the session is not locked, the hold goes on,

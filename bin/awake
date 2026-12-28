@@ -758,9 +758,19 @@ notice() { # reason what-became-of-the-suspend: left on screen for the owner who
 LAST_LID=open SCREEN_OFF=0 SCREEN_WANT_OFF=0 SCREEN_FAILED=0 LOCK_OWED=0
 MUTTER=(org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig)
 
+session_locked() { # logind's hint for the owner's session, which the desktop sets with its lock
+    [ "$(timeout -k 2 5 busctl get-property org.freedesktop.login1 /org/freedesktop/login1/session/auto \
+        org.freedesktop.login1.Session LockedHint 2>/dev/null)" = "b true" ]
+}
+
 session_lock() {
+    # A locked session is not asked again: the desktop answers a lock call only when its lock
+    # screen comes up, so on a locked session the call waits out its time limit, and the
+    # supervisor with it. For the same reason a call without an answer is judged by the hint.
+    session_locked && return 0
     timeout -k 2 5 busctl --user call org.gnome.ScreenSaver /org/gnome/ScreenSaver \
-        org.gnome.ScreenSaver Lock >/dev/null 2>&1
+        org.gnome.ScreenSaver Lock >/dev/null 2>&1 && return 0
+    session_locked
 }
 
 session_retry() { # after a sample: a lock that failed at the closing is tried again
