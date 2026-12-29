@@ -42,6 +42,7 @@ EASE_AFTER=${AWAKE_EASE_AFTER:-60}       # seconds at the ease level before bala
 WARN_AFTER=${AWAKE_WARN_AFTER:-30}       # seconds at the warn level before power-saver
 CALM_FOR=${AWAKE_CALM_FOR:-600}          # seconds of calm before one rung up
 BATTERY_FLOOR=${AWAKE_BATTERY_FLOOR:-10} # percent, on battery only
+BATTERY_TOP=${AWAKE_BATTERY_TOP:-balanced} # the ladder's top off the charger; performance: none of its own
 SOUND_WARN=/usr/share/sounds/freedesktop/stereo/dialog-warning.oga
 SOUND_LIMIT=/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga
 RUN_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/awake
@@ -116,6 +117,8 @@ config_check() { # refuses settings the loop cannot run on, and reads a leading 
         die "AWAKE_WARN_REPEAT must be a number of seconds: $WARN_REPEAT"
     { [[ $BATTERY_FLOOR =~ ^[0-9]{1,3}$ ]] && [ "$((10#$BATTERY_FLOOR))" -le 100 ]; } ||
         die "AWAKE_BATTERY_FLOOR must be a percentage from 0 to 100: $BATTERY_FLOOR"
+    [[ $BATTERY_TOP =~ ^(balanced|performance)$ ]] ||
+        die "AWAKE_BATTERY_TOP must be balanced or performance: $BATTERY_TOP"
     for v in AWAKE_EASE_C AWAKE_WARN_C AWAKE_LIMIT_C; do
         [ -z "${!v:-}" ] || [[ ${!v} =~ ^[0-9]{1,3}$ ]] || die "$v must be whole degrees Celsius: ${!v}"
     done
@@ -297,7 +300,7 @@ log_event() { # event [detail]: one line from the last sample, synced so it surv
 LEVELS=off EASE_MC=0 WARN_MC=0 LIMIT_MC=0 LIMIT_NOW=0
 EASE_MS=0 WARN_MS=0 CALM_MS=0 REPEAT_MS=0 GAP_MS=0
 NOW_MS=0 PEAK_MC=0 PEAK_NAME='' UNDER=0 CAN_SET=0 MY_START='' LEFT_ON='' NOW_PROFILE=''
-LIMIT_REASON='' LIMIT_PENDING=0 LIMIT_RETRY_AT=0 SAMPLE_NOW=0 LID_BLIND=0
+LIMIT_REASON='' LIMIT_PENDING=0 LIMIT_RETRY_AT=0 SAMPLE_NOW=0 LID_BLIND=0 AC_WAS=''
 
 now_ms() { local t=${EPOCHREALTIME/[.,]/}; NOW_MS=$((10#$t / 1000)); }
 
@@ -342,6 +345,14 @@ levels_init() {
 }
 
 battery_low() { [ "$AC" = 0 ] && [[ $BAT_PCT =~ ^[0-9]+$ ]] && [ "$BAT_PCT" -le "$BATTERY_FLOOR" ]; }
+
+charger_step() { # after a sample: one line when the charger goes or comes back. One that cannot be read is no change.
+    case $AC in 0 | 1) ;; *) return 0 ;; esac
+    if [ -n "$AC_WAS" ] && [ "$AC" != "$AC_WAS" ]; then
+        if [ "$AC" = 1 ]; then log_event charger on; else log_event charger off; fi
+    fi
+    AC_WAS=$AC
+}
 
 levels_check() { # after a sample under a closed lid: prints the reason and fails when a limit is reached
     if [ "$LEVELS" = on ] && [ -n "$HOT_NAME" ] && [ "$HOT_MC" -ge "$LIMIT_NOW" ]; then
@@ -423,7 +434,7 @@ step_done() { # the end of a step: the lock goes, and a release that waited is a
 }
 declare -A L=()
 LADDER_KEYS=(top rung asked ease_since warn_since calm_since blind_since wait upped warn warn_at last
-    retry_at retry_for rests ease_mc warn_mc limit_mc ease_ms warn_ms calm_ms members)
+    retry_at retry_for rests ease_mc warn_mc limit_mc ease_ms warn_ms calm_ms battery_top members)
 
 ladder_lock() { exec 9> "$RUN_DIR/ladder.lock" && flock -w 10 9; }
 
@@ -458,6 +469,7 @@ ladder_load() { # fills L from the state file; fails without a whole and sound o
     for k in upped warn rests; do [[ ${L[$k]} =~ ^[01]$ ]] || return 1; done
     for k in top rung asked; do [[ ${L[$k]} =~ ^(performance|balanced|power-saver)?$ ]] || return 1; done
     [[ ${L[retry_for]} =~ ^(any|performance|balanced|power-saver)?$ ]] || return 1
+    [[ ${L[battery_top]} =~ ^(balanced|performance)$ ]] || return 1
     [[ ${L[members]} =~ ^([0-9]+:[0-9]+( |$))*$ ]]
 }
 
@@ -469,7 +481,8 @@ ladder_save() { # written aside and moved into place: no reader meets half a sta
 ladder_new() { # profile: a ladder that starts there, on this hold's levels and times
     L=([top]=$1 [rung]=$1 [asked]='' [ease_since]=0 [warn_since]=0 [calm_since]=0 [blind_since]=0 [wait]=$CALM_MS [upped]=0
         [warn]=0 [warn_at]=0 [last]=0 [retry_at]=0 [retry_for]='' [rests]=0 [ease_mc]=$EASE_MC [warn_mc]=$WARN_MC
-        [limit_mc]=$LIMIT_MC [ease_ms]=$EASE_MS [warn_ms]=$WARN_MS [calm_ms]=$CALM_MS [members]='')
+        [limit_mc]=$LIMIT_MC [ease_ms]=$EASE_MS [warn_ms]=$WARN_MS [calm_ms]=$CALM_MS [battery_top]=$BATTERY_TOP
+        [members]='')
 }
 
 members_prune() { # drops the members that no longer run, and this hold: a step adds it again
@@ -523,7 +536,7 @@ may_set() { # profile: no retry is owed for it
 }
 
 ladder_step() { # after a sample under a closed lid: one step of the ladder, under its lock
-    local m was=0 thr want='' why='' up foreign=0
+    local m was=0 thr want='' why='' up foreign=0 capped=0 charger=0
     [ "$LEVELS" = on ] || return 0
     IN_STEP=1
     ladder_lock || { step_done; return 0; }
@@ -540,12 +553,14 @@ ladder_step() { # after a sample under a closed lid: one step of the ladder, und
     L[members]="${L[members]:+${L[members]} }$$:$MY_START"
     if [ "$ADOPTED" = 0 ]; then
         ADOPTED=1
-        if [ "${L[ease_mc]} ${L[warn_mc]} ${L[limit_mc]} ${L[ease_ms]} ${L[warn_ms]} ${L[calm_ms]}" != \
-            "$EASE_MC $WARN_MC $LIMIT_MC $EASE_MS $WARN_MS $CALM_MS" ]; then
-            log_event step "none: this hold runs on the levels and times of the ladder it found"
+        if [ "${L[ease_mc]} ${L[warn_mc]} ${L[limit_mc]} ${L[ease_ms]} ${L[warn_ms]} ${L[calm_ms]} ${L[battery_top]}" != \
+            "$EASE_MC $WARN_MC $LIMIT_MC $EASE_MS $WARN_MS $CALM_MS $BATTERY_TOP" ]; then
+            log_event step "none: this hold runs on the levels, the times and the battery top of the ladder it found"
         fi
     fi
     LIMIT_NOW=${L[limit_mc]}
+    # Off the charger the ladder's top is balanced. A charger that cannot be read counts as plugged in.
+    [ "$AC" = 0 ] && [ "${L[battery_top]}" = balanced ] && capped=1
     # Time that was not watched (a suspend, a clock that was set) is neither heat nor calm.
     if [ "${L[last]}" -gt 0 ] && { [ $((NOW_MS - L[last])) -gt "$GAP_MS" ] || [ "$NOW_MS" -lt "${L[last]}" ]; }; then
         L[ease_since]=0 L[warn_since]=0 L[calm_since]=0 L[blind_since]=0 L[retry_at]=0 L[warn_at]=$NOW_MS
@@ -600,6 +615,8 @@ ladder_step() { # after a sample under a closed lid: one step of the ladder, und
     elif [ "${L[blind_since]}" -gt 0 ] && [ $((NOW_MS - L[blind_since])) -ge "${L[ease_ms]}" ]; then
         # Blind for the ease time: the cool side, without a warn. Nobody knows how hot it is.
         want=power-saver why="no board sensor gives a reading"
+    elif [ "$capped" = 1 ] && [ "${L[rung]}" = performance ]; then
+        want=balanced why="off the charger" charger=1
     fi
     # Nothing is set while another program's hold has the profile, or while the profile cannot be read.
     if [ "$CAN_SET" = 1 ] && [ "$foreign" = 0 ] && [ -n "${L[rung]}" ] && [ "$NOW_PROFILE" = "${L[rung]}" ]; then
@@ -607,7 +624,8 @@ ladder_step() { # after a sample under a closed lid: one step of the ladder, und
             # Down, and never up on a down rule. One that undoes a step up doubles the wait, up to four times the calm time.
             if may_set "$want" && ladder_set "$want" "$why"; then
                 L[calm_since]=0
-                if [ "${L[upped]}" = 1 ]; then
+                # The charger's step undoes no step up: it is not heat that came back.
+                if [ "${L[upped]}" = 1 ] && [ "$charger" = 0 ]; then
                     L[upped]=0
                     L[wait]=$((L[wait] * 2))
                     [ "${L[wait]}" -le $((L[calm_ms] * 4)) ] || L[wait]=$((L[calm_ms] * 4))
@@ -617,7 +635,10 @@ ladder_step() { # after a sample under a closed lid: one step of the ladder, und
             [ $((NOW_MS - L[calm_since])) -ge "${L[wait]}" ]; then
             up=balanced
             [ "${L[rung]}" = balanced ] && up=${L[top]}
-            if may_set "$up" && ladder_set "$up" "calm"; then
+            # Off the charger nothing goes above balanced, and the calm clock runs on for the charger's return.
+            if [ "$capped" = 1 ] && [ "$up" = performance ]; then
+                :
+            elif may_set "$up" && ladder_set "$up" "calm"; then
                 L[upped]=1 L[calm_since]=0
             fi
         fi
@@ -974,6 +995,7 @@ on_sample() {
     watching || return 0
     sample_read
     if [ "$HOT_MC" -gt "$PEAK_MC" ]; then PEAK_MC=$HOT_MC PEAK_NAME=$HOT_NAME; fi
+    charger_step
     blind_step
     if [ "$LIMIT_PENDING" = 1 ]; then
         limit_wait

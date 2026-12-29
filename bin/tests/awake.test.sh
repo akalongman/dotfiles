@@ -664,6 +664,72 @@ AWAKE_WATCH=0 "$A" --for 1s >/dev/null
 assert_eq "$?" "0" "a bare lock has no levels and starts"
 wait_for 3 no_holds
 
+# Off the charger the ladder's top is balanced, until the charger is back.
+setac() { echo "$1" > "$T/root/sys/class/power_supply/AC/online"; }
+step_count() { grep -cP "\tstep\t$1" "$log"; }
+closed_hold
+setac 0
+assert_ok "the charger going off is a line of the log" wait_for 2 grep -qP '\tcharger\toff\t' "$log"
+assert_ok "off the charger performance steps down to balanced" wait_for 2 grep -qP '\tstep\tbalanced: off the charger' "$log"
+assert_eq "$(cat "$T/profile")" "balanced" "the daemon was asked for balanced"
+sleep 1.5
+assert_eq "$(cat "$T/profile")$(events step)" "balanced1" "and calm does not go above balanced there"
+settemp 81000
+assert_ok "off the charger the warn level still sets power-saver" wait_for 2 grep -qx power-saver "$T/profile"
+settemp 60000
+assert_ok "and calm goes back to balanced" wait_for 3 grep -qP '\tstep\tbalanced: calm' "$log"
+sleep 1.5
+assert_eq "$(cat "$T/profile")$(step_count 'performance')" "balanced0" "and no further"
+setac 1
+assert_ok "the charger coming back is a line of the log" wait_for 2 grep -qP '\tcharger\ton\t' "$log"
+assert_ok "back on the charger calm goes to the top" wait_for 3 grep -qP '\tstep\tperformance: calm' "$log"
+wait_for 2 ladder_is upped 1
+setac 0
+# shellcheck disable=SC2016  # $0 is the inner shell's argument
+assert_ok "the charger going off again sets balanced again" wait_for 2 sh -c '[ "$(grep -cP "\tstep\tbalanced: off the charger" "$0")" -ge 2 ]' "$log"
+sleep 0.3
+assert_eq "$(ladder wait)" "600" "a step down for the charger does not double the wait"
+setlid open
+assert_ok "at the opening the top rung's profile comes back, charger or not" wait_for 2 grep -qx performance "$T/profile"
+"$A" --release all >/dev/null; kill "$p"
+
+mkroot; setprofile performance; setac 0; sleeper_hold; setlid closed
+assert_ok "a lid that closes off the charger sets balanced" wait_for 2 grep -qx balanced "$T/profile"
+assert_eq "$(events charger)" "0" "and a charger that did not change is no line"
+"$A" --release all >/dev/null; kill "$p"
+
+closed_hold balanced
+setac 0; wait_for 2 grep -qP '\tcharger\toff\t' "$log"; sleep 0.8
+assert_eq "$(events step)" "0" "from balanced the charger has nothing to set"
+"$A" --release all >/dev/null; kill "$p"
+
+closed_hold
+rm "$T/root/sys/class/power_supply/AC/online"; sleep 0.8
+assert_eq "$(events step)$(events charger)" "00" "a charger that cannot be read sets nothing and is no line"
+"$A" --release all >/dev/null; kill "$p"
+
+AWAKE_BATTERY_TOP=performance closed_hold
+setac 0
+assert_ok "with the battery top at performance the charger is still a line" wait_for 2 grep -qP '\tcharger\toff\t' "$log"
+sleep 0.8
+assert_eq "$(events step)" "0" "and sets nothing"
+"$A" --release all >/dev/null; kill "$p"
+
+# A second hold with a battery top of its own runs on the ladder's: the two do not pull against each other.
+closed_hold
+AWAKE_BATTERY_TOP=performance "$A" --pid "$p" --for 0 >/dev/null
+id2=$(holds | grep -vx "$id"); wait_for 2 sh -c '[ "$(sed -n "s/^members=//p" "$0" | wc -w)" = 2 ]' "$T/run/awake/ladder"
+setac 0
+assert_ok "with two holds the charger sets balanced" wait_for 2 grep -qx balanced "$T/profile"
+sleep 1.5
+assert_eq "$(cat "$log" "$(logof "$id2")" | grep -cP '\tstep\t(balanced|performance)')" "1" "in one step, which the other hold does not undo"
+"$A" --release all >/dev/null; kill "$p"
+
+mkroot
+assert_fail "a battery top that is no profile of the ladder is refused" env AWAKE_BATTERY_TOP=fast "$A" --for 1s
+assert_contains "$(AWAKE_BATTERY_TOP=power-saver "$A" --for 1s 2>&1)" "AWAKE_BATTERY_TOP" "and the refusal names the setting"
+"$A" --release all >/dev/null 2>&1; wait_for 3 no_holds
+
 # --- the session lock and the screen ---------------------------------------
 
 screen_calls() { grep -E 'set-property|ScreenSaver' "$T/busctl.log"; }
