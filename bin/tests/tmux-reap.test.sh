@@ -121,5 +121,80 @@ assert_eq "$(names)" "busy hold hold_99 lone_1 nest orphan_2 " "member gone unde
 assert_eq "$(tmux list-windows -t =lone_1 -F '#{window_id}' 2>/dev/null | wc -l)" "2" "the last view keeps both windows"
 tmux kill-session -t =lone_1 2>/dev/null
 
+# A pane whose own process is a program is work, child or no child: a
+# window started as a program, and a shell that replaced itself with one.
+# Neither has a child process, which is all the idle rule used to ask.
+pane_comm() { ps -o comm= -p "$(tmux list-panes -t "=$1:" -F '#{pane_pid}')"; }
+pane_kids() { pgrep -P "$(tmux list-panes -t "=$1:" -F '#{pane_pid}')" | wc -l; }
+tmux new-session -d -s prog 'exec sleep 300'
+tmux new-session -d -s execd
+tmux send-keys -t =execd: 'exec sleep 301' Enter
+sleep 1
+assert_eq "$(pane_comm prog) $(pane_kids prog)" "sleep 0" "precondition: the pane's own process is the program, with no child"
+assert_eq "$(pane_comm execd) $(pane_kids execd)" "sleep 0" "precondition: the shell replaced itself with the program, with no child"
+assert_eq "$(TMUX_REAP_GRACE=0 would "$REAPER")" "" "no grace: a pane whose own process is a program is not named"
+TMUX_REAP_GRACE=0 "$REAPER" --apply >/dev/null
+assert_eq "$(names)" "busy execd hold hold_99 nest orphan_2 prog " "a pane whose own process is a program is kept"
+tmux kill-session -t =prog 2>/dev/null
+tmux kill-session -t =execd 2>/dev/null
+
+# A program that starts in an idle shell while the reaper waits on the
+# key's lock: the snapshot said idle, the re-read under the lock sees the
+# child. The lock is held and released as in the case of the last view.
+tmux new-session -d -s late
+sleep 0.5
+exec 8>"$XDG_RUNTIME_DIR/tmux-attach-late.lock"
+flock 8
+TMUX_REAP_GRACE=0 "$REAPER" --apply >/dev/null 8>&- &
+reaper_pid=$!
+sleep 0.5
+assert_ok "precondition: the reaper has read the session as idle and waits on its lock" pgrep -P "$reaper_pid" -x flock
+tmux send-keys -t =late: 'sleep 300' Enter
+sleep 0.5
+assert_eq "$(pane_kids late)" "1" "precondition: the program runs before the lock is released"
+exec 8>&-
+wait "$reaper_pid"
+assert_eq "$(names)" "busy hold hold_99 late nest orphan_2 " "program started under the lock: the session is kept"
+tmux kill-session -t =late 2>/dev/null
+
+# A member of an idle holder's group gets a client while the reaper waits
+# on the key's lock: the holder keeps the windows alive for that terminal,
+# so it stays. The view is as old as the holder, so the grace does not
+# protect the pair.
+tmux new-session -d -s grp
+tmux new-session -d -t =grp -s grp_7
+sleep 0.5
+exec 8>"$XDG_RUNTIME_DIR/tmux-attach-grp.lock"
+flock 8
+TMUX_REAP_GRACE=0 "$REAPER" --apply >/dev/null 8>&- &
+reaper_pid=$!
+sleep 0.5
+assert_ok "precondition: the reaper has read the holder as idle and waits on its lock" pgrep -P "$reaper_pid" -x flock
+# The client must not inherit the lock's descriptor, or the lock would stay
+# busy after the release below and the holder would be kept for that.
+attach 'attach -t =grp_7' 8>&-
+sleep 0.7
+assert_eq "$(attached grp_7)" "1" "precondition: the view has a client before the lock is released"
+exec 8>&-
+wait "$reaper_pid"
+assert_eq "$(names)" "busy grp grp_7 hold hold_99 nest orphan_2 " "client on a group member under the lock: the holder is kept"
+tmux kill-session -t =grp_7 2>/dev/null
+tmux kill-session -t =grp 2>/dev/null
+
+# Two panes in one window are not one idle shell.
+tmux new-session -d -s split
+tmux split-window -d -t =split:
+# A child listing that fails is not "no child": with a pgrep that cannot
+# run, nothing is idle. The control without it names the idle shell.
+tmux new-session -d -s blind
+sleep 0.5
+printf '#!/bin/sh\nexit 3\n' > "$T/bin/pgrep"
+chmod +x "$T/bin/pgrep"
+assert_eq "$(TMUX_REAP_GRACE=0 would "$REAPER")" "" "a failing child listing keeps every session"
+rm -f "$T/bin/pgrep"
+assert_eq "$(TMUX_REAP_GRACE=0 would "$REAPER")" "blind " "control: the idle shell is named, the split window is not"
+tmux kill-session -t =blind 2>/dev/null
+tmux kill-session -t =split 2>/dev/null
+
 "$T/bin/tmux" kill-server 2>/dev/null; wait
 finish
