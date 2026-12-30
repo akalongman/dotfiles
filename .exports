@@ -99,6 +99,12 @@ __append_path() {
 [ -d "$ANDROID_HOME/platform-tools" ] && __append_path "$ANDROID_HOME/platform-tools"
 [ -d "$HOME/.composer/vendor/bin" ] && __append_path "$HOME/.composer/vendor/bin"
 
+# Go: upstream's tarball in /usr/local/go (machine playbook, tag tools).
+# ~/go/bin is where `go install` puts programs; it is added before it
+# exists, so the first installed program is found without a new shell.
+[ -d "/usr/local/go/bin" ] && __append_path "/usr/local/go/bin"
+__append_path "$HOME/go/bin"
+
 # Flutter SDK (extracted to ~/development/flutter; keep it user-writable so
 # `flutter upgrade` works without sudo)
 [ -d "$HOME/development/flutter/bin" ] && __append_path "$HOME/development/flutter/bin"
