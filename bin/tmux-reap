@@ -12,7 +12,8 @@
 #     - not attached to any client
 #     - single window, single pane
 #     - the pane's own process is a shell, judged by its executable file
-#       and not by a name a program can set, and has no child process
+#       (one of five names in /usr/bin or /bin) and not by a name a
+#       program can set, and has no child process
 #       (a pane started as a program, or a shell that replaced itself
 #       with one, is work even without a child)
 #     - no other session in its group has a client attached (a detached
@@ -95,7 +96,13 @@ idle_pane() { # name [pid]: the session has one pane in all, its own process is 
     exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || return 1
     # A shell whose file was replaced by an upgrade is still a shell.
     exe=${exe% (deleted)}
-    case "${exe##*/}" in bash|zsh|sh|fish|dash) ;; *) return 1 ;; esac
+    # One of the system's shells by its full path: a copy elsewhere, or
+    # another program under a shell's name, is not.
+    case "$exe" in
+        /usr/bin/bash|/usr/bin/zsh|/usr/bin/sh|/usr/bin/fish|/usr/bin/dash) ;;
+        /bin/bash|/bin/zsh|/bin/sh|/bin/fish|/bin/dash) ;;
+        *) return 1 ;;
+    esac
     # pgrep exits 1 when nothing matched; any other status is a listing
     # that failed, which is not "no child".
     pgrep -P "$pid" >/dev/null 2>&1; kids=$?

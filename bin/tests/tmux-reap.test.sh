@@ -32,6 +32,8 @@ trap '[ -n "$T" ] && "$T/bin/tmux" kill-server 2>/dev/null' EXIT
 # until the server goes away.
 attach() { script -q -f -c "tmux $1" /dev/null <> "$T/keep" >/dev/null 2>&1 & }
 names() { tmux list-sessions -F '#{session_name}' 2>/dev/null | sort | tr '\n' ' '; }
+# Milliseconds since a value of EPOCHREALTIME.
+ms_since() { local now=$EPOCHREALTIME; echo $(( (${now/[.,]/} - ${1/[.,]/}) / 1000 )); }
 attached() { tmux list-sessions -F '#{session_name} #{session_attached}' | awk -v n="$1" '$1 == n { print $2 }'; }
 would() { "$@" | awk '/would kill/ { print $3 }' | sort | tr '\n' ' '; }
 
@@ -127,14 +129,20 @@ tmux kill-session -t =lone_1 2>/dev/null
 pane_comm() { ps -o comm= -p "$(tmux list-panes -t "=$1:" -F '#{pane_pid}')"; }
 pane_kids() { pgrep -P "$(tmux list-panes -t "=$1:" -F '#{pane_pid}')" | wc -l; }
 tmux new-session -d -s prog 'exec sleep 300'
+# A shell's file under another path is not one of the system's shells: a
+# copy named bash, here waiting at its own prompt with no child.
+cp /usr/bin/dash "$T/bash"
+tmux new-session -d -s copy "exec $T/bash"
 tmux new-session -d -s execd
 tmux send-keys -t =execd: 'exec sleep 301' Enter
 sleep 1
 assert_eq "$(pane_comm prog) $(pane_kids prog)" "sleep 0" "precondition: the pane's own process is the program, with no child"
 assert_eq "$(pane_comm execd) $(pane_kids execd)" "sleep 0" "precondition: the shell replaced itself with the program, with no child"
-assert_eq "$(TMUX_REAP_GRACE=0 would "$REAPER")" "" "no grace: a pane whose own process is a program is not named"
+assert_eq "$(readlink "/proc/$(tmux list-panes -t =copy: -F '#{pane_pid}')/exe") $(pane_kids copy)" "$T/bash 0" "precondition: the pane's own process is the copy named bash, with no child"
+assert_eq "$(TMUX_REAP_GRACE=0 would "$REAPER")" "" "no grace: a pane whose own process is a program, or a shell from another directory, is not named"
 TMUX_REAP_GRACE=0 "$REAPER" --apply >/dev/null
-assert_eq "$(names)" "busy execd hold hold_99 nest orphan_2 prog " "a pane whose own process is a program is kept"
+assert_eq "$(names)" "busy copy execd hold hold_99 nest orphan_2 prog " "a pane whose own process is a program, or a shell from another directory, is kept"
+tmux kill-session -t =copy 2>/dev/null
 tmux kill-session -t =prog 2>/dev/null
 tmux kill-session -t =execd 2>/dev/null
 
@@ -145,6 +153,7 @@ tmux new-session -d -s late
 sleep 0.5
 exec 8>"$XDG_RUNTIME_DIR/tmux-attach-late.lock"
 flock 8
+started=$EPOCHREALTIME
 TMUX_REAP_GRACE=0 "$REAPER" --apply >/dev/null 8>&- &
 reaper_pid=$!
 sleep 0.5
@@ -153,6 +162,7 @@ tmux send-keys -t =late: 'sleep 300' Enter
 sleep 0.5
 assert_eq "$(pane_kids late)" "1" "precondition: the program runs before the lock is released"
 exec 8>&-
+assert_ok "precondition: the lock was released well inside the reaper's two seconds, so a busy lock did not keep the session" test "$(ms_since "$started")" -lt 1700
 wait "$reaper_pid"
 assert_eq "$(names)" "busy hold hold_99 late nest orphan_2 " "program started under the lock: the session is kept"
 tmux kill-session -t =late 2>/dev/null
@@ -166,6 +176,7 @@ tmux new-session -d -t =grp -s grp_7
 sleep 0.5
 exec 8>"$XDG_RUNTIME_DIR/tmux-attach-grp.lock"
 flock 8
+started=$EPOCHREALTIME
 TMUX_REAP_GRACE=0 "$REAPER" --apply >/dev/null 8>&- &
 reaper_pid=$!
 sleep 0.5
@@ -176,6 +187,7 @@ attach 'attach -t =grp_7' 8>&-
 sleep 0.7
 assert_eq "$(attached grp_7)" "1" "precondition: the view has a client before the lock is released"
 exec 8>&-
+assert_ok "precondition: the lock was released well inside the reaper's two seconds, so a busy lock did not keep the holder" test "$(ms_since "$started")" -lt 1700
 wait "$reaper_pid"
 assert_eq "$(names)" "busy grp grp_7 hold hold_99 nest orphan_2 " "client on a group member under the lock: the holder is kept"
 tmux kill-session -t =grp_7 2>/dev/null
