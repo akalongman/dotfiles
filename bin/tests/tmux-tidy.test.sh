@@ -2,6 +2,7 @@
 # The dry run of tmux-tidy: a project with one window per state, each state
 # checked by a reading of its own, and what the dry run says about each. Then
 # a small project of idle windows for what concerns a project as a whole.
+# Last the closing form, on projects of five idle windows each.
 # TMUX_TIDY_UNDER_TEST names another copy of the script (a mutated one).
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,10 +13,12 @@ TIDY="${TMUX_TIDY_UNDER_TEST:-$HERE/../tmux-tidy}"
 # Every tmux call, the script's own included, goes to a private server: a
 # shim first on PATH pins the socket and skips ~/.tmux.conf. For the cases
 # about a tmux that fails it can also answer and then fail (SHIM_FAIL names
-# the command), never answer (SHIM_HANG), or let a session join the group
+# the command), never answer (SHIM_HANG), let a session join the group
 # right after a listing of the sessions (SHIM_JOIN, and SHIM_NAME for its
-# name). It notes a call that was handed descriptor 9, the one the key's lock
-# is held on.
+# name), or rename the session acme after the command (SHIM_RENAME). For the
+# kill it can keep the answer about one window to itself (SHIM_SWALLOW, its
+# id), or say CLOSED and close nothing (SHIM_LIE). It notes a call that was
+# handed descriptor 9, the one the key's lock is held on.
 # Guard mktemp: with an empty $T the shim never exists, PATH gains /bin and
 # every tmux call (the kill-server included) would reach the live server.
 if ! T="$(mktemp -d)" || [ -z "$T" ] || [ ! -d "$T" ]; then
@@ -32,12 +35,16 @@ case " \$* " in
     *" \${SHIM_FAIL:-no command} "*) real "\$@"; exit 1 ;;
     *" \${SHIM_HANG:-no command} "*) exec sleep 30 ;;
     *" \${SHIM_JOIN:-no command} "*) real "\$@" && real new-session -d -t =acme -s "\${SHIM_NAME:-other}"; exit ;;
+    *" \${SHIM_RENAME:-no command} "*) real "\$@" && real rename-session -t =acme other; exit ;;
+    *" if-shell "*":\${SHIM_SWALLOW:-no window} "*) real "\$@" > /dev/null; exit ;;
+    *" \${SHIM_LIE:-no command} "*) echo CLOSED; exit ;;
 esac
 exec /usr/bin/tmux -f /dev/null -S "$T/sock" "\$@"
 EOF
 chmod +x "$T/bin/tmux"
 export PATH="$T/bin:$PATH" SHELL=/bin/sh XDG_RUNTIME_DIR="$T" LC_ALL=C.UTF-8 TMUX_TIDY_QUIET=2
-unset TMUX TMUX_PANE TMUX_TIDY_MARK TMUX_TIDY_TEST_HOOK SHIM_FAIL SHIM_HANG SHIM_JOIN SHIM_NAME
+unset TMUX TMUX_PANE TMUX_TIDY_MARK TMUX_TIDY_MAX TMUX_TIDY_TEST_HOOK
+unset SHIM_FAIL SHIM_HANG SHIM_JOIN SHIM_NAME SHIM_RENAME SHIM_SWALLOW SHIM_LIE
 if [ ! -x "$T/bin/tmux" ] || [ "$(command -v tmux)" != "$T/bin/tmux" ]; then
     echo "tmux-tidy.test.sh: the tmux shim is not in place; refusing to run against the live tmux server" >&2
     exit 1
@@ -59,9 +66,12 @@ within() { # command: true once it is, or false after five seconds
     return 1
 }
 # A process is named by its id and its start time, so that a later process
-# with the same id is not taken for it.
+# with the same id is not taken for it. One that was gone before its start
+# time was read has none: it names no process, so it is neither one that was
+# seen to end nor one to stop.
 identity() { echo "$1:$(stat_field "$1" 22)"; }
-ended() { [ "$(stat_field "${1%:*}" 22)" != "${1#*:}" ]; }
+ended() { [ -n "${1#*:}" ] && [ "$(stat_field "${1%:*}" 22)" != "${1#*:}" ]; }
+stop() { [ -n "${1#*:}" ] && [ "$(stat_field "${1%:*}" 22)" = "${1#*:}" ] && kill "${1%:*}"; }
 
 # The server's end ends its panes and its clients. A client that outlives it
 # is stopped by the id noted when it was started; nothing else is stopped.
@@ -72,7 +82,7 @@ teardown() {
     local client
     [ -n "$T" ] || return 0
     "$T/bin/tmux" kill-server 2>/dev/null
-    for client in "${CLIENTS[@]}"; do within ended "$client" || kill "${client%:*}"; done
+    for client in "${CLIENTS[@]}"; do within ended "$client" || stop "$client"; done
     CLIENTS=()
 }
 trap teardown EXIT
@@ -115,8 +125,8 @@ known() { # case window: note the window and the process of its pane
     STARTED+=("$(identity "${PID[$1]}")")
 }
 open_window() { known "$1" "$(tmux new-window -d -t '=acme:' -P -F '#{window_id}' "${IDLE[@]}")"; }
-open_client() { # session
-    TERM=xterm-256color script -q -f -c "tmux attach-session -t '=$1'" /dev/null <> "$T/keep" >/dev/null 2>&1 &
+open_client() { # session [file]: what the client draws goes into the file
+    TERM=xterm-256color script -q -f -c "tmux attach-session -t '=$1'" "${2:-/dev/null}" <> "$T/keep" >/dev/null 2>&1 &
     CLIENTS+=("$(identity "$!")")
     STARTED+=("${CLIENTS[-1]}")
 }
@@ -158,6 +168,14 @@ for c in "${CASES[@]:1}"; do open_window "$c"; done
 SID=$(tmux display-message -p -t '=acme:' '#{session_id}')
 
 assert_ok "precondition: a pane is alone in a control group of its own" within alone idle
+unnamed() { # what an identity without a start time is taken for, of a process that lives and of one that does not
+    local one
+    for one in "$BASHPID:" 99999999:; do
+        ! ended "$one" || printf '%s has ended ' "$one"
+        ! stop "$one" || printf '%s was stopped ' "$one"
+    done
+}
+assert_eq "$(unnamed)" "" "precondition: an identity without a start time is neither ended nor to be stopped"
 assert_eq "$(orphans)" "" "precondition: nothing on this machine holds /dev/tty without a controlling terminal"
 
 build() { # case
@@ -239,7 +257,17 @@ within built fresh && BUILT[fresh]=1
 assert_eq "$(young)" "${W[fresh]}" "precondition: every window but one has been quiet for two seconds"
 
 # --- one dry run for all of them
-run() { out=$("$@" 2>"$T/err"); status=$?; } # command: leaves out, status and $T/err
+# run command: leaves out, status, $T/err and in ms how long it took. The
+# output goes through a file: a function substitution hands its shell's
+# standard output on to every command in it, so with a pipe a process that
+# the command leaves behind would be waited for as well.
+run() {
+    local began=$EPOCHREALTIME now
+    "$@" >"$T/out" 2>"$T/err"; status=$?
+    now=$EPOCHREALTIME
+    out=$(cat "$T/out")
+    ms=$(( (${now/[.,]/} - ${began/[.,]/}) / 1000 ))
+}
 # The status, the output, and the number of lines on standard error.
 outcome() { echo "$status [$out] $(wc -l < "$T/err")"; }
 numbers() { sed -E 's/  (close|keep  .*)$//' <<< "$out"; }
@@ -253,10 +281,7 @@ says() {
     done <<< "$out"
     echo "no line for it"
 }
-began=$EPOCHREALTIME
 run "$TIDY" acme
-now=$EPOCHREALTIME
-ms=$(( (${now/[.,]/} - ${began/[.,]/}) / 1000 ))
 assert_eq "$status $(cat "$T/err")" "0 " "the dry run ends with 0 and without a word on standard error (it took $ms ms)"
 assert_eq "$(numbers)" "$(listed acme)" "one line per window, in the order of the window numbers"
 
@@ -388,8 +413,9 @@ cat > "$T/stand-in/tmux-tidy-look" <<EOF
 echo \$\$ > "$T/stand-in/pid"
 [ ! -e /proc/\$\$/fd/9 ] || echo look >> "$T/inherited"
 [ "\$LOOK" != hangs ] || exec sleep 30
+[ "\$LOOK" != slow ] || sleep 1
 "$HERE/../tmux-tidy-look" | case "\$LOOK" in
-    passes_on|fails) cat ;;
+    passes_on|fails|slow) cat ;;
     skips) tail -n +2 ;;
     other_start) awk '{ \$2 = 1; print }' ;;
     not_known) awk '{ \$2 = \$3 = "-"; print }' ;;
@@ -496,9 +522,409 @@ assert_eq "$own" "$T/a) b (c (deleted)"$'\n[]' "same process: a shell whose file
 # shellcheck disable=SC2016  # expanded by the bash that is started
 assert_eq "$(env -u TMUX_TIDY_QUIET bash -c 'source "$1"; echo "$TIDY_QUIET"' - "$TIDY")" "6" "quiet is six seconds unless a test says otherwise"
 
+# --- the closing form, on a server of its own. A project has five idle
+# windows, a holder and a view of it, both on the first window. acme is for
+# the runs that close nothing; every run that closes has a project of its own.
+teardown
+export TMUX_TIDY_QUIET=2
+CLOSING=(five keys client session rename split mode state respawn link move kill
+    lost max foreign pane leave slow late sessions)
+note_panes() { # session
+    local pid
+    while IFS= read -r pid; do STARTED+=("$(identity "$pid")"); done < <(tmux list-panes -s -t "=$1" -F '#{pane_pid}' 2>/dev/null)
+}
+project() { # key
+    local i
+    tmux new-session -d -s "$1" -x 80 -y 24 "${IDLE[@]}"
+    tmux new-session -d -t "=$1" -s "${1}_1"
+    for i in 2 3 4 5; do tmux new-window -d -t "=$1:" "${IDLE[@]}"; done
+}
+declare -A SHOWN
+show_one() { # key view [file]: a sixth window, shown by a client on the view
+    SHOWN[$1]=$(tmux new-window -d -t "=$1:" -P -F '#{window_id}' "${IDLE[@]}")
+    tmux select-window -t "=$2:${SHOWN[$1]}"
+    open_client "$2" "${3:-}"
+}
+tmux new-session -d -s bravo -x 80 -y 24 "${IDLE[@]}"
+# With this setting every later number is another one after the first kill.
+tmux set-option -g renumber-windows on
+project acme
+show_one acme acme_1 "$T/drawn"
+for c in "${CLOSING[@]}"; do project "acme-$c"; done
+show_one acme-client acme-client_1
+show_one acme-leave acme-leave_1
+# The holder was on the second window before it came to the first, so it goes
+# back there when the first is closed.
+tmux select-window -t "=acme-sessions:1" \; select-window -t "=acme-sessions:0" \; select-window -t "=acme-sessions_1:1"
+tmux new-session -d -t =acme-sessions -s acme-sessions_2
+show_one acme-sessions acme-sessions_2
+for s in bravo acme "${CLOSING[@]/#/acme-}"; do note_panes "$s"; done
+clients_there() { [ "$(tmux list-clients | wc -l)" = 4 ]; }
+settled() { [ "$(tmux list-panes -a -F '#{cursor_x} #{pane_current_command}' | sort -u)" = "2 bash" ]; }
+quiet() { [ "$(tmux list-windows -a -F '#{window_activity}' | sort -n | tail -n 1)" -le $((EPOCHSECONDS - 2)) ]; }
+assert_ok "precondition: four clients are attached" within clients_there
+assert_ok "precondition: every window shows a prompt" within settled
+assert_ok "precondition: every window has been quiet for two seconds" within quiet
+gen=$(tmux display-message -p '#{start_time}-#{pid}')
+foreign=$(tmux list-windows -t =bravo -F '#{window_id}:#{window_index}:#{pane_id}:#{pane_pid}')
+
+# The windows are handled by their numbers, the first one last, since the
+# sessions are on it. So the second one handled is the third by number.
+take() { # key: a project for the runs that follow, its windows as the question would name them
+    local number wid pane pid reasons lines
+    key=$1 ids=() tuples=() client=(- - -)
+    sid=$(tmux display-message -p -t "=$1:" '#{session_id}')
+    lines=${ tidy_candidates "$1" -; }
+    while IFS=' ' read -r number wid pane pid _ reasons; do
+        [ "$reasons" != - ] || { ids+=("$wid"); tuples+=("$wid:$number:$pane:$pid"); }
+    done <<< "$lines"
+    second=${ids[2]:-none}
+    assert_eq "${#ids[@]}" "5" "precondition: $1 has five windows to close"
+}
+press_from() { # session: the runs that follow name the client that is on it
+    IFS=' ' read -r -a client < <(tmux list-clients -t "=$1" -F '#{client_name} #{client_pid} #{client_created}')
+    assert_eq "${#client[@]} $(on "$1")" "3 1  ${SHOWN[$key]}" "precondition: a client on $1 shows a window that is not among the five"
+}
+# What the server noted as put on that client's status line, the newest first.
+messages() { tmux show-messages -t "${client[0]}" 2>/dev/null | sed -n "s|^.* ${client[0]} message: ||p"; }
+close() { # [--key] tuple...: one run on that project, and whether its lock is free right after it
+    local key_form=() before
+    [ "${1:-}" != --key ] || { key_form=(--key); shift; }
+    before=$(messages | wc -l)
+    rm -f "$T/hooked" "$T/changed" "$T/marker"
+    run "$TIDY" --close "${key_form[@]}" "$gen" "${client[@]}" "$sid" "$@"
+    if flock -n "$T/tmux-attach-$key.lock" true; then lock=free; else lock=busy; fi
+    told=$(messages | head -n "-$before")
+}
+alive() { # which of the five windows are still on the server, each after a space
+    local wid all
+    all=$(tmux list-windows -a -F '#{window_id}')
+    for wid in "${ids[@]}"; do ! grep -q -x -- "$wid" <<< "$all" || printf ' %s' "$wid"; done
+}
+# The status, the output, the text on standard error, the lock, and what is left.
+said() { echo "$status [$out] [$(cat "$T/err")] $lock$(alive)"; }
+windows() { tmux list-windows -t "=$1" -F '#{window_id}' 2>/dev/null; } # session
+
+# The command of the tests' named points. It notes each point it is called at
+# and, at HOOK_AT, makes one change (HOOK_DO) and notes that it is there. KEY
+# is the project's, CLIENT the pressing client's name.
+cat > "$T/hook" <<'EOF'
+#!/usr/bin/env bash
+T=${0%/*} w=$2
+echo "$1 $w" >> "$T/hooked"
+[ ! -e /proc/$$/fd/9 ] || echo "hook $1" >> "$T/inherited"
+[ "$1 $w" = "$HOOK_AT" ] || exit 0
+fact() { tmux display-message -p -t "$w" "$1"; }
+in_session() { tmux list-windows -t "=$1" -F '#{window_id}' | grep -c -x -- "$w"; }
+pid=$(fact '#{pane_pid}')
+case $HOOK_DO in
+    keys) tmux send-keys -t "$w" -l "> '$T/marker'"; tmux send-keys -t "$w" Enter ;;
+    client|session) tmux select-window -t "=${KEY}_1:$w" ;;
+    rename) tmux rename-window -t "$w" logs ;;
+    split) tmux split-window -t "$w" sleep 600 ;;
+    mode) tmux copy-mode -t "$w" ;;
+    state) tmux set-option -p -t "$w" @claude_state working ;;
+    respawn) tmux respawn-pane -k -t "$w" ;;
+    link) tmux link-window -d -s "=$KEY:$w" -t '=bravo:' ;;
+    move) tmux move-window -d -s "=$KEY:$w" -t '=bravo:' ;;
+    kill) tmux kill-window -t "=$KEY:$w" ;;
+    leave) tmux detach-client -t "$CLIENT" ;;
+    sleeper) sleep 30 </dev/null >/dev/null 2>&1 & read -r -a stat < "/proc/$!/stat"; echo "$!:${stat[21]}" > "$T/sleeper" ;;
+esac
+there() {
+    case $HOOK_DO in
+        keys) [ -e "$T/marker" ] ;;
+        client) [ "$(tmux list-clients -t "=${KEY}_1" -F '#{window_id}')" = "$w" ] ;;
+        session) [ "$(fact '#{window_active_sessions} #{window_active_clients}')" = "1 0" ] ;;
+        rename) [ "$(fact '#{window_name}')" = logs ] ;;
+        split) [ "$(fact '#{window_panes}')" = 2 ] ;;
+        mode) [ "$(fact '#{pane_mode}')" = copy-mode ] ;;
+        state) [ "$(fact '#{@claude_state}')" = working ] ;;
+        respawn) [ "$(fact '#{pane_pid}')" != "$pid" ] ;;
+        link) [ "$(in_session "$KEY") $(in_session bravo)" = "1 1" ] ;;
+        move) [ "$(in_session "$KEY") $(in_session bravo)" = "0 1" ] ;;
+        kill) ! tmux list-windows -a -F '#{window_id}' | grep -q -x -- "$w" ;;
+        leave) ! tmux list-clients -F '#{client_name}' | grep -q -x -- "$CLIENT" ;;
+    esac
+}
+for ((i = 0; i < 40; i++)); do
+    if there; then : > "$T/changed"; break; fi
+    sleep 0.05
+done
+# Long enough that less than half a second of the three is left after it.
+[ "$HOOK_DO" != late ] || sleep 2.3
+EOF
+chmod +x "$T/hook"
+hooked() { # change point tuple...: one run in which the hook does that to the second window handled
+    HOOK_DO=$1 HOOK_AT="$2 $second" KEY=$key CLIENT=${client[0]} TMUX_TIDY_TEST_HOOK="$T/hook" close "${@:3}"
+    [ -e "$T/changed" ] || out="the change was not there: $out"
+    note_panes "$key"
+}
+
+# The stand-in for the search for a running restore: it says what PGREP is.
+mkdir "$T/no-pgrep"
+cat > "$T/no-pgrep/pgrep" <<'EOF'
+#!/bin/sh
+echo "$*" >> "${0%/*}/asked"
+exit "$PGREP"
+EOF
+chmod +x "$T/no-pgrep/pgrep"
+# close_beside status home [--key] tuple...: a run in which that search ends
+# with the status, from another home, so that no file of the real one counts.
+close_beside() {
+    rm -f "$T/no-pgrep/asked"
+    PGREP=$1 HOME=$2 PATH="$T/no-pgrep:$PATH:$HERE/.." close "${@:3}"
+}
+mkdir "$T/home" "$T/home_without_restore"
+: > "$T/home_without_restore/tmux_no_auto_restore"
+rm -f "$T/inherited"
+
+# --- the closing form: what closes nothing. All five windows are named each
+# time, and what is left are all five.
+take acme
+all=${ids[*]}
+exec 8>"$T/tmux-attach-acme.lock"
+flock -n 8
+close "${tuples[@]}"
+exec 8>&-
+assert_eq "$(said)" "3 [] [tmux-tidy: the lock is busy, nothing closed] busy $all" "close: the lock is held by someone else"
+assert_ok "close: a busy lock is waited for (it took $ms ms)" test "$ms" -ge 1900
+XDG_RUNTIME_DIR="$T/nosuch" close "${tuples[@]}"
+assert_eq "$(said)" "3 [] [tmux-tidy: the lock cannot be opened, nothing closed] free $all" "close: the lock cannot be opened"
+gen=1-1 close "${tuples[@]}"
+assert_eq "$(said)" "2 [] [tmux-tidy: this is another tmux server, nothing closed] free $all" "close: another server than the one that asked"
+sid=\$99999 close "${tuples[@]}"
+assert_eq "$(said)" "2 [] [tmux-tidy: there is no session \$99999, nothing closed] free $all" "close: no such session"
+IFS=: read -r wid number pane pid <<< "${tuples[3]}"
+renumbered=("${tuples[@]:0:3}" "$wid:$((number + 1)):$pane:$pid" "${tuples[4]}")
+close "${renumbered[@]}"
+assert_eq "$(said)" "0 [the windows changed, press the key again] [] free $all" "close: a window has another number than in the question"
+SHIM_RENAME=show-option close "${tuples[@]}"
+assert_eq "$(tmux display-message -p -t "$sid:" '#{session_name}')" "other" "precondition: the session was renamed after its lock was chosen"
+tmux rename-session -t =other acme
+assert_eq "$(said)" "3 [] [tmux-tidy: the session belongs to another project now, nothing closed] free $all" "close: the session belongs to another project by the time the lock is held"
+
+press_from acme_1
+there=("${client[@]}")
+close_as() { # client pid created: a run for that client, with a window that is nowhere
+    client=("$@")
+    close "${tuples[@]}" @99999:9:%99999:1
+    client=("${there[@]}")
+}
+nobody="0 [closed 0, kept 5, gone 1] [] free $all"
+close_as /dev/pts/nosuch "${client[@]:1}"
+assert_eq "$(said)" "$nobody" "close: a client that is not there, and a window that is nowhere"
+close_as "${client[0]}" 1 "${client[2]}"
+assert_eq "$(said)" "$nobody" "close: the client's name belongs to another process"
+close_as "${client[@]:0:2}" 1
+assert_eq "$(said)" "$nobody" "close: the client was made at another time"
+
+for command in display-message list-clients list-sessions list-windows; do
+    SHIM_FAIL=$command close "${tuples[@]}"
+    assert_eq "$(said)" "4 [] [tmux-tidy: tmux or the processes could not be read, nothing closed] free $all" "close: tmux fails at $command"
+done
+LOOK=fails PATH="$T/stand-in:$PATH" close "${tuples[@]}"
+assert_eq "$(said)" "4 [] [tmux-tidy: tmux or the processes could not be read, nothing closed] free $all" "close: the look fails"
+SHIM_LIE=if-shell close "${tuples[@]}"
+assert_eq "$(said)" "0 [closed 0, kept 5] [] free $all" "close: a window tmux calls closed is still there"
+SHIM_LIE=if-shell SHIM_FAIL='list-windows -a' close "${tuples[@]}" @99999:9:%99999:1
+assert_eq "$(said)" "0 [closed 5, kept 1] [] free $all" "close: without the listing at the end the answers alone decide"
+SHIM_HANG=if-shell close "${tuples[@]}"
+assert_eq "$(said)" "0 [closed 0, kept 3, not known 2] [] free $all" "close: no kill is answered, and the time is over with windows left"
+assert_ok "close: no kill is answered, and it ends all the same (it took $ms ms)" test "$ms" -lt 3500
+
+# A restore of the session plugin, asked for as tmux-attach does.
+tmux set-option -g @continuum-restore on
+for answer in 0 3; do
+    close_beside "$answer" "$T/home" "${tuples[@]}"
+    assert_eq "$(said)" "3 [] [tmux-tidy: a restore is running or cannot be ruled out, nothing closed] free $all" \
+        "close: the search for a restore ends with $answer"
+done
+
+wrong_close() { # prints what did not end as a usage error; each argument in turn is a bad one
+    local good=("$gen" "${client[@]}" "$sid" "${tuples[@]}") i bad args
+    while IFS='|' read -r i bad; do
+        args=("${good[@]}")
+        args[i]=$bad
+        run "$TIDY" --close "${args[@]}"
+        [ "$(outcome)" = "2 [] 1" ] || printf '%s|%s: %s ' "$i" "$bad" "$(outcome)"
+    done <<EOF
+0|
+0|1
+0|1-2-3
+1|
+1|-
+1|-x
+1|two words
+2|-
+2|x
+3|-
+3|
+4|
+4|acme
+4|=acme
+5|
+5|${ids[0]}
+5|${tuples[0]#@}
+5|${ids[0]}:x:%1:1
+5|${ids[0]}:0:1:1
+5|${ids[0]}:0:%1:
+5|${tuples[0]}:1
+9|${tuples[0]}
+9|${ids[0]}:9:%9:9
+EOF
+    run "$TIDY" --close "${good[@]:0:5}"
+    [ "$(outcome)" = "2 [] 1" ] || printf 'no window: %s ' "$(outcome)"
+    run "$TIDY" --close
+    [ "$(outcome)" = "2 [] 1" ] || printf 'nothing at all: %s ' "$(outcome)"
+}
+assert_eq "$(wrong_close)$(alive)" " $all" "close: a bad argument, the same window twice, no window: status 2 and one line"
+
+# From the key: nothing printed, status 0, and the text on the client.
+close --key "${tuples[@]}" "${tuples[0]}"
+assert_eq "$(said) $told" "0 [] [] free $all tmux-tidy: bad arguments for --close, nothing closed" "close --key: a bad argument"
+gen=1-1 close --key "${tuples[@]}"
+assert_eq "$(said) $told" "0 [] [] free $all tmux-tidy: this is another tmux server, nothing closed" "close --key: another server"
+close --key "${renumbered[@]}"
+assert_eq "$(said) $told" "0 [] [] free $all tmux-tidy: the windows changed, press the key again" "close --key: another number"
+close_beside 3 "$T/home" --key "${tuples[@]}"
+assert_eq "$(said) $told" "0 [] [] free $all tmux-tidy: a restore is running or cannot be ruled out, nothing closed" "close --key: a restore"
+client[0]=/dev/pts/nosuch
+close --key "${tuples[@]}"
+assert_eq "$(said)" "0 [] [] free $all" "close --key: a client that is not there"
+client=(- - -)
+close --key "${tuples[@]}"
+assert_eq "$(said)" "0 [] [] free $all" "close --key: without a client"
+client=("${there[@]}")
+run "$TIDY" --close --key
+assert_eq "$(outcome)" "0 [] 0" "close --key: without anything else"
+# tmux reads #{ and % in a message, and #[ once more when it draws it.
+# shellcheck disable=SC2016  # expanded by tmux, if it were
+tidy_tell "${client[@]}" 'at 100% %H #{pid} #[fg=red]#'
+drawn() { grep -a -q -F 'at 100% %H #{pid} #[fg=red]#' "$T/drawn"; }
+assert_ok "a message is shown as it is" within drawn
+
+# --- the closing form: what it closes. The first run is the plain one, with
+# the search for a restore asked and answered with none.
+take acme-five
+assert_eq "$(on acme-five)|$(on acme-five_1)" "0  ${ids[0]}|0  ${ids[0]}" "precondition: the holder and its view are on a window of the list"
+close_beside 1 "$T/home" "${tuples[@]}"
+assert_eq "$(said)" "0 [closed 5, kept 0] [] free" "five idle windows are closed (it took $ms ms)"
+assert_eq "$(windows acme-five)" "" "and are gone from the holder"
+assert_file "$T/no-pgrep/asked" "with the restore switched on it is searched for"
+take acme-max
+TMUX_TIDY_MAX=3 close_beside 3 "$T/home_without_restore" "${tuples[@]}"
+assert_eq "$(said)" "0 [closed 3, kept 2 (3 of 5)] [] free ${ids[0]} ${ids[4]}" "at most three in one run: the first three in the order of closing"
+assert_nofile "$T/no-pgrep/asked" "with the file that switches the restore off it is not searched for"
+tmux set-option -gu @continuum-restore
+
+# One change to the second window handled, between its look and its kill.
+after_look() { # change text message ["and is gone"]
+    local left
+    take "acme-$1"
+    left=" $second"
+    [ -z "${4:-}" ] || left=""
+    [ "$1" != client ] || press_from acme-client_1
+    hooked "$1" looked "${tuples[@]}"
+    assert_eq "$(said)" "0 [$2] [] free$left" "after the look: $3"
+}
+after_look keys    "closed 4, kept 1"         "a line is typed and has run"
+after_look client  "closed 4, kept 1"         "a client is switched to the window"
+after_look session "closed 4, kept 1"         "a session without a client selects it"
+after_look rename  "closed 4, kept 1"         "it is named by hand"
+after_look split   "closed 4, kept 1"         "it is split"
+after_look mode    "closed 4, kept 1"         "it is in copy mode"
+after_look state   "closed 4, kept 1"         "an agent's state is set"
+after_look respawn "closed 4, kept 1"         "its pane has a new shell"
+after_look link    "closed 4, kept 1"         "it is linked into another project"
+after_look move    "closed 4, kept 0, gone 1" "it is moved to another project"
+assert_eq "$(windows bravo | grep -c -x -- "$second")" "1" "after the look: the window that was moved lives in the other project"
+after_look kill    "closed 4, kept 0, gone 1" "someone else closes it" "and is gone"
+
+# The answer about one window is lost. The points show the order as well: by
+# number, and the window the sessions are on last.
+take acme-lost
+SHIM_SWALLOW=$second hooked note sent "${tuples[@]}"
+assert_eq "$(said)" "0 [closed 4, kept 0, not known 1] [] free" "a kill whose answer is lost"
+assert_eq "$(grep -v '^scan ' "$T/hooked" | tr '\n' ' ')" \
+    "$(for i in 1 2 3 4 0; do printf 'looked %s sent %s ' "${ids[i]}" "${ids[i]}"; done)" "the order of closing, and the points of the tests"
+
+# What the hook leaves running must not hold the lock.
+take acme-foreign
+hooked sleeper looked "${tuples[@]}" "$foreign"
+sleeper=$(cat "$T/sleeper")
+STARTED+=("$sleeper")
+assert_fail "precondition: what the hook started lives on" ended "$sleeper"
+assert_eq "$(said)" "0 [closed 5, kept 1] [] free" "a window of another project among them, and a hook that leaves a process behind"
+assert_eq "$(windows bravo | grep -c -x -- "${foreign%%:*}")" "1" "the window of the other project is still there"
+stop "$sleeper"
+
+# Between the question and the run: another pane, another process, and a
+# program started in the background of a third window.
+take acme-pane
+IFS=: read -r wid number pane pid <<< "${tuples[1]}"
+tuples[1]=$wid:$number:%99999:$pid
+IFS=: read -r wid number pane pid <<< "${tuples[2]}"
+tuples[2]=$wid:$number:$pane:1
+W[later]=${ids[3]} PID[later]=${tuples[3]##*:}
+enter later 'sleep 600 &'
+has_kid() { [ -n "$(kid later)" ] && at_prompt later; }
+assert_ok "precondition: a program runs in the background of one window" within has_kid
+STARTED+=("$(identity "$(kid later)")")
+close "${tuples[@]}"
+assert_eq "$(said)" "0 [closed 2, kept 3] [] free ${ids[1]} ${ids[2]} ${ids[3]}" "since the question: another pane, another process, a program started"
+
+take acme-leave
+press_from acme-leave_1
+hooked leave looked "${tuples[@]}"
+assert_eq "$(said)" "0 [closed 1, kept 4] [] free ${ids[0]} ${ids[2]} ${ids[3]} ${ids[4]}" "the client goes away before the second kill"
+
+take acme-slow
+LOOK=slow PATH="$T/stand-in:$PATH" close "${tuples[@]}"
+kept=$(alive | wc -w)
+assert_eq "$(outcome) $lock" "0 [closed $((5 - kept)), kept $kept] 0 free" "a look that takes a second: what was not reached is kept"
+assert_ok "a look that takes a second: at least one window is kept" test "$kept" -ge 1
+assert_ok "a look that takes a second: over in three seconds (it took $ms ms)" test "$ms" -lt 3500
+
+take acme-late
+hooked late looked "${tuples[@]}"
+assert_eq "$(said)" "0 [closed 1, kept 4] [] free ${ids[0]} ${ids[2]} ${ids[3]} ${ids[4]}" "no kill is sent in the last half second"
+
+# Two sessions without a client on two windows of the list: the one on the
+# first is moved to the second, which is then no longer quiet.
+take acme-sessions
+press_from acme-sessions_2
+assert_eq "$(on acme-sessions)|$(on acme-sessions_1)" "0  ${ids[0]}|0  ${ids[1]}" "precondition: two sessions without a client are on two windows of the list"
+close --key "${tuples[@]}"
+assert_eq "$(said) $told" "0 [] [] free ${ids[1]} closed 4, kept 1" "close --key: two sessions on two of the windows, and the report on the client"
+assert_eq "$(tmux list-clients -t =acme-sessions_2 -F '#{window_id}')" "${SHOWN[acme-sessions]}" "the window the client shows is still the one it showed"
+assert_nofile "$T/inherited" "descriptor 9: neither tmux nor the look nor a hook inherits it"
+
+# --- the closing form's limits, directly
+granted() ( # hundredths of a second that are left, seconds asked for: the status and the limit
+    now=${ tidy_uptime; }
+    TIDY_DEADLINE=$((now + $1))
+    limit=${ tidy_limit "$2"; }
+    echo "$? $limit"
+)
+assert_eq "$(tidy_limit 2)" "2.00" "limits: outside the closing form a command has its own"
+assert_eq "$(granted 500 2)" "0 2.00" "limits: more is left than the command may take"
+assert_ok "limits: less is left than the command may take ($(granted 30 2))" grep -q -x '0 0\.[23][0-9]' <<< "$(granted 30 2)"
+assert_eq "$(granted 0 2)" "124 " "limits: nothing is left"
+nothing_left_for() ( # what the commands say when they may not even start
+    # shellcheck disable=SC2034  # read by the functions of the script
+    TIDY_DEADLINE=1
+    tidy_tmux list-sessions; echo "$?"
+    tidy_look '@1 1 /dev/pts/0'; echo "$?"
+    tidy_same_process $$ - -
+)
+assert_eq "$(nothing_left_for)" $'124\n124\n5.unread' "limits: with nothing left no command is started"
+
 teardown
 run "$TIDY" acme
 assert_eq "$(outcome)" "4 [] 1" "the server is gone"
+close "${tuples[@]}"
+assert_eq "$(outcome) $lock" "4 [] 1 free" "the server is gone: the closing form"
 left() { # the processes of the test that are still there
     local one
     for one in "${STARTED[@]}"; do ended "$one" || printf '%s ' "$one"; done

@@ -8,14 +8,26 @@
 # and a word for the part of it that failed. Without a session it takes the
 # one of the terminal it runs in. It only reads.
 #
-# Status: 0 it ran, 2 a usage error, 4 tmux or the processes could not be
-# read.
+# tmux-tidy --close [--key] <server> <client> <client pid> <client created>
+# <session id> <window>... closes those of the windows that every rule still
+# lets go. It is what the answer to the key's question runs, so it is handed
+# all that the question was about: the server as "<start time>-<pid>", the
+# client that was asked ("-" three times for none), and each window as
+# "<window id>:<number>:<pane id>:<pane pid>". Each one gets a look of its own
+# and is then killed by one tmux command behind a condition that the server
+# evaluates itself at that moment, so whatever changed since the look keeps
+# the window. It works for at most three seconds, under the lock tmux-attach
+# takes for the project, and says "closed N, kept N": gone and not known are
+# added when there are any, and "(100 of 120)" when there were more windows
+# than one run takes. With --key it prints nothing, says it on the client's
+# status line, and its status is always 0.
 #
-# So far nothing here closes a window. The kill is ready for it: one tmux
-# command behind a condition that the tmux server evaluates itself at that
-# moment, so whatever changed since the look keeps the window. A test can
-# source the file: that sets the locale and the names below, and runs
-# nothing.
+# Status: 0 it ran, whatever it closed, 2 a usage error or another server, 3
+# the lock is busy or a restore may be running, 4 tmux or the processes could
+# not be read.
+#
+# A test can source the file: that sets the locale and the names below, and
+# runs nothing.
 #
 # Design: ~/.claude/docs/specs/2026-12-30-tmux-tidy-guarded-kill-design.md
 
@@ -31,6 +43,13 @@ TIDY_MARK=${TMUX_TIDY_MARK:-❯}
 # seconds, so six behind the clock is more than five.
 TIDY_QUIET=${TMUX_TIDY_QUIET:-6}
 
+# How many windows one run closes at most.
+TIDY_MAX=${TMUX_TIDY_MAX:-100}
+
+# When the closing form has to be done, in hundredths of a second as
+# tidy_uptime counts them; no command waits past it. Empty everywhere else.
+TIDY_DEADLINE=""
+
 # The reasons, in the order they are printed in.
 TIDY_REASONS=(1.holder 1.group 1.linked 1.unread 2.shown 2.client 2.pressed 3.panes 3.dead 3.mode 3.pipe
     4.named 5.exe 5.front 5.pgrp 5.changed 5.unread 6.state 7.fresh 8.group 8.child 8.tty 8.open 8.orphan
@@ -40,20 +59,70 @@ TIDY_REASONS=(1.holder 1.group 1.linked 1.unread 2.shown 2.client 2.pressed 3.pa
 # space ends an entry of the member list, and the rest is format syntax.
 TIDY_NAME='[^[:space:],{}#]+'
 
-# tidy_tmux arguments: one tmux call, its output on standard output, given
-# up after a second. The client hands its output descriptor to the server,
-# so with a server that does not answer the pipe of a caller's $( ) would
-# stay open long after the client was stopped. The output goes through a
-# pipe of this function's own for that reason, read under the same limit.
-# The call does not get descriptor 9, the one the key's lock is held on.
-# The status is that of tmux, or 124 when it was given up.
-tidy_tmux() {
-    local out="" status=0
-    IFS= read -r -d '' -t 1 out < <(exec 9>&-; exec timeout 1 tmux -u "$@" 2>/dev/null) || status=$?
+# tidy_uptime: hundredths of a second since the machine was started, a clock
+# that nobody sets back.
+tidy_uptime() {
+    local up=""
+    { IFS=' ' read -r up _ < /proc/uptime; } 2>/dev/null
+    [[ $up =~ ^[0-9]+\.[0-9][0-9]$ ]] || return 1
+    printf '%d' "$((10#${up/./}))"
+}
+
+# tidy_limit seconds: how long a command may take: that many seconds, or what
+# is left until TIDY_DEADLINE when that is less. Status 124 when nothing is
+# left, since a limit of 0 is none at all for timeout(1).
+tidy_limit() {
+    local most=$(($1 * 100)) now left
+    if [ -n "$TIDY_DEADLINE" ]; then
+        now=${ tidy_uptime; } || return 124
+        left=$((TIDY_DEADLINE - now))
+        [ "$left" -gt 0 ] || return 124
+        [ "$left" -ge "$most" ] || most=$left
+    fi
+    printf '%d.%02d' $((most / 100)) $((most % 100))
+}
+
+# tidy_in_time: is there anything left until TIDY_DEADLINE?
+tidy_in_time() { tidy_limit 1 >/dev/null; }
+
+# tidy_send arguments: start one tmux call, which is given up after a second.
+# The client hands its output descriptor to the server, so with a server that
+# does not answer the pipe of a caller's $( ) would stay open long after the
+# client was stopped. The output goes through a pipe of its own for that
+# reason, which tidy_answer reads under the same limit. The call does not get
+# descriptor 9, the one the key's lock is held on.
+tidy_send() {
+    local limit
+    limit=${ tidy_limit 1; } || return 124
+    exec {TIDY_ANSWER}< <(exec 9>&-; exec timeout "$limit" tmux -u "$@" 2>/dev/null)
+    TIDY_CALL=$!
+}
+
+# tidy_answer: what the call of tidy_send says, on standard output. The
+# status is that of tmux, or 124 when it was given up.
+tidy_answer() {
+    local out="" status=0 limit
+    # With nothing left an answer that is there already is still taken.
+    limit=${ tidy_limit 1; } || limit=0.01
+    IFS= read -r -d '' -t "$limit" -u "$TIDY_ANSWER" out || status=$?
+    exec {TIDY_ANSWER}<&-
     printf '%s' "$out"
     # read ends with 1 at the end of the output and above 128 at its limit.
     [ "$status" -le 128 ] || return 124
-    wait "$!"
+    wait "$TIDY_CALL"
+}
+
+# tidy_tmux arguments: one tmux call and its answer.
+tidy_tmux() { tidy_send "$@" && tidy_answer; }
+
+# tidy_hook point window: the tests' way to a named point of a run. What the
+# command prints and how it ends does not matter. What it leaves running must
+# not hold the key's lock either.
+tidy_hook() {
+    local limit
+    [ -n "${TMUX_TIDY_TEST_HOOK:-}" ] || return 0
+    limit=${ tidy_limit 5; } || return 0
+    timeout "$limit" "$TMUX_TIDY_TEST_HOOK" "$1" "$2" < /dev/null > /dev/null 2>&1 9>&- || :
 }
 
 # tidy_members group: the sessions of the group as the server lists them,
@@ -110,13 +179,16 @@ tidy_condition() {
 # tidy_kill holder-sid window-id condition: kill the window if the condition
 # of tidy_condition holds. CLOSED or SKIPPED is the server's answer; nothing
 # is no answer within a second, or an argument of the wrong shape, for which
-# nothing is sent. The status is always 0.
+# nothing is sent. The status is always 0. Between the kill and its answer is
+# the tests' point "sent".
 tidy_kill() {
     local target="$1:$2"
     [[ $1 =~ ^\$[0-9]+$ && $2 =~ ^@[0-9]+$ && $3 == '#{&&:'* ]] || return 0
-    tidy_tmux if-shell -F -t "$target" "$3" \
+    tidy_send if-shell -F -t "$target" "$3" \
         "kill-window -t '$target' ; display-message -p CLOSED" \
-        'display-message -p SKIPPED' || :
+        'display-message -p SKIPPED' || return 0
+    tidy_hook sent "$2"
+    tidy_answer || :
 }
 
 # tidy_screen target: rule 10, the bare prompt. Prints what speaks against
@@ -131,7 +203,7 @@ tidy_screen() {
     # One call, so the cursor belongs to the screen. Its lines are counted,
     # the blank ones at the bottom too, which $( ) would drop.
     if [[ $1 =~ ^((\$[0-9]+:)?@|%)[0-9]+$ ]]; then
-        mapfile -t answer < <(tidy_tmux display-message -p -t "$1" \
+        mapfile -t answer < <(exec 9>&-; tidy_tmux display-message -p -t "$1" \
             '#{cursor_x} #{cursor_y} #{pane_height}' \; capture-pane -p -t "$1")
     fi
     IFS=' ' read -r x y height <<< "${answer[0]:-}"
@@ -149,14 +221,16 @@ tidy_screen() {
 
 # tidy_look lines: the process side of the look, for lines of a window's id,
 # its pane's process and its terminal. Prints what tmux-tidy-look answers;
-# the status is not 0 when that failed or was not done in two seconds. The
-# look does not count the open files of the process that started it, so it is
-# started by this shell itself, with no timeout(1) between the two, and
-# stopped by its id. ~/bin comes last on PATH: a script run from a key has
-# the tmux server's PATH, which need not hold it.
+# the status is not 0 when that failed or was not done in two seconds, or in
+# what is left until TIDY_DEADLINE. The look does not count the open files of
+# the process that started it, so it is started by this shell itself, with no
+# timeout(1) between the two, and stopped by its id. ~/bin comes last on
+# PATH: a script run from a key has the tmux server's PATH, which need not
+# hold it.
 tidy_look() {
-    local out="" status=0
-    IFS= read -r -d '' -t 2 out < <(exec 9>&-; PATH="$PATH:$HOME/bin" exec tmux-tidy-look <<< "$1" 2>/dev/null) || status=$?
+    local out="" status=0 limit
+    limit=${ tidy_limit 2; } || return 124
+    IFS= read -r -d '' -t "$limit" out < <(exec 9>&-; PATH="$PATH:$HOME/bin" exec tmux-tidy-look <<< "$1" 2>/dev/null) || status=$?
     if [ "$status" -gt 128 ]; then
         kill "$!" 2>/dev/null
         return 124
@@ -170,12 +244,12 @@ tidy_look() {
 # executable, 5.unread when it cannot be read. "-" is a value the look did
 # not know, and nothing is compared with it.
 tidy_same_process() {
-    local text="" fields exe
+    local text="" fields exe="" limit
     { IFS= read -r -d '' text < "/proc/$1/stat"; } 2>/dev/null
     # The name before the fields can hold spaces and parentheses, so they are
     # counted from its last one; the start time is the twentieth.
     read -r -a fields <<< "${text##*) }"
-    exe=$(timeout 1 readlink "/proc/$1/exe" 2>/dev/null 9>&-)
+    limit=${ tidy_limit 1; } && exe=$(timeout "$limit" readlink "/proc/$1/exe" 2>/dev/null 9>&-)
     # The look leaves this ending out too: an upgrade replaced the file.
     exe=${exe% (deleted)}
     if [ -z "${fields[19]:-}" ] || [ -z "$exe" ]; then
@@ -216,23 +290,26 @@ tidy_in_order() {
     printf '%s' "${line# }"
 }
 
-# tidy_candidates session pressed-window: the look at every window of the
-# project of a session, given by its name or its id; pressed-window is the
-# id of the window the key was pressed in, or "-". One line per window, in
-# the order of their numbers: "<number> <window id> <pane id> <pane pid>
-# <stamp> <reasons>", with "-" for a window that no rule keeps. It also sets
-# the facts a kill's condition is made of: TIDY_KEY, TIDY_GEN, TIDY_SID (the
-# holder, empty when there is none in the group), TIDY_GROUP and
-# TIDY_MEMBERS. Call it as lines=${ tidy_candidates "$session" "$window"; },
-# since $( ) would lose them. Status 2 when there is no such session, 4 when
-# tmux or the processes could not be read; no line is printed then.
+# tidy_candidates session pressed-window [window]: the look at every window of
+# the project of a session, given by its name or its id; pressed-window is
+# the id of the window the key was pressed in, or "-". With a third argument
+# it is the look at that window alone, and no line when the project does not
+# have it. One line per window, in the order of their numbers: "<number>
+# <window id> <pane id> <pane pid> <stamp> <reasons>", with "-" for a window
+# that no rule keeps. It also sets the facts a kill's condition is made of:
+# TIDY_KEY, TIDY_GEN, TIDY_SID (the holder, empty when there is none in the
+# group), TIDY_GROUP and TIDY_MEMBERS, and in TIDY_CURRENT the windows some
+# session is on, each between two spaces. Call it as
+# lines=${ tidy_candidates "$session" "$window"; }, since $( ) would lose
+# them. Status 2 when there is no such session, 4 when tmux or the processes
+# could not be read; no line is printed then.
 tidy_candidates() {
-    local pressed=$2 by=name asked="" shown=" " stranger="" project now format sessions windows looked i
+    local pressed=$2 only=${3:-} by=name asked="" shown=" " stranger="" project now format sessions windows looked i
     local gen sid attached claimed wid group name
     local number pane pid tty stamp projects clients panes dead mode pipe automatic shell stateless
     local start exe rest to_look_at="" lines=() ids=() pids=()
     local -A reasons=() answer=()
-    TIDY_KEY="" TIDY_GEN="" TIDY_SID="" TIDY_GROUP="" TIDY_MEMBERS=""
+    TIDY_KEY="" TIDY_GEN="" TIDY_SID="" TIDY_GROUP="" TIDY_MEMBERS="" TIDY_CURRENT=" "
 
     # tmux keeps no colon in a session's name, so it can stand between the
     # fields; every other field is a number, an id or the path of a terminal.
@@ -243,6 +320,7 @@ tidy_candidates() {
     # or a pattern.
     [[ ! $1 =~ ^\$[0-9]+$ ]] || by=sid
     while IFS=: read -r gen sid attached claimed wid group name; do
+        TIDY_CURRENT+="$wid "
         [ "${!by}" = "$1" ] || continue
         # shellcheck disable=SC2034  # TIDY_GEN is for the caller
         asked=$sid TIDY_GEN=$gen TIDY_GROUP=$group TIDY_KEY=${name%%_*}
@@ -272,7 +350,7 @@ tidy_candidates() {
     project=${project:-$stranger}
 
     while IFS=: read -r number wid pane pid tty stamp projects clients panes dead mode pipe automatic shell stateless; do
-        [ -n "$wid" ] || continue
+        [[ -n $wid && ( -z $only || $wid == "$only" ) ]] || continue
         rest=$project
         [ "$projects" = 1 ] || rest+=" 1.linked"
         [[ $shown != *" $wid "* ]] || rest+=" 2.shown"
@@ -312,10 +390,226 @@ tidy_candidates() {
     done
 }
 
+# tidy_client name pid created: the id of the window that client shows now.
+# Status 1 when the server has no such client: the name alone can by now
+# belong to another terminal. Status 4 when it could not be asked.
+tidy_client() {
+    local clients name pid created wid
+    clients=${ tidy_tmux list-clients -F '#{client_pid}:#{client_created}:#{window_id}:#{client_name}'; } || return 4
+    while IFS=: read -r pid created wid name; do
+        [[ -n $pid && "$name $pid $created" == "$1 $2 $3" ]] || continue
+        printf '%s' "$wid"
+        return 0
+    done <<< "$clients"
+    return 1
+}
+
+# tidy_tell name pid created text: the text on that client's status line, as
+# long as it is still that client.
+tidy_tell() {
+    tidy_client "$1" "$2" "$3" >/dev/null || return 0
+    # -l takes #{ and % as they are; a # is still read as the start of a
+    # style when the message is drawn, unless it is doubled.
+    tidy_tmux display-message -l -c "$1" "${4//\#/##}" >/dev/null || :
+}
+
+# tidy_restoring restore-option: is a restore of the session plugin running,
+# or can that not be ruled out? As tmux-attach asks: only when the server's
+# option (@continuum-restore) switches it on and no file switches it off.
+# tmux-attach also waits until the server is three seconds old. On such a
+# server no window has been quiet long enough to be closed.
+tidy_restoring() {
+    [ "$1" = on ] && [ ! -f "$HOME/tmux_no_auto_restore" ] || return 1
+    timeout 1 pgrep -u "$UID" -f 'tmux-(continuum/scripts/continuum_restore|resurrect/scripts/restore)\.sh' >/dev/null 2>&1
+    # 1 is the one answer that says there is none.
+    [ $? -ne 1 ]
+}
+
+# tidy_close [--key] arguments: the closing form, as the head of this file
+# has it, and where its outcome is said.
+tidy_close() {
+    local from_key="" text status
+    if [ "${1:-}" = --key ]; then
+        # tmux shows what a key's command prints, or that it failed, in a mode
+        # laid over the pane the key was pressed in.
+        exec >/dev/null 2>&1
+        trap 'exit 0' EXIT
+        from_key=1
+        shift
+        # Without a client nobody would be told: a bad argument.
+        [ "${2:-}" != - ] || set --
+    fi
+    text=${ tidy_close_windows "$@"; }
+    status=$?
+    # The lock is free before anything is said.
+    exec 9>&-
+    TIDY_DEADLINE=""
+    if [ -n "$from_key" ]; then
+        [[ $text == closed\ * ]] || text="tmux-tidy: $text"
+        tidy_tell "${2:-}" "${3:-}" "${4:-}" "$text"
+    elif [ "$status" -eq 0 ]; then
+        echo "$text"
+    else
+        echo "tmux-tidy: $text" >&2
+    fi
+    return "$status"
+}
+
+# tidy_close_windows gen client client-pid client-created session-id tuple...:
+# checks the arguments, takes the project's lock and has the windows closed.
+# Prints the outcome in one line, and leaves descriptor 9, which the lock is
+# held on, for the caller to close.
+tidy_close_windows() {
+    local gen=${1:-} client=("${@:2:3}") sid=${5:-} tuple facts server session name restore key
+    local -A number_of=() pane_of=()
+
+    if [[ $# -lt 6 || ! $gen =~ ^[0-9]+-[0-9]+$ || ! $sid =~ ^\$[0-9]+$ \
+        || ! ${client[*]} =~ ^(-\ -\ -|[^[:space:]-][^[:space:]]*\ [0-9]+\ [0-9]+)$ ]]; then
+        echo 'bad arguments for --close, nothing closed'
+        return 2
+    fi
+    for tuple in "${@:6}"; do
+        # The same window twice is one bad argument more.
+        if [[ ! $tuple =~ ^(@[0-9]+):([0-9]+):(%[0-9]+:[0-9]+)$ || -n ${number_of[${BASH_REMATCH[1]}]:-} ]]; then
+            echo 'bad arguments for --close, nothing closed'
+            return 2
+        fi
+        number_of[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+        pane_of[${BASH_REMATCH[1]}]=${BASH_REMATCH[3]}
+    done
+
+    # For a session that is not there tmux leaves its two fields empty.
+    facts=${ tidy_tmux display-message -p -t "$sid:" '#{start_time}-#{pid}:#{session_id}:#{session_name}' \; \
+        show-option -gqv @continuum-restore; } || { tidy_unread; return 4; }
+    { IFS=: read -r server session name; read -r restore; } <<< "$facts"
+    if [ "$server" != "$gen" ]; then
+        echo 'this is another tmux server, nothing closed'
+        return 2
+    elif [ "$session" != "$sid" ]; then
+        echo "there is no session $sid, nothing closed"
+        return 2
+    elif tidy_restoring "$restore"; then
+        echo 'a restore is running or cannot be ruled out, nothing closed'
+        return 3
+    fi
+
+    # The file tmux-attach and tmux-reap lock for this project.
+    key=${name%%_*}
+    if ! { exec 9>"${XDG_RUNTIME_DIR:-/tmp}/tmux-attach-$key.lock"; } 2>/dev/null; then
+        echo 'the lock cannot be opened, nothing closed'
+        return 3
+    elif ! flock -w 2 9; then
+        echo 'the lock is busy, nothing closed'
+        return 3
+    fi
+    tidy_close_locked
+}
+tidy_unread() { echo 'tmux or the processes could not be read, nothing closed'; }
+
+# tidy_close_locked: the part of tidy_close_windows under the lock, with that
+# function's names. It has three seconds, and in the last half second no kill
+# is sent: what comes before one is given up at two and a half, and only the
+# answer to a kill and the listing at the end have the rest.
+tidy_close_locked() {
+    local start last_kill pressed=- lines number wid group="" free=() current=() order=()
+    local -A answer=()
+    start=${ tidy_uptime; } || { tidy_unread; return 4; }
+    last_kill=$((start + 250))
+    TIDY_DEADLINE=$last_kill
+    [ "${client[0]}" = - ] || pressed=${ tidy_client "${client[@]}"; }
+    case $? in
+        0) ;;
+        1) tidy_outcome; return 0 ;;
+        *) tidy_unread; return 4 ;;
+    esac
+    lines=${ tidy_candidates "$sid" "$pressed"; }
+    case $? in
+        0) ;;
+        2) echo "there is no session $sid, nothing closed"; return 2 ;;
+        *) tidy_unread; return 4 ;;
+    esac
+    if [ "$TIDY_KEY" != "$key" ]; then
+        echo 'the session belongs to another project now, nothing closed'
+        return 3
+    fi
+    group=$TIDY_GROUP
+
+    # The numbers are compared here only: from the first kill on tmux gives
+    # the windows after it new ones (renumber-windows).
+    while IFS=' ' read -r number wid _; do
+        [ -n "${number_of[$wid]:-}" ] || continue
+        if [ "${number_of[$wid]}" != "$number" ]; then
+            echo 'the windows changed, press the key again'
+            return 0
+        fi
+        if [[ $TIDY_CURRENT == *" $wid "* ]]; then current+=("$wid"); else free+=("$wid"); fi
+    done <<< "$lines"
+    # A session that is on a closed window moves to another one, which is then
+    # no longer quiet, so those windows come last.
+    order=("${free[@]}" "${current[@]}")
+    for wid in "${order[@]:0:TIDY_MAX}"; do
+        tidy_close_one "$wid" || break
+    done
+    TIDY_DEADLINE=$((last_kill + 50))
+    tidy_outcome
+}
+
+# tidy_close_one window: looks at one window afresh and kills it when no rule
+# keeps it, with the names of the two functions above. A kill that was sent
+# leaves its answer in answer[<window>], empty for none. Status 1 ends the
+# run: the client is gone, or the time is over.
+tidy_close_one() {
+    local pressed=- line pane pid stamp reasons condition
+    TIDY_DEADLINE=$last_kill
+    tidy_in_time || return 1
+    # The window the client shows by now is the pressing one.
+    [ "${client[0]}" = - ] || pressed=${ tidy_client "${client[@]}"; } || return 1
+    line=${ tidy_candidates "$sid" "$pressed" "$1"; } || return 0
+    IFS=' ' read -r _ _ pane pid stamp reasons <<< "$line"
+    [ "$TIDY_KEY $pane:$pid $reasons" = "$key ${pane_of[$1]} -" ] || return 0
+    condition=${ tidy_condition "$gen" "$TIDY_SID" "$1" "$pane" "$pid" "$stamp" "$TIDY_GROUP" "$TIDY_MEMBERS"; } || return 0
+    tidy_hook looked "$1"
+    [ "${client[0]}" = - ] || tidy_client "${client[@]}" >/dev/null || return 1
+    tidy_in_time || return 1
+    TIDY_DEADLINE=$((last_kill + 50))
+    answer[$1]=${ tidy_kill "$TIDY_SID" "$1" "$condition"; }
+}
+
+# tidy_outcome: the report on every window of the question, with the names of
+# the functions above. One listing of the whole server tells a window that is
+# kept from one that is gone; without it the answers alone decide.
+tidy_outcome() {
+    local there wid what text nl=$'\n'
+    local -A count=([closed]=0 [kept]=0 [gone]=0 [unknown]=0)
+    there=${ tidy_tmux list-windows -a -F '#{window_id}:#{session_group}'; } || there=""
+    [ -z "$there" ] || there=$nl$there$nl
+    for wid in "${!number_of[@]}"; do
+        what=kept
+        case ${answer[$wid]-not sent} in
+            'not sent') [[ -z $there || $there == *"$nl$wid:"* ]] || what=gone ;;
+            CLOSED) [[ $there == *"$nl$wid:"* ]] || what=closed ;;
+            # One that was moved to another project is gone from this one.
+            SKIPPED) [[ -z $there || $there == *"$nl$wid:$group$nl"* ]] || what=gone ;;
+            *) what=unknown ;;
+        esac
+        count[$what]=$((count[$what] + 1))
+    done
+    text="closed ${count[closed]}, kept ${count[kept]}"
+    [ "${count[gone]}" -eq 0 ] || text+=", gone ${count[gone]}"
+    [ "${count[unknown]}" -eq 0 ] || text+=", not known ${count[unknown]}"
+    [ "${#order[@]}" -le "$TIDY_MAX" ] || text+=" ($TIDY_MAX of ${#number_of[@]})"
+    echo "$text"
+}
+
 main() {
     local session="" pressed=- lines number wid reasons
+    if [ "${1:-}" = --close ]; then
+        shift
+        tidy_close "$@"
+        return
+    fi
     if [[ $# -gt 1 || ( $# -eq 1 && ( -z $1 || $1 == -* ) ) ]]; then
-        echo 'usage: tmux-tidy [session]' >&2
+        echo 'usage: tmux-tidy [session] | tmux-tidy --close [--key] <server> <client> <client pid> <client created> <session id> <window>...' >&2
         return 2
     fi
     if [[ -n ${TMUX:-} && -n ${TMUX_PANE:-} ]]; then
