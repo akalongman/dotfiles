@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Close the idle shell windows of one tmux project (look, then a guarded
+# kill).
+#
+# So far this file holds the kill and nothing that looks: a window is
+# killed by one tmux command behind a condition that the tmux server
+# evaluates itself at that moment, so whatever changed since the look
+# keeps the window. A test can source the file: that sets the locale and
+# the names below, and runs nothing.
+#
+# Design: ~/.claude/docs/specs/2026-12-30-tmux-tidy-guarded-kill-design.md
+
+# Under a locale without UTF-8 tmux prints _ for the prompt's mark and bash
+# counts its bytes. tidy_tmux adds -u for the same reason.
+export LC_ALL=C.UTF-8
+
+# The prompt's mark: an empty prompt is this and one space.
+TIDY_MARK=${TMUX_TIDY_MARK:-❯}
+
+# What a name must look like to be carried inside a tmux format: white
+# space ends an entry of the member list, and the rest is format syntax.
+TIDY_NAME='[^[:space:],{}#]+'
+
+# tidy_tmux arguments: one tmux call, its output on standard output, given
+# up after a second. The client hands its output descriptor to the server,
+# so with a server that does not answer the pipe of a caller's $( ) would
+# stay open long after the client was stopped. The output goes through a
+# pipe of this function's own for that reason, read under the same limit.
+# The call does not get descriptor 9, the one the key's lock is held on.
+tidy_tmux() {
+    local out=""
+    IFS= read -r -d '' -t 1 out < <(exec 9>&-; exec timeout 1 tmux -u "$@" 2>/dev/null) || :
+    printf '%s' "$out"
+}
+
+# tidy_members group: the sessions of the group as the server lists them,
+# "$<n>=<name> " for each. Nothing for a name a format cannot carry.
+tidy_members() {
+    [[ $1 =~ ^$TIDY_NAME$ ]] || return 0
+    tidy_tmux display-message -p "#{S:#{?#{==:#{session_group},$1},#{session_id}=#{session_name} ,}}"
+}
+
+# tidy_condition gen holder-sid window-id pane-id pane-pid stamp group members:
+# one tmux format, true while the window is what the look saw. gen is the
+# server's start time and process id, joined by a dash; stamp is the
+# window's window_activity; members is what tidy_members printed. Nothing,
+# and status 1, for an argument of the wrong shape.
+tidy_condition() {
+    local format c clauses
+    [[ $1 =~ ^[0-9]+-[0-9]+$ && $2 =~ ^\$[0-9]+$ && $3 =~ ^@[0-9]+$ && $4 =~ ^%[0-9]+$ \
+        && $5 =~ ^[0-9]+$ && $6 =~ ^[0-9]+$ && $7 =~ ^$TIDY_NAME$ \
+        && $8 =~ ^(\$[0-9]+=$TIDY_NAME )+$ ]] || return 1
+    clauses=(
+        # this server
+        "#{==:#{start_time}-#{pid},$1}"
+        # rule 1: the group's members, and no second project on the window
+        "#{==:#{S:#{?#{==:#{session_group},$7},#{session_id}=#{session_name} ,}},$8}"
+        '#{==:#{window_linked_sessions},1}'
+        # rule 2: no client on it, and no session that is on it is attached
+        # or claimed by a terminal (@view, as tmux-attach marks a view)
+        '#{==:#{window_active_clients},0}'
+        "#{m/r:^0+\$,#{S:#{&&:#{==:#{window_id},$3},#{||:#{!=:#{session_attached},0},#{==:#{@view},1}}}}}"
+        # rule 3: one pane, alive, in no mode, not piped
+        '#{==:#{window_panes},1}'
+        '#{==:#{pane_dead},0}'
+        '#{==:#{pane_in_mode},0}'
+        '#{==:#{pane_pipe},0}'
+        # rule 4: not named by hand
+        '#{==:#{automatic-rename},1}'
+        # rule 5: a shell in front, in the pane and the process of the look
+        '#{m/r:^(bash|zsh|sh|fish|dash)$,#{pane_current_command}}'
+        "#{==:#{pane_id},$4}"
+        "#{==:#{pane_pid},$5}"
+        # rule 6: d: is empty only for an option that is not set at all
+        '#{==:#{d:@claude_state},}'
+        # rule 7: nothing written and not selected since the look
+        "#{==:#{window_activity},$6}"
+        # rule 10: the cursor right after the mark and its space
+        "#{==:#{cursor_x},$((${#TIDY_MARK} + 1))}"
+    )
+    # rule 1: the window inside its holder
+    format="#{==:#{session_id}/#{window_id},$2/$3}"
+    for c in "${clauses[@]}"; do format="#{&&:$format,$c}"; done
+    printf '%s' "$format"
+}
+
+# tidy_kill holder-sid window-id condition: kill the window if the condition
+# of tidy_condition holds. CLOSED or SKIPPED is the server's answer; nothing
+# is no answer within a second, or an argument of the wrong shape, for which
+# nothing is sent. The status is always 0.
+tidy_kill() {
+    local target="$1:$2"
+    [[ $1 =~ ^\$[0-9]+$ && $2 =~ ^@[0-9]+$ && $3 == '#{&&:'* ]] || return 0
+    tidy_tmux if-shell -F -t "$target" "$3" \
+        "kill-window -t '$target' ; display-message -p CLOSED" \
+        'display-message -p SKIPPED'
+}
+
+main() {
+    echo 'tmux-tidy: nothing to run yet, the file holds only the kill condition' >&2
+    return 2
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    set -uo pipefail
+    main "$@"
+fi

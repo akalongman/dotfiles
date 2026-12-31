@@ -223,5 +223,6 @@ bin/*
 !bin/tests
 !bin/tmux-attach
 !bin/tmux-reap
+!bin/tmux-tidy
 !bin/worktree
 !bin/yadm-stage-settings
