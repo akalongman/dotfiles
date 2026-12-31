@@ -53,6 +53,9 @@ TIDY_MARK=${TMUX_TIDY_MARK:-❯}
 # seconds, so six behind the clock is more than five.
 TIDY_QUIET=${TMUX_TIDY_QUIET:-6}
 
+# The line that ends a screen that was read whole (tidy_screen).
+TIDY_END='tmux-tidy: the screen ends here'
+
 # How many windows one run closes at most.
 TIDY_MAX=${TMUX_TIDY_MAX:-100}
 
@@ -148,7 +151,7 @@ tidy_members() {
 # window's window_activity; members is what tidy_members printed. Nothing,
 # and status 1, for an argument of the wrong shape.
 tidy_condition() {
-    local format c clauses
+    local format c clauses entries=${8//[^ ]/}
     [[ $1 =~ ^[0-9]+-[0-9]+$ && $2 =~ ^\$[0-9]+$ && $3 =~ ^@[0-9]+$ && $4 =~ ^%[0-9]+$ \
         && $5 =~ ^[0-9]+$ && $6 =~ ^[0-9]+$ && $7 =~ ^$TIDY_NAME$ \
         && $8 =~ ^(\$[0-9]+=$TIDY_NAME )+$ ]] || return 1
@@ -157,6 +160,9 @@ tidy_condition() {
         "#{==:#{start_time}-#{pid},$1}"
         # rule 1: the group's members, and no second project on the window
         "#{==:#{S:#{?#{==:#{session_group},$7},#{session_id}=#{session_name} ,}},$8}"
+        # as many of them as the text has entries: a name can hold a space
+        # and read as two
+        "#{==:#{session_group_size},${#entries}}"
         '#{==:#{window_linked_sessions},1}'
         # rule 2: no client on it, and no session that is on it is attached
         # or claimed by a terminal (@view, as tmux-attach marks a view)
@@ -211,16 +217,20 @@ tidy_kill() {
 tidy_screen() {
     local answer=() x y height below reasons=""
     # One call, so the cursor belongs to the screen. Its lines are counted,
-    # the blank ones at the bottom too, which $( ) would drop.
+    # the blank ones at the bottom too, which $( ) would drop. A call that
+    # failed or was given up can have printed all it had, or a part that
+    # looks whole; only one that ended well gets the last line.
     if [[ $1 =~ ^((\$[0-9]+:)?@|%)[0-9]+$ ]]; then
         mapfile -t answer < <(exec 9>&-; tidy_tmux display-message -p -t "$1" \
-            '#{cursor_x} #{cursor_y} #{pane_height}' \; capture-pane -p -t "$1")
+            '#{cursor_x} #{cursor_y} #{pane_height}' \; capture-pane -p -t "$1" && echo "$TIDY_END")
     fi
     IFS=' ' read -r x y height <<< "${answer[0]:-}"
-    if [[ ! "$x $y $height" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]] || [ "${#answer[@]}" -ne $((height + 1)) ]; then
+    if [[ ! "$x $y $height" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]] || [ "$y" -ge "$height" ] \
+        || [ "${#answer[@]}" -ne $((height + 2)) ] || [ "${answer[-1]}" != "$TIDY_END" ]; then
         printf '10.unread'
         return 0
     fi
+    unset 'answer[-1]'
     # answer[0] holds the numbers, so line y of the screen is answer[y + 1].
     printf -v below '%s' "${answer[@]:y + 2}"
     [ "${answer[y + 1]}" = "$TIDY_MARK" ] || reasons+=" 10.line"
@@ -317,7 +327,7 @@ tidy_candidates() {
     local gen sid attached claimed wid group name
     local number pane pid tty stamp projects clients panes dead mode pipe automatic shell stateless
     local start exe rest to_look_at="" lines=() ids=() pids=()
-    local -A reasons=() answer=() times=()
+    local -A reasons=() answer=() times=() first=()
     TIDY_KEY="" TIDY_GEN="" TIDY_SID="" TIDY_GROUP="" TIDY_MEMBERS=""
 
     # tmux keeps no colon in a session's name, so it can stand between the
@@ -390,10 +400,31 @@ tidy_candidates() {
 
     # All of them in one pass over the machine's processes.
     looked=${ tidy_look "${to_look_at%$'\n'}"; } || return 4
-    while read -r wid rest; do [ -z "$wid" ] || answer[$wid]=$rest; done <<< "$looked"
+    # Every line has to be a record: a window, the start time and the
+    # executable of its process ("-" for one the look does not know), then
+    # reasons. A reason on a line of its own would be a reason lost, so
+    # anything else is no answer at all. Two records of one window (it is
+    # asked for twice when it is linked twice) add up, and keep it when they
+    # differ. The look answers a line that names no window with "-": a
+    # window with two panes or a dead one is not asked about, and the one
+    # empty line that is sent then gets that answer.
+    while IFS= read -r rest; do
+        [ -n "$rest" ] || continue
+        [[ $rest =~ ^(@[0-9]+|-)\ (([0-9]+|-)\ (/[^[:space:]]*|-))((\ [0-9]+\.[a-z]+)*)$ ]] || return 4
+        wid=${BASH_REMATCH[1]}
+        [ "$wid" != - ] || continue
+        [ "${first[$wid]:-${BASH_REMATCH[2]}}" = "${BASH_REMATCH[2]}" ] || answer[$wid]+=" 5.unread"
+        first[$wid]=${first[$wid]:-${BASH_REMATCH[2]}}
+        answer[$wid]+=${BASH_REMATCH[5]}
+    done <<< "$looked"
     for i in "${!pids[@]}"; do
         wid=${ids[i]}
-        read -r start exe rest <<< "${answer[$wid]:-- - 5.unread 8.unread 9.unread}"
+        read -r start exe <<< "${first[$wid]:-- -}"
+        rest=${answer[$wid]-}
+        [ -n "${first[$wid]:-}" ] || rest=" 5.unread 8.unread 9.unread"
+        # What the look does not know is not compared below, so it has to
+        # keep the window here, whatever the look made of it.
+        [[ $start != - && $exe != - ]] || rest+=" 5.unread"
         reasons[$wid]+=" $rest ${ tidy_screen "$wid"; } ${ tidy_same_process "${pids[i]}" "$start" "$exe"; }"
     done
 

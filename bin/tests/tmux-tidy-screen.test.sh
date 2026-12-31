@@ -165,6 +165,15 @@ cut_answer() (
     tidy_screen "$1"
 )
 assert_eq "$(cut_answer "$idle")" "10.unread" "an answer that lost its last line"
+# A call that failed or ran out of time can have printed all it had, or a
+# part that happens to look whole. Neither is a screen that was read.
+failed_answer() (
+    status=$2
+    # shellcheck disable=SC2329  # called by tidy_screen
+    tidy_tmux() { tmux -u "$@"; return "$status"; }
+    tidy_screen "$1"
+)
+assert_eq "$(failed_answer "$idle" 1)|$(failed_answer "$idle" 124)" "10.unread|10.unread" "a whole answer of a call that failed, or that was given up"
 
 assert_eq "$(tidy_screen @999999)" "10.unread" "a window that does not exist"
 # For an empty target tmux takes a window of its own choice, and a name can

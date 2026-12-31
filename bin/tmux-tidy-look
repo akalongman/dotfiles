@@ -200,10 +200,11 @@ def is_ending(pid):
 def read_links(pid):
     """What the process has open, as the texts of its links. None when it
     hides that: the list is refused, or every link in it is (the owner's
-    service manager holds a capability that has this effect). None too when
-    some links are read and others refused because the process is ending,
-    for which its stat is read once more. A link closed since the listing is
-    neither read nor refused. Anything else raises one of UNREADABLE, a
+    service manager holds a capability that has this effect). When some
+    links are read and others refused because the process is ending, for
+    which its stat is read once more, those that were read: a terminal among
+    them is a fact, whatever the others were. A link closed since the listing
+    is neither read nor refused. Anything else raises one of UNREADABLE, a
     process that lives with some links read and others refused included."""
     folder = f'/proc/{pid}/fd'
     links, refusal = [], None
@@ -220,14 +221,15 @@ def read_links(pid):
             refusal = error
     if refusal and links and not is_ending(pid):
         raise refusal
-    return None if refusal else links
+    return links if links or not refusal else None
 
 
 def read_processes(uid):
     """Every process of the machine, with the open files of those of uid.
     None when one of them could not be read, OSError when they could not be
     listed. A process that goes away meanwhile is passed over; one that
-    refuses its open files because it is ending stays, without them."""
+    refuses some of its open files because it is ending stays, with those
+    that were read."""
     procs = []
     for name in os.listdir('/proc'):
         if not name.isdigit():
@@ -271,11 +273,12 @@ def read_rest(pane):
 
 
 def line_for(window, pane, reasons):
-    """One line of the output. The reader splits it at white space, so an
-    executable whose path holds any is not printed; it is no shell."""
+    """One line of the output. The reader splits it at white space, and at
+    a line break into lines, so an executable whose path holds any, at its
+    end too, is not printed; it is no shell."""
     start = '-' if pane['starttime'] is None else str(pane['starttime'])
     exe = without_deleted(pane['exe'] or '-')
-    if len(exe.split()) != 1:
+    if not exe or re.search(r'\s', exe):
         exe = '-'
     return ' '.join([window, start, exe, *reasons])
 

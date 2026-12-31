@@ -58,7 +58,7 @@ new_idle() { tmux new-window -d -t '=acme:' -P -F '#{window_id}' "${IDLE[@]}"; }
 # Two projects: acme with a view, and bravo. One window of acme per case.
 CASES=(control key_typed client_arrived view_marked split copy_mode piped dead renamed
     program_in_front respawned state_empty state_zero linked_elsewhere moved_away
-    member_renamed member_added closed_by_other other_server lookalike bad_argument no_answer)
+    member_renamed member_added member_imitated closed_by_other other_server lookalike bad_argument no_answer)
 tmux new-session -d -s acme -x 80 -y 24 "${IDLE[@]}"
 tmux new-session -d -t =acme -s acme_1
 tmux new-session -d -s bravo -x 80 -y 24 "${IDLE[@]}"
@@ -116,6 +116,8 @@ change() { # case: the one thing that happens between the look and the kill
         moved_away) tmux move-window -d -s "$SID:$w" -t '=bravo:' ;;
         member_renamed) tmux rename-session -t '=acme_1' acme_2 ;;
         member_added) tmux new-session -d -t =acme -s acme-copy ;;
+        # The view goes, and the holder takes a name that reads as both.
+        member_imitated) tmux kill-session -t '=acme_1' && tmux rename-session -t "$SID" "acme $VIEW_SID=acme_1" ;;
         closed_by_other) tmux kill-window -t "$SID:$w" ;;
         other_server) gen=1-1 ;;
     esac
@@ -140,6 +142,7 @@ changed() { # case: the change is there, by a reading of its own
         moved_away) [ "$(listed_in acme) $(listed_in bravo)" = "0 1" ] ;;
         member_renamed) tmux has-session -t '=acme_2' 2>/dev/null ;;
         member_added) [ "$(tmux display -p -t '=acme-copy:' '#{session_group}')" = "$GROUP" ] ;;
+        member_imitated) [ "$(tidy_members "$GROUP")|$(tmux display -p -t "$SID:" '#{session_group_size}')" = "$members|1" ] ;;
         closed_by_other) [ "$(listed_in acme)" = 0 ] ;;
         other_server) [ "$gen" != "$(tmux display -p '#{start_time}-#{pid}')" ] ;;
     esac
@@ -151,6 +154,7 @@ after() { # case: put back what the next case shares
         view_marked) tmux set-option -u -t '=acme_1:' @view; tmux select-window -t "=acme_1:$FIRST" ;;
         member_renamed) tmux rename-session -t '=acme_2' acme_1 ;;
         member_added) tmux kill-session -t '=acme-copy' ;;
+        member_imitated) tmux rename-session -t "$SID" acme; tmux new-session -d -t =acme -s acme_1 ;;
     esac
 }
 
@@ -197,6 +201,11 @@ assert_eq "$(answer_for linked_elsewhere)"   "SKIPPED 1" "rule 1: linked into a 
 assert_eq "$(answer_for moved_away)"         "SKIPPED 0" "rule 1: moved to another project: the target is gone, the window lives there"
 assert_eq "$(answer_for member_renamed)"     "SKIPPED 1" "rule 1: a member of the group renamed"
 assert_eq "$(answer_for member_added)"       "SKIPPED 1" "rule 1: a session that is not a view joined the group"
+# The holder has another name while it is asked, so its listing by name is
+# empty; the window is looked for once the names are back.
+assert_eq "$(answer_for member_imitated)"    "SKIPPED 0" "rule 1: one member left, under a name that reads as the two there were"
+assert_eq "$(w=${W[member_imitated]}; listed_in acme)" "1" "rule 1: the window of that case is still there"
+VIEW_SID=$(tmux display -p -t '=acme_1:' '#{session_id}')
 assert_eq "$(answer_for closed_by_other)"    "SKIPPED 0" "gone: someone else closed it"
 assert_eq "$(answer_for other_server)"       "SKIPPED 1" "another server's identity in the condition"
 

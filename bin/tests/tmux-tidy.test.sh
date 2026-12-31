@@ -467,8 +467,10 @@ for command in list-sessions list-windows; do
     SHIM_FAIL=$command run "$TIDY" acme
     assert_eq "$(outcome)" "4 [] 1" "tmux fails at $command"
 done
+# The screen is asked for with the same command, and an answer of a call
+# that failed is not a screen that was read.
 SHIM_FAIL=display-message run "$TIDY" acme
-assert_eq "$(outcome)" "0 [$(both 'keep  1.unread')] 0" "tmux fails when it is asked for the members of the group"
+assert_eq "$(outcome)" "0 [$(both 'keep  1.unread 10.unread')] 0" "tmux fails when it is asked for the members of the group, and for the screen"
 SHIM_HANG=list-windows run timeout 10 "$TIDY" acme
 assert_eq "$(outcome)" "4 [] 1" "tmux does not answer"
 cat > "$T/stand-in/tmux-tidy-look" <<EOF
@@ -485,6 +487,9 @@ if [ "\$LOOK" = once ]; then [ ! -e "$T/stand-in/looked" ] || exit 1; : > "$T/st
     not_known) awk '{ \$2 = \$3 = "-"; print \$0, "5.unread" }' ;;
     new_word) sed 's/\$/ 9.new 5.unread/' ;;
     silent) cat > /dev/null ;;
+    bare) awk '{ \$2 = \$3 = "-"; print }' ;;
+    broken) awk '{ print; print " 8.child" }' ;;
+    differs) awk '{ print; \$2 = 1; print }' ;;
 esac
 [ "\$LOOK" != fails ]
 EOF
@@ -505,6 +510,15 @@ look_that not_known
 assert_eq "$(outcome)" "0 [$(both 'keep  5.unread')] 0" "what the look does not know is not compared, and its own word keeps the window"
 look_that new_word
 assert_eq "$(outcome)" "0 [$(both 'keep  5.unread 9.new')] 0" "a word the script does not know keeps the window"
+# The script does not rest on the look saying 5.unread itself, nor on its
+# answer being whole: a reason that slid onto a line of its own (a path that
+# ends in a line break did that) would otherwise be lost, and the window with it.
+look_that bare
+assert_eq "$(outcome)" "0 [$(both 'keep  5.unread')] 0" "a value the look does not know keeps the window, whatever the look says of it"
+look_that broken
+assert_eq "$(outcome)" "4 [] 1" "an answer of the look with a line that is no record is no answer"
+look_that differs
+assert_eq "$(outcome)" "0 [$(both 'keep  5.unread')] 0" "two answers for one window that do not agree keep it"
 rm -f "$T/inherited"
 exec 9>"$T/lock"
 lines=$(LOOK=passes_on PATH="$T/stand-in:$PATH" tidy_candidates acme -)

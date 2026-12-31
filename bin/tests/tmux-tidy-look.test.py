@@ -141,6 +141,11 @@ class Texts(unittest.TestCase):
         self.assertEqual(line(exe='/opt/my shell/bash'), '@4 5 - 5.exe 9.mode')
         self.assertEqual(line(exe='/usr/bin/bash (deleted) (deleted)'), '@4 5 - 5.exe 9.mode')
         self.assertEqual(line(exe='/tmp/a\nb'), '@4 5 - 5.exe 9.mode')
+        # White space at the end is white space too: a line break there would
+        # put the reasons on a line of their own, which the reader loses.
+        for end in '\n', ' ', '\t', '\r', '\x0b':
+            with self.subTest(end):
+                self.assertEqual(line(exe='/tmp/bash' + end), '@4 5 - 5.exe 9.mode')
         self.assertEqual(line(exe=None), '@4 5 - 5.exe 9.mode')
         self.assertEqual(line(starttime=None), '@4 - /usr/bin/bash 5.exe 9.mode')
 
@@ -224,19 +229,21 @@ class Pass(unittest.TestCase):
             with self.subTest(errno.errorcode[code]):
                 self.assertEqual(self.run_pass(links={'/fd/1': errno.EACCES}, again=failing(read_text, {'/stat': code})), [])
 
-    def test_some_links_refused_by_a_process_that_has_ended_are_not_counted(self):
+    def test_some_links_refused_by_a_process_that_has_ended_leave_those_that_were_read(self):
         def ended(path):
             self.child.stdin.write(b'\n')  # what it waits for; it ends, and stays until it is reaped
             self.child.stdin.flush()
             os.waitid(os.P_PID, self.child.pid, os.WEXITED | os.WNOWAIT)
             return read_text(path)
-        self.assertIsNone(self.files(links={'/fd/1': errno.EACCES}, again=ended))
+        self.assertEqual(self.files(links={'/fd/1': errno.EACCES}, again=ended), [self.links[0], self.links[2]])
 
-    def test_some_links_refused_by_a_process_that_is_ending_are_not_counted(self):
+    def test_some_links_refused_by_a_process_that_is_ending_leave_those_that_were_read(self):
         # Not a zombie yet: only the kernel's exiting flag tells it from one that lives.
+        # A link that was read is a fact, a terminal among them: it still counts.
         for code in (errno.EACCES, errno.EPERM):
             with self.subTest(errno.errorcode[code]):
-                self.assertIsNone(self.files(links={'/fd/1': code}, again=with_flags(lambda flags: flags | 0x4)))
+                self.assertEqual(self.files(links={'/fd/1': code}, again=with_flags(lambda flags: flags | 0x4)),
+                                 [self.links[0], self.links[2]])
                 self.assertIsNone(self.run_pass(links={'/fd/1': code}, again=with_flags(lambda flags: 0xffffffff & ~0x4)))
 
     def test_some_links_refused_and_no_second_reading_fails_the_pass(self):
