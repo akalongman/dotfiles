@@ -144,8 +144,22 @@ _fail() {
 UTILS=(bash jq git timeout setsid realpath mktemp date cat rm rmdir mv cp mkdir sleep sed awk
     grep sort wc head tail tr dirname basename env ln chmod touch ps id cmp sha256sum cut ls script)
 if ! mkdir "$BIN_ROOT" "$BIN_ROOT/utils" "$BIN_ROOT/sentinels"; then exit 2; fi
+# The program the suite links for a name: the first on PATH that is not in
+# an rm-guard folder. An agent session's shell puts a wrapper for rm there,
+# first on PATH, which starts rm by name again; behind a case's own
+# stand-in for rm (mk_hold) the two hand each call back and forth until the
+# wrapper gives up and removes nothing.
+real_util() { # name
+    local p
+    while IFS= read -r p; do
+        case "$p" in */rm-guard/*) continue ;; esac
+        printf '%s\n' "$p"
+        return 0
+    done < <(type -aP "$1")
+    return 1
+}
 for u in "${UTILS[@]}"; do
-    p="$(type -P "$u")"
+    p="$(real_util "$u")"
     if [ -z "$p" ] || ! ln -s "$p" "$BIN_ROOT/utils/$u"; then
         printf 'ext-run.test: cannot link %s\n' "$u" >&2
         exit 2
@@ -6917,6 +6931,8 @@ assert_eq "$(grep -c -E 'timeout 30m|codex exec --skip-git' "$SKILL/SKILL.md")" 
 CASE_NAME=end
 assert_eq "$(cat "$SENTINEL_LOG" 2>/dev/null)" "" "no case reached a sentinel"
 assert_eq "$(cat "$TROUBLE_LOG" 2>/dev/null)" "" "no fake ran into trouble"
+assert_eq "$(p="$(realpath -- "$BIN_ROOT/utils/rm")" && case "$p" in */rm-guard/*) echo wrapper ;; *) echo program ;; esac)" program \
+    "the linked rm is the program, not a session's wrapper"
 if [ -s "$ROOT/subshell-fails" ]; then
     n="$(wc -l < "$ROOT/subshell-fails")"
     TESTS_RUN=$((TESTS_RUN + n))
