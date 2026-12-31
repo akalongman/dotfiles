@@ -25,8 +25,10 @@ itself.
 A statement about OpenCode's behaviour is marked by its ground: "seen" on
 OpenCode 2.6.7, in the evidence of 2026-12-31; "read" in its source at
 v2.6.7, and not seen in a run; or "on 1.19.0", with a date, for the
-version used before, not tried on 2.6.7. One without a mark is about
-the runner and what it passes on.
+version used before, not tried on 2.6.7. The runs that were seen had the
+read agent as it was until that evening, which also had a few shell
+commands; no run has been seen without them yet. A statement without a
+mark is about the runner and what it passes on.
 
 ## Aliases
 
@@ -52,9 +54,11 @@ not. The runner passes each CLI's own flag or agent for the level.
 
 What stops a write at the read level is stated in one of three words.
 Enforced: a boundary outside the model stops the write, whatever the
-model tries. Fenced: rules stop the forms of a write they recognise, and
-other forms get through. Instructed: the model is told not to write, and
-nothing else stops it.
+model tries. Fenced: the CLI's own rules leave the model no tool that
+writes. Rules are not a sandbox: a write could still come through a fault
+in the CLI, or through a tool that an update attaches to an action the
+rules allow. Instructed: the model is told not to write, and nothing else
+stops it.
 
 | CLI | Read level | Edit level | What the read level rests on |
 |---|---|---|---|
@@ -87,68 +91,67 @@ tree ignores the working directory (see step 7), and the report
 compares the working tree with it.
 
 OpenCode runs at the read level only. Rules cannot fence an agent that
-may edit: they are held against a shell command's text as the model
-wrote it, so an agent with the whole shell gets around them, and the
-permission to edit also brings a tool that removes another worktree of
-the project (both read). The level comes back when the runner has an
-operating-system sandbox. When the user asks OpenCode for changes to
-files, say so and offer Codex or agy for the edit; the runner refuses
-the run otherwise (`usage_error`).
+may edit: the permission to edit also brings a tool that removes another
+worktree of the project (read), and rules do not hold a shell (below).
+The level comes back when the runner has an operating-system sandbox.
+When the user asks OpenCode for changes to files, say so and offer Codex
+or agy for the edit; the runner refuses the run otherwise
+(`usage_error`).
 
 OpenCode's permissions are rules of an agent, which each run injects as
 its only configuration (`OPENCODE_CONFIG_CONTENT`, see "What each CLI is
-given"). The first rule denies everything. Those after it open file
-reading, the `glob` and `grep` tools, the outside directories the run
-was given, and a short list of read-only shell commands, without output
-redirection and without the `find`, `git` and `rg` options that write
-files or run programs. The last rule that matches decides (read), so
-before every attempt the runner asks OpenCode how it resolves the agent
-(`opencode debug agents`, no model call) and ends the run
+given"). The first rule denies everything. Those after it open three
+tools, the file-reading tool, `glob` and `grep`, and the outside
+directories the run was given. The last rule that matches decides
+(read), so before every attempt the runner asks OpenCode how it resolves
+the agent (`opencode debug agents`, no model call) and ends the run
 `prerequisite_failed` unless these rules stand there in order, only
-denies follow them and the system text is the injected one. The shipped
-file passes on 2.6.7, with and without outside directories (seen).
+denies follow them and the system text is the injected one. On 2.6.7
+that check passed with and without outside directories (seen).
 
-What the fence promises, by mechanism; the runs seen (`qwen`) had a
-smaller agent of the same shape, with `ls` and `cat` as its commands:
+What the fence promises, by mechanism; "seen" here means with both
+aliases:
 
 | Mechanism | At the read level | Ground |
 |---|---|---|
-| Tools that write files, reach the web, start subagents, load skills, ask the user or manage sessions and worktrees | not offered to the model | read. Seen: asked for its tools, the model named `glob`, `grep`, `read` and `shell` only |
-| The file-reading tool | opens files of the project and of the outside directories given, but no `*.env` or `*.env.*` (`*.env.example` is open) | seen: a file of the project was read, one outside refused with `Permission denied: external_directory`. Read: the rest |
-| The `glob` and `grep` tools | search the same places; `grep` shows what a `.env` file there holds | read |
-| Shell commands | only those on the list, in the forms its patterns recognise; they read outside the project and in `.env` files too | seen: `ls -la` ran, `touch` was refused with `Permission denied: shell`. Read: the rest |
+| Tools that write files, reach the web, start subagents, load skills, ask the user or manage sessions and worktrees | not offered to the model | seen: asked for their tools, the models named `glob`, `grep`, `read` and `shell`, which the agent still had, and no other |
+| A shell | not offered to the model | read: the first rule denies it and none after it opens it |
+| The file-reading tool | opens files of the project and of the outside directories given, but no `*.env` or `*.env.*` (`*.env.example` is open) | seen: a file of the project and one of a given directory were read, one outside was refused with `Permission denied: external_directory`, and `.env` with `Permission denied: read`. Read: the other names |
+| The `glob` and `grep` tools | search the same places; `grep` shows what a `.env` file there holds | seen: `grep` printed a line of `.env`. Read: the rest |
 
-Four ways through the fence are known, none of them tried on 2.6.7. A
-write shaped to get past the patterns, by an option written in another
-form or a redirection that OpenCode's reading of the command leaves out
-(read), is stopped only by the agent's instructions. An allowed command
-runs the helper programs that git config names, for example the external
-diff or text-conversion driver of `git diff`; only the owner's own
-configuration can name one, because a cloned repository cannot. A shell
-command reads any absolute path the owner can read, because OpenCode
-asks only about the directory a command starts in or changes to (read).
-And the file-reading tool follows a symbolic link out of the project,
-because it judges the path as written (read); on 1.19.0 it went through
-one link on 2026-11-16 (`deepseek`, `qwen`) and through two in a row on
-2026-11-20 (`qwen`). The runner does not look for such links; step 3
-says how the session finds one that leads into a protected directory,
-and a bundle built by step 3's rules holds none.
+Two ways past the fence stay open, both for reading. The file-reading
+tool follows a symbolic link out of the project, because it judges the
+path as written: both aliases read a file outside through one (seen, as
+on 1.19.0 on 2026-11-16). `glob` and `grep` follow a link in the path
+they are told to search, not one they meet on the way (read). And `grep`
+shows a `.env` file (seen), one that git ignores too: a search of a
+directory passes over an ignored file, but one that names the file in
+`path`, or matches it by `include`, does not (read). The runner looks
+for neither such links nor such files; step 3 says how the session finds
+both, and a bundle built by its rules holds none.
 
-What the model gets of something long differs by OpenCode's tool (all
-read). The file-reading tool gives a text file in pages of at most 2,000
-lines or 50 KiB and names the line to go on from, so a long plan needs
-no splitting; only a single line over 50 KiB is cut, to its first 2,000
-characters. `grep` and `glob` give the first 100 results, or as many as
-the model asks for (`grep` at most 50 KiB of them), and say when there
-are more, but have no next page. A shell command's output over 2,000
-lines or 50 KiB loses its middle, so give a reviewer a long diff as a
-file, not as a command to run. The model gets the two ends and the path
-of a file under `~/.local/share/opencode/shell` that holds the whole.
-The file-reading tool, `grep` and `glob` may not open that file (on
-1.19.0, 2026-11-13, the rules let the first do so), and the runner
-refuses its folder as `--allow-dir`; a shell command on the list, `tail`
-for example, can, with its own output cut the same way. What a model
-does with a page or a cut output was not looked at.
+Why there is no shell. Until 2026-12-31 the agent had a list of allowed
+commands, and the list did not hold. It allowed `find *` and denied
+`find *-exec*`. Asked to in a test, `qwen` ran
+`find . -ex""ec <program>`: OpenCode held the text against the list,
+found no `-exec` in it and allowed it, and the shell removed the quotes
+and started the program (seen). A rule judges the text of a command, the
+shell its meaning, so no list closes this. Do not put one back: a shell
+can return with an operating-system sandbox, not with better patterns.
+
+What the model gets of something long differs by tool. The file-reading
+tool gives a text file in pages of at most 2,000 lines or 50 KiB and
+names the line to go on from, so a long plan or diff needs no splitting:
+of a file of 3,001 lines `qwen` got the first 2,000 and that notice, and,
+asked for the last line, went on with an offset of its own choice (seen;
+the 50 KiB are read). `grep` and `glob` give the first 100 results, or
+as many as the model asks for (`grep` at most 50 KiB of them), and say
+when there are more, but have no next page (the first 100 and the notice
+of `grep` seen with `qwen`, the rest read). A single line over 50 KiB is
+cut to its first 2,000 characters. The model has no way to the rest of
+it, but for the 2,000 characters around a match that `grep` shows (read),
+so break the line up before you hand such a file over: a minified script,
+or JSON on one line.
 
 A resume always runs at the read level, whatever the level of the first
 attempt; for agy that, too, is an instruction only.
@@ -175,15 +178,16 @@ Hard rules:
 
 The four reviewers do not start equal. "Loaded" below means that the CLI
 puts the item in front of the model without the prompt asking for it.
-OpenCode's column names what the runner sets and what follows (read).
+OpenCode's column names what the runner sets and what follows: seen with
+`qwen` where it says so, otherwise read.
 
 | | Codex | agy | OpenCode |
 |---|---|---|---|
 | Owner's global `~/.claude/CLAUDE.md` | no | no sign of it | not loaded (`OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1`) |
 | Project `CLAUDE.md` | no | not checked | not loaded (the same variable) |
-| Project `AGENTS.md` | loaded (seen in an older session) | not checked | not loaded at the start (`OPENCODE_CONFIG_PROJECT_DISABLE=1`), but those of folders below the working directory are added while files are read (below) |
+| Project `AGENTS.md` | loaded (seen in an older session) | not checked | not loaded at the start (`OPENCODE_CONFIG_PROJECT_DISABLE=1`), but that of a folder below the working directory is added once a file there is read (both seen; see below) |
 | Skills | kept out by `-c skills.include_instructions=false`: asked for its skills on 2026-11-15, Codex named none with it and 33 without it | `--disable-slash-commands`, which its help describes as turning off slash command and skill expansion in print mode; what agy loads from the superpowers plugin in its config directory was not established | not offered: the agent's first rule keeps the skill tool and the skills' descriptions from the model, and `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1` leaves out `.claude` skills |
-| Plugins | its own | not checked | none but the built-in ones, and no MCP server: the project's configuration is off (`OPENCODE_CONFIG_PROJECT_DISABLE=1`) and the owner's kept out (`OPENCODE_CONFIG_DIR` names an empty folder) |
+| Plugins | its own | not checked | none but the built-in ones, and no MCP server. The project's configuration is off (`OPENCODE_CONFIG_PROJECT_DISABLE=1`): a plugin and a local MCP server that a project declared started without that variable and did not start with it (seen). The owner's is kept out: `OPENCODE_CONFIG_DIR` names an empty folder of the runner's, whatever folder the caller's variable names |
 
 The runner passes all of these on every attempt, first, resume and
 continue: the flags of Codex and agy from `scripts/ext-run.conf`,
@@ -203,7 +207,7 @@ What stays unequal:
 - Codex loads a project's `AGENTS.md` by itself. OpenCode does so only
   in part: after it has read a file of the project, it adds the
   `AGENTS.md` of each folder between that file and the working directory
-  (read). So the one in `src/` reaches the model once it reads
+  (seen for one folder). So the one in `src/` reaches the model once it reads
   `src/main.c`, and the one in the working directory itself does not. A
   project's `CLAUDE.md` reaches a reviewer only when the prompt names it.
   So the prompt names the project's instruction files by path for every
@@ -310,7 +314,41 @@ inside or contains a protected directory (see step 6), since it writes
 there.
 The skill never deletes a run directory; the owner does.
 
-### 3. Build a bundle when the material calls for one
+### 3. Prepare the material, in a bundle when it calls for one
+
+Git's part. OpenCode's reviewers have no shell, so nothing they are
+given lets them ask git for a log or a diff. The session writes what the
+task needs of git into files, for every reviewer of the run, since they
+share one prompt. For a git range or uncommitted changes, make the
+directory `<run>/material` and write the log and the diff into it.
+`<dir>` is the project directory and `<range>` a range such as
+`HEAD~3..HEAD`:
+
+```
+git -C <dir> -c diff.relative=false log --no-color --no-decorate --no-show-signature --format=medium --name-status <range> > <run>/material/log.txt
+git -C <dir> -c diff.relative=false diff --no-color --no-ext-diff --no-textconv <range> > <run>/material/diff.txt
+```
+
+The flags keep the text the same whatever the owner's git configuration
+says about colour, an external diff, text conversion or relative paths. For
+the commits of a branch that `main` has moved past, the log takes
+`main..HEAD` and the diff `main...HEAD`. For uncommitted changes the diff
+takes `HEAD` in place of the range, and there is no log; an untracked
+file is in no diff, so the prompt names it. A blame, or a file as it was
+in an older commit, goes into the same directory. When there is a bundle
+(below), all of these files go into it instead.
+
+Worked example: a review of the last three commits of `/home/me/shop`
+starts in that directory. `<run>/material` is passed with `--allow-dir`,
+and so it also stands under "Outside the project" in the prompt (step 4):
+
+```
+# Where to look
+The project, /home/me/shop. What its last three commits changed is in <run>/material/diff.txt, their messages are in <run>/material/log.txt. Read the changes there, and the files as they are now in the project.
+/home/me/shop/CLAUDE.md
+Outside the project:
+<run>/material
+```
 
 A bundle is a directory inside the run directory, `<run>/bundle` for
 example, that holds copies of everything the task needs: the material
@@ -324,13 +362,13 @@ Use one when the material lives in the dotfiles work tree (its top is the
 home directory, so an OpenCode run started anywhere in it is refused) or
 inside a protected directory (see step 6), when one file is needed from a
 directory that must not be opened as a whole, for OpenCode when the
-project or an outside directory holds a symbolic link that leads into a
-protected directory (below), and for agy when a path falls outside its
-file-reading rules. Worked example: a review of this skill. Its directory
-lies in the dotfiles work tree, so the session copies `SKILL.md`,
-`scripts/`, `prompts/`, the design and the rule file it is checked
-against into `<run>/bundle`, runs `git init` there, and starts every
-reviewer from `<run>/bundle`.
+project or an outside directory holds a file with real secrets, or a
+symbolic link that leads into a protected directory (both below), and for
+agy when a path falls outside its file-reading rules. Worked example: a
+review of this skill. Its directory lies in the dotfiles work tree, so
+the session copies `SKILL.md`, `scripts/`, `prompts/`, the design and the
+rule file it is checked against into `<run>/bundle`, runs `git init`
+there, and starts every reviewer from `<run>/bundle`.
 
 Links into a protected directory. The runner checks the project boundary
 and each outside directory by their own paths (step 6), not the links
@@ -377,7 +415,53 @@ and not from `git ls-files`. The path is a tracked file without
 credentials now; the listing still decides for every run, since other
 links under `home/` lead outside the checkout.
 
-Rules for building it:
+Files with secrets. What a model reads goes to the provider that hosts
+it, and an OpenCode reviewer's `grep` shows even a `.env` file (see
+"Levels"). So a project or an outside directory that holds a file with
+real secrets is given to an OpenCode reviewer only as a bundle that
+leaves the file out. Before an OpenCode run the session lists the usual
+names of such files under the project boundary (the top of the git work
+tree, see step 6), under each outside directory, and under each directory
+outside them that the links listed above lead to. This prints names,
+never contents, and the files that git ignores too:
+
+```
+find -H <dir> -mindepth 1 \( -name .git -o -name node_modules -o -name vendor \) -prune -o \
+  ! -type d ! -name '*.env.example' \( -name '*.env' -o -name '*.env.*' -o -name .envrc \
+  -o -name '*.pem' -o -name '*.key' -o -name '*.p12' -o -name '*.pfx' -o -name '*.jks' -o -name '*.keystore' \
+  -o -name 'id_rsa*' -o -name 'id_ecdsa*' -o -name 'id_ed25519*' \
+  -o -iname '*credentials*' -o -iname 'secrets.*' -o -name auth.json -o -name .netrc -o -name .npmrc \
+  -o -name .pypirc -o -name .pgpass -o -name '*.tfvars' -o -name '*.tfstate' \) -print
+```
+
+It does not look into `.git`, `node_modules` and `vendor` below `<dir>`,
+and leaves `.env.example` out. A directory it could not open is named on
+standard error, and the list is then not complete. A listed file counts
+as real unless its name and place make it plainly an example
+(`.env.sample`, a key under `tests/fixtures`) or the owner says otherwise;
+it is never opened to find out. The list goes by name, so a password in
+`config.php` is not on it: leave out what else you know to hold one.
+
+A diff can show what is no longer on disk: the diff of a range that
+deletes a committed `config/prod.env` holds its lines. So look first at
+the names the range touches, with
+`git -C <dir> -c diff.relative=false diff --name-status <range>`. A file
+with secrets among them is left out of both the log and the diff, by this
+between the range and the `>` of each command, with the path from the top
+of the work tree and one `:(top,exclude)` for each file:
+
+```
+-- ':(top)' ':(top,exclude)config/prod.env'
+```
+
+Worked example: another project, `/home/me/bills`, has a `.env` that git
+ignores, and all four reviewers are asked about its last three commits.
+The listing prints `/home/me/bills/.env`, so the session copies the files
+under review and what they are checked against into `<run>/bundle`,
+without that file, writes `log.txt` and `diff.txt` there, and starts the
+runs from the bundle.
+
+Rules for building a bundle:
 
 - copy files and directories following symbolic links, so that no link
   leads out of the bundle;
@@ -389,11 +473,14 @@ Rules for building it:
   they lead to into the bundle. A link met in a linked directory is left
   out by copying that directory, without it, in place of the link that
   leads there;
-- never copy a credential file, and never a whole protected directory;
+- never copy a file with real secrets, and never a whole protected
+  directory; run the listing of such files on the finished bundle too,
+  since a copy that followed a link can have brought one along, and take
+  out each real one it prints;
 - never copy a `.git` directory or file, which would lead back to the
   original repository. A review of a git range or of uncommitted changes
-  gets the diff written into the bundle as a file, beside the full text
-  of the files it touches;
+  gets the log and the diff written into the bundle as files, by the
+  commands above, beside the full text of the files they touch;
 - the prompt names the copies, says that they are copies and where each
   came from, and says that paths inside the material which point at the
   originals need not be opened;
@@ -402,9 +489,10 @@ Rules for building it:
 
 A bundle is a snapshot, not isolation. A reviewer cannot see what changed
 after the copy. Codex and agy can still open the originals by their
-paths, and agy writes files of its own outside the working directory. The
-bundle decides what OpenCode is granted and what every reviewer is
-pointed at, nothing more. An edit-level task is never run from a bundle.
+paths, a file with secrets that the bundle leaves out included, and agy
+writes files of its own outside the working directory. The bundle decides
+what OpenCode is granted and what every reviewer is pointed at, nothing
+more. An edit-level task is never run from a bundle.
 
 ### 4. Write `<run>/prompt.md`
 
@@ -419,7 +507,7 @@ this session, so the prompt stands alone:
 <what the CLI cannot get from the files, or "Nothing to add.">
 
 # Where to look
-<the project directory or the bundle; the files, directories or git range to read>
+<the project directory or the bundle; the files and directories to read, among them git's log and diff as step 3 wrote them>
 <the project's instruction files that bear on the task, by path>
 Outside the project:
 <one absolute directory per line: exactly the list passed with --allow-dir>
@@ -437,16 +525,17 @@ Write your complete answer as your final message, after your last tool call. Tex
   conclusion tends to return it. When there is nothing to add, it says
   so.
 - `# Where to look` lists outside-project directories in a group of
-  their own, and the session passes exactly that group to the runner as
-  `--allow-dir` (step 6). It names by path the project's instruction
-  files that bear on the task (`CLAUDE.md`, `AGENTS.md`, a rules
-  directory, the capability specs), for every reviewer. The owner's
-  global instruction files address an interactive session, not a
-  reviewer: they are listed only when they are the material under
-  review, and then marked as material to review, not as instructions to
-  follow.
+  their own, `<run>/material` among them when it is used, and the session
+  passes exactly that group to the runner as `--allow-dir` (step 6). It
+  names by path the project's instruction files that bear on the task
+  (`CLAUDE.md`, `AGENTS.md`, a rules directory, the capability specs),
+  for every reviewer. The owner's global instruction files address an
+  interactive session, not a reviewer: they are listed only when they are
+  the material under review, and then marked as material to review, not
+  as instructions to follow.
 - Name files by path; never paste their contents or a diff into the
-  prompt (a diff goes into a bundle as a file).
+  prompt, and never give a git range or a command in place of a file: a
+  reviewer without a shell can do nothing with either (step 3).
 - `# What to return` ends with the closing instruction shown above, word
   for word: OpenCode's answer is the text of its last message, after the
   parts of the same reply that the output limit cut before it, and other
@@ -536,12 +625,14 @@ show each on its own.
 
 Outside directories. They must be absolute directories: a single file
 cannot be granted, so name the directory that holds it, or copy the file
-into a bundle. OpenCode is granted them for reading.
+into a bundle. OpenCode is granted them for reading, so before an
+OpenCode run list the files with secrets under each (step 3): what the
+task needs of a directory that holds one goes into a bundle.
 For OpenCode the runner also refuses the root and every directory
 directly under it (`/tmp`, `/etc`, `/home`), `/var/tmp`, the home
 directory or an ancestor of it, a canonical name that holds `*`, `?`,
 `{`, `}` or a backslash (OpenCode's rules or its configuration would
-read them as something else), and any directory that
+read them as something else: read), and any directory that
 is, lies inside or contains a protected directory. Protected are the
 settings, state and credential directories of the three CLIs
 (`~/.codex`, `~/.gemini`, `~/.config/opencode`,
@@ -596,7 +687,8 @@ started a second after another failed with `database is locked`; whether
 the gap prevents it is not established. A run now starts OpenCode for its
 checks too, on the same database (read), and a check that fails on it
 ends the run `prerequisite_failed`. On 2.6.7 four such checks at a time
-ended normally (seen); two attempts at a time were not tried.
+ended normally, and so did a run of each alias started three seconds
+apart, whose attempts overlapped (seen).
 
 agy's prompt copy. For agy the runner writes `<run>/agy-prompt.md` once:
 `prompt.md` followed by the shell commands agy's settings allow, the
@@ -633,15 +725,11 @@ OpenCode's private server, `opencode serve --stdio`, is a child of the
 CLI in a session of its own (seen). The runner notes it in
 `<p>.lock/server` and stops it too: after a signal with TERM, otherwise
 only once it has had ten seconds to leave, and in the end with KILL. On
-2.6.7 it was gone a second after the CLI's process group got TERM, and a
-second after it got KILL (one run each, seen). The runner does not look
-for what can still escape: a shell command of the model, which runs
-under a helper process that ends it with the server, when that helper
-could not start and the server had to be killed (read); a background
-child of a shell command that had ended successfully, which OpenCode
-leaves alone (read); and a server that starts too shortly before its
-command's end to be noted. At the read level the list of shell commands
-is short and read-only.
+2.6.7 it was gone within about two seconds of a reached limit, of a TERM
+to the runner and of a KILL to the CLI's process group (one run each,
+seen). The runner looks for nothing below that server, so a process that
+the server started and that outlives it is not found. Nor is a server
+that starts too shortly before its command's end to be noted.
 
 After a signal. One that
 arrives before or while the CLI runs ends the run as `cancelled`, unless
@@ -1042,11 +1130,12 @@ After the first line, as they apply:
   failed attempt, which may be cut off, never as the answer;
 - denied calls, verbatim from `denied` (the attempt, the tool, its input
   and the error), and what the task lost by them. For OpenCode these are
-  the calls its rules refused; a command that the system refused
-  (`cat: x: Permission denied`) is not among them. A read or a search
-  refused outside the project works in a new run that is given that
-  directory (`--allow-dir`), or from a bundle; no run opens a shell
-  command outside the list, or a `.env` file for the file-reading tool;
+  the calls its rules refused (seen). A call of a tool the model does not
+  have, a shell for example, fails with other words and is in the trace
+  alone (read). A read or a search refused outside the project works in a
+  new run that is given that directory with `--allow-dir` (seen for a
+  read), unless step 6 rules the directory out, or from a bundle; no run
+  opens a `.env` file for the file-reading tool;
 - skipped trace lines (`attempts[].skipped_lines` above 0): lines of the
   trace that did not begin with `{`, such as a warning, which the runner
   skipped;
@@ -1116,10 +1205,6 @@ On
 Windows the runner would run in Git Bash, where the `timeout` on PATH
 must be Git Bash's copy, not `C:\Windows\System32\timeout.exe`, which is
 a different program. Neither macOS nor Git Bash on Windows was checked.
-The OpenCode agent file lists POSIX commands (`ls`, `cat`, `grep`,
-...), while OpenCode on Windows runs the shell that `SHELL` names and
-without one takes PowerShell before Git Bash (read), so `SHELL` has to
-name Git Bash's `bash.exe` there.
 
 ## Prerequisite
 

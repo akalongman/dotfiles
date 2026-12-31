@@ -142,7 +142,7 @@ _fail() {
 # Step 3: every program the runner, the fake and the suite call, linked by its
 # own name; and the sentinels.
 UTILS=(bash jq git timeout setsid realpath mktemp date cat rm rmdir mv cp mkdir sleep sed awk
-    grep sort wc head tail tr dirname basename env ln chmod touch ps id cmp sha256sum cut ls script)
+    grep sort wc head tail tr dirname basename env ln chmod touch ps id cmp sha256sum cut ls find script)
 if ! mkdir "$BIN_ROOT" "$BIN_ROOT/utils" "$BIN_ROOT/sentinels"; then exit 2; fi
 # The program the suite links for a name: the first on PATH that is not in
 # an rm-guard folder. An agent session's shell puts a wrapper for rm there,
@@ -8915,6 +8915,41 @@ for x in --pure --variant CONTEXT.md OC_TESTED_VERSION ext-edit; do
     assert_eq "$(grep -c -F -- "$x" "$SKILL/SKILL.md")" 0 "SKILL.md does not name $x"
 done
 assert_eq "$(grep -c -F 'OpenCode runs at the read level only' "$SKILL/SKILL.md")" 1 "OpenCode's only level is stated"
+assert_eq "$(grep -c -F 'list of read-only shell commands' "$SKILL/SKILL.md")" 0 "SKILL.md gives OpenCode's read agent no shell list"
+assert_eq "$(grep -c -F "OpenCode's reviewers have no shell" "$SKILL/SKILL.md")" 1 "that OpenCode's reviewers have no shell is stated"
+
+# The command SKILL.md gives for listing the files with secrets under a
+# directory is run as it stands there: it prints their paths, the ones git
+# ignores included, and nothing they hold. An example file and what lies in
+# node_modules or vendor are left out, unless the directory itself has such a
+# name: an empty answer would read as "no secrets here".
+new_case skill-secrets-listing
+mapfile -t found < <(fenced_lines "$SKILL/SKILL.md" | grep -E '^find .*\.env')
+assert_eq "${#found[@]}" 1 "skill-secrets-listing: SKILL.md shows one command that looks for .env files"
+listed() { # dir: what the command prints for it, sorted, its standard error included
+    local d="$1"
+    bash -c "${found[0]//<dir>/\"\$1\"}" listed "$d" 2>&1 | LC_ALL=C sort
+}
+if [ "${#found[@]}" = 1 ]; then
+    assert_contains "${found[0]}" ' <dir> ' "skill-secrets-listing: the command takes a directory"
+    d="$CASE/proj"
+    fixture_repo "$d"
+    mkdir -p "$d/app" "$d/node_modules/p" "$d/vendor/q" "$CASE/node_modules" "$CASE/vendor" "$CASE/elsewhere"
+    printf 'local.env\n' > "$d/app/.gitignore"
+    for f in "$d/.env" "$d/.env.local" "$d/.env.example" "$d/key.pem" "$d/app/local.env" "$d/app/main.c" \
+        "$d/node_modules/p/.env" "$d/vendor/q/key.pem" "$CASE/node_modules/.env" "$CASE/vendor/.env" "$CASE/elsewhere/real"; do
+        printf 'CONTENT\n' > "$f"
+    done
+    ln -s "$CASE/elsewhere/real" "$d/app/.env"
+    assert_eq "$(git -C "$d" check-ignore app/local.env)" app/local.env "skill-secrets-listing: git ignores one of the files"
+    x="$(listed "$d")"
+    assert_eq "$x" "$(printf '%s\n' "$d/.env" "$d/.env.local" "$d/app/.env" "$d/app/local.env" "$d/key.pem")" \
+        "skill-secrets-listing: the .env files, a link with such a name, the ignored one and the key, by path alone"
+    assert_lacks "$x" CONTENT "skill-secrets-listing: no content"
+    for n in node_modules vendor; do
+        assert_eq "$(listed "$CASE/$n")" "$CASE/$n/.env" "skill-secrets-listing: a directory that is itself named $n"
+    done
+fi
 
 # ---------------------------------------------------------------------------
 # Step 7: the end of the suite.
