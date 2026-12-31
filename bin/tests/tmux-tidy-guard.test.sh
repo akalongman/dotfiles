@@ -58,7 +58,7 @@ new_idle() { tmux new-window -d -t '=acme:' -P -F '#{window_id}' "${IDLE[@]}"; }
 # Two projects: acme with a view, and bravo. One window of acme per case.
 CASES=(control key_typed client_arrived view_marked split copy_mode piped dead renamed
     program_in_front respawned state_empty state_zero linked_elsewhere moved_away
-    member_renamed member_added closed_by_other other_server bad_argument no_answer)
+    member_renamed member_added closed_by_other other_server lookalike bad_argument no_answer)
 tmux new-session -d -s acme -x 80 -y 24 "${IDLE[@]}"
 tmux new-session -d -t =acme -s acme_1
 tmux new-session -d -s bravo -x 80 -y 24 "${IDLE[@]}"
@@ -203,6 +203,34 @@ assert_eq "$(answer_for other_server)"       "SKIPPED 1" "another server's ident
 # The holder's listing says only that the moved window left; this is where
 # it went, and it must have lived through its case.
 assert_eq "$(w=${W[moved_away]}; listed_in bravo)" "1" "rule 1: the window moved away still lives in the other project"
+
+# Rule 5, the two ends of its pattern: a program in front whose name begins
+# with one shell's name and ends with another's. It is there before the look,
+# has drawn the mark and is quiet, so every other clause of the condition
+# holds and only the pattern, matched whole, keeps the window. The same
+# pattern is in the listing of the look, which must say 5.front of it.
+cat > "$T/lookalike" <<'EOF'
+#!/usr/bin/env bash
+[ -n "${named:-}" ] || named=1 exec -a bash-ssh bash "$0"
+printf '❯ '
+while :; do sleep 600; done
+EOF
+chmod +x "$T/lookalike"
+w=${W[lookalike]}
+tmux send-keys -t "$w" "$T/lookalike" Enter
+lookalike() {
+    local state old
+    IFS='|' read -r state old < <(fact '#{window_panes} #{pane_current_command} #{cursor_x} #{automatic-rename}|#{window_activity}')
+    [ "$state" = "1 bash-ssh 2 1" ] && [ $((EPOCHSECONDS - old)) -ge 2 ]
+}
+if within lookalike && look; then
+    line=${ tidy_candidates "$SID" - "$w"; }
+    [[ " $line " == *' 5.front '* ]] && said=5.front || said="[$line]"
+    answer="$said $(gen=$GEN; ask)"
+else
+    answer="not ready"
+fi
+assert_eq "$answer" "5.front SKIPPED 1" "rule 5: a program in front whose name begins and ends like a shell's"
 
 # --- the parts of the three functions that no change of a window reaches
 assert_eq "$(tidy_members "$GROUP")" "$SID=acme $VIEW_SID=acme_1 " "members: the holder and its view, as the server lists them"

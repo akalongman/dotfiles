@@ -473,15 +473,17 @@ tidy_close() {
     return "$status"
 }
 
-# tidy_lock key seconds: takes the lock of that project, the file tmux-attach
-# and tmux-reap lock, on descriptor 9, and waits for it that long at most (0:
-# not at all). The caller closes the descriptor. Prints why it was not taken,
-# with status 1.
+# tidy_lock key seconds [shared]: takes the lock of that project, the file
+# tmux-attach and tmux-reap lock, on descriptor 9, and waits for it that long
+# at most (0: not at all). With a third argument it is taken shared: a run that
+# only looks whether someone works on the project does not stand in the way of
+# another that does the same. The caller closes the descriptor. Prints why it
+# was not taken, with status 1.
 tidy_lock() {
     if ! { exec 9>"${XDG_RUNTIME_DIR:-/tmp}/tmux-attach-$1.lock"; } 2>/dev/null; then
         echo 'the lock cannot be opened, nothing closed'
         return 1
-    elif ! flock -w "$2" 9; then
+    elif ! flock ${3:+-s} -w "$2" 9; then
         echo 'the project is busy, nothing closed'
         return 1
     fi
@@ -659,7 +661,7 @@ tidy_ask() {
 # project's name is in the question alone.
 tidy_question() {
     local gen=${1:-} client=("${@:2:3}") sid=${5:-} pressed=${6:-}
-    local lines number wid pane pid reasons project="" what question words numbers=() tuples=()
+    local lines number wid pane pid reasons project="" unread=0 what question words numbers=() tuples=()
     local -A times=()
 
     if [[ $# -ne 6 || ! $gen =~ ^[0-9]+-[0-9]+$ || ! $sid =~ ^\$[0-9]+$ || ! $pressed =~ ^@[0-9]+$ \
@@ -671,7 +673,7 @@ tidy_question() {
     case $? in
         0) ;;
         2) echo "there is no session $sid, nothing closed"; return ;;
-        *) echo 'cannot read tmux, nothing closed'; return ;;
+        *) tidy_unread; return ;;
     esac
     if [ "$TIDY_GEN" != "$gen" ]; then
         echo 'this is another tmux server, nothing closed'
@@ -685,10 +687,19 @@ tidy_question() {
     while IFS=' ' read -r number wid pane pid _ reasons; do
         # What speaks against the whole project is on every line.
         [[ ! " $reasons " =~ \ (1\.holder|1\.group|1\.unread)\  ]] || project=" (${BASH_REMATCH[1]})"
-        [ "$reasons ${times[$wid]}" = "- 1" ] || continue
+        [ "${times[$wid]}" = 1 ] || continue
+        # One that is kept for nothing but what could not be read.
+        [[ ! "$reasons " =~ ^([0-9]+\.unread\ )+$ ]] || unread=$((unread + 1))
+        [ "$reasons" = - ] || continue
         numbers+=("$number") tuples+=("$wid:$number:$pane:$pid")
     done <<< "$lines"
-    if [ "${#tuples[@]}" -eq 0 ]; then
+    if [ "${#tuples[@]}" -eq 0 ] && [ "$unread" -gt 0 ]; then
+        # Not a tidy project: nobody knows what is in those windows.
+        what="$unread windows of $TIDY_KEY"
+        [ "$unread" -ne 1 ] || what=${what/windows/window}
+        echo "$what could not be read, nothing closed"
+        return
+    elif [ "${#tuples[@]}" -eq 0 ]; then
         echo "no idle shells to close in $TIDY_KEY$project"
         return
     fi
@@ -717,7 +728,7 @@ tidy_question() {
     # it, while a key would still answer it. So none is put while the project's
     # lock is held. That narrows the window and does not close it: a closing run
     # lets the lock go before its report is shown.
-    tidy_lock "$TIDY_KEY" 0 || return
+    tidy_lock "$TIDY_KEY" 0 shared || return
     exec 9>&-
     # tmux reads a % in a question as part of a time, unless it is doubled.
     tidy_tmux confirm-before -b -t "${client[0]}" -p "${question//\%/%%}" \

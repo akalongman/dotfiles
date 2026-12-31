@@ -482,8 +482,9 @@ if [ "\$LOOK" = once ]; then [ ! -e "$T/stand-in/looked" ] || exit 1; : > "$T/st
     passes_on|fails|slow|once) cat ;;
     skips) tail -n +2 ;;
     other_start) awk '{ \$2 = 1; print }' ;;
-    not_known) awk '{ \$2 = \$3 = "-"; print }' ;;
+    not_known) awk '{ \$2 = \$3 = "-"; print \$0, "5.unread" }' ;;
     new_word) sed 's/\$/ 9.new 5.unread/' ;;
+    silent) cat > /dev/null ;;
 esac
 [ "\$LOOK" != fails ]
 EOF
@@ -498,8 +499,10 @@ look_that skips
 assert_eq "$(outcome)" "0 [$(both close | sed '1s/close/keep  5.unread 8.unread 9.unread/')] 0" "the look leaves a window out"
 look_that other_start
 assert_eq "$(outcome)" "0 [$(both 'keep  5.changed')] 0" "the pane's process is another one than in the look"
+# The look says 5.unread with every value it does not know, so such a window
+# is kept; a changed process would add 5.changed to it.
 look_that not_known
-assert_eq "$(outcome)" "0 [$(both close)] 0" "what the look does not know is not compared"
+assert_eq "$(outcome)" "0 [$(both 'keep  5.unread')] 0" "what the look does not know is not compared, and its own word keeps the window"
 look_that new_word
 assert_eq "$(outcome)" "0 [$(both 'keep  5.unread 9.new')] 0" "a word the script does not know keeps the window"
 rm -f "$T/inherited"
@@ -1136,6 +1139,16 @@ flock -n 8
 strike y
 shows "$busy" "the key, y with the lock held"
 exec 8>&-
+# Another asking run holds the lock for a moment, and shared: that is neither
+# a closing run nor a terminal that opens, and it does not keep a question
+# back. Two presses at once would otherwise put "busy" over a question.
+exec 8>"$lock_file"
+flock -s -n 8
+strike C-b T
+shows "$two" "the key: a shared hold of the lock keeps no question back"
+exec 8>&-
+strike n
+assert_ok "the key, n after a shared hold: the question goes" within drew acme-two
 # A press while the answer's run is at work: that run's message would hide a
 # second question, and a key would still answer it. So there is none.
 strike C-b T
@@ -1157,8 +1170,20 @@ assert_ok "a press during a closing run: a y after it is typed into the pane" wi
 strike C-u
 given SHIM_FAIL list-windows
 strike C-b T
-shows 'tmux-tidy: cannot read tmux, nothing closed' "the key: tmux fails at list-windows"
+unread='tmux-tidy: tmux or the processes could not be read, nothing closed'
+shows "$unread" "the key: tmux fails at list-windows"
 given SHIM_FAIL
+# The look at the processes, through the stand-in of the dry run's cases: it
+# fails, and then it ends well and names no window. Neither is a tidy project.
+given PATH "$T/stand-in:$PATH"
+given LOOK fails
+strike C-b T
+shows "$unread" "the key: the look at the processes fails"
+given LOOK silent
+strike C-b T
+shows 'tmux-tidy: 2 windows of acme-two could not be read, nothing closed' "the key: the look names no window, and that is not called nothing to close"
+given LOOK
+given PATH "$PATH"
 given SHIM_REFUSE confirm-before
 strike C-b T
 shows 'tmux-tidy: tmux did not take the question, nothing closed' "the key: tmux refuses the question"
