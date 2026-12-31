@@ -8921,13 +8921,16 @@ assert_eq "$(grep -c -F 'git blame -s' "$SKILL/SKILL.md")" 1 "a blame for a revi
 
 # The command SKILL.md gives for listing the files with secrets under a
 # directory is run as it stands there: it prints their paths, the ones git
-# ignores included, and nothing they hold. An example file and what lies in
-# .git, node_modules or vendor are left out, unless the directory itself has
-# such a name: an empty answer would read as "no secrets here".
+# ignores included, and nothing they hold. An example file, a compiled
+# assembly with its symbol file, and what lies in .git, node_modules or vendor
+# are left out, unless the directory itself has such a name: an empty answer
+# would read as "no secrets here".
 new_case skill-secrets-listing
 # The names it must print. Each pattern of the command has a name here that no
 # other pattern matches, so a pattern that is lost or mistyped fails the case;
-# a new pattern brings such a name.
+# a new pattern brings such a name. Copies of settings files in build output
+# are among them: Shop.exe.config and Shop.dll.config are what a build makes of
+# an app.config.
 secret=(
     .env .env.local .env-prod .env_local .env~ .envrc .ENV prod.env config/prod.env.bak app/local.env env.local .envs/production/django .dev.vars
     terraform.tfstate terraform.tfstate.backup prod.tfvars prod.auto.tfvars.json tfplan.json
@@ -8939,12 +8942,23 @@ secret=(
     db_password db-password.txt passwords.txt passwords.csv passwords.json kubeconfig prod.kubeconfig
     auth.json .netrc .npmrc .yarnrc.yml .pypirc .my.cnf .dockercfg wp-config.php .vscode/sftp.json .ftpconfig
     secrets/db .secrets/db credentials/db .ssh/config .gnupg/ring .aws/config .docker/config.json .kube/config .config/gh/hosts.yml
+    appsettings.json appsettings.Development.json bin/Debug/net8.0/appsettings.json local.settings.json Properties/launchSettings.json
+    Web.config Web.Release.config App.config bin/Release/Shop.exe.config bin/Release/Shop.dll.config NuGet.Config
+    connectionStrings.config connectionStrings.Release.config
+    application.properties application-prod.properties application.yml application-prod.yaml .m2/settings.xml .m2/settings-security.xml
+    web/sites/default/settings.php web/sites/default/settings.local.php group_vars/all/vault.yml group_vars/prod-vault.yaml
+    android/app/google-services.json ios/GoogleService-Info.plist sentry.properties .sentryclirc .terraformrc rclone.conf
 )
-# The names it must not print.
+# The names it must not print. From AppSettings.cs on they are what a slightly
+# wider pattern for a settings file would print.
 plain=(
     .env.example config/prod.env.example main.c README.txt config.php package.json src/environment.ts src/tokenizer.py src/keyboard.js .eslintrc
     tokenizer.json keyboard.json src/hotkey.js src/password.js docs/turkey.txt docs/keys.md
     .docker/Dockerfile external-secrets/main.go .git/.env .git/key.pem node_modules/p/.env vendor/q/key.pem src/vendor/r/.env
+    bin/Debug/net8.0/Shop.Secrets.dll bin/Debug/net8.0/Shop.Secrets.pdb
+    src/AppSettings.cs src/ConnectionStrings.cs .vscode/settings.json packages.config webpack.config.js nginx.conf config/services.json
+    src/Application.java config/application.rb config/database.yml src/messages.properties config/settings.xml ios/Info.plist
+    config/settings.php web/sites/default/default.settings.php web/sites/default/services.yml docs/vault.md
 )
 mapfile -t found < <(fenced_lines "$SKILL/SKILL.md" | grep -E '^find .*\.env')
 assert_eq "${#found[@]}" 1 "skill-secrets-listing: SKILL.md shows one command that looks for .env files"

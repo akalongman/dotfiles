@@ -441,7 +441,8 @@ and the files that git ignores too:
 
 ```
 find -H <dir> -mindepth 1 \( -name .git -o -name node_modules -o -name vendor \) -prune -o \
-  ! -type d ! -name '*.env.example' \( -iname '*.env*' -o -iname 'env.*' -o -ipath '*/.envs/*' -o -iname '.dev.vars*' \
+  ! -type d ! -name '*.env.example' ! -iname '*.dll' ! -iname '*.pdb' \( \
+  -iname '*.env*' -o -iname 'env.*' -o -ipath '*/.envs/*' -o -iname '.dev.vars*' \
   -o -iname '*.tfstate*' -o -iname '*.tfvars*' -o -iname '*tfplan*' \
   -o -iname '*.pem*' -o -iname '*.key*' -o -iname '*.p8' -o -iname '*.p12' -o -iname '*.pfx' -o -iname '*.ppk' -o -iname '*.jks' \
   -o -iname '*_rsa*' -o -iname '*_dsa*' -o -iname '*_ecdsa*' -o -iname '*_ed25519*' -o -iname '*.ovpn' -o -iname 'wg*.conf' \
@@ -451,21 +452,28 @@ find -H <dir> -mindepth 1 \( -name .git -o -name node_modules -o -name vendor \)
   -o -iname '.*pass*' -o -iname '*passwd*' -o -iname '*password' -o -iname '*passwords.*' -o -iname '*passw*.txt' -o -iname '*vault*pass*' \
   -o -iname auth.json -o -iname .npmrc -o -iname .yarnrc.yml -o -iname .pypirc -o -iname '*netrc' -o -iname '.*cfg' \
   -o -iname '.my*.cnf' -o -iname 'key*.properties' -o -iname 'wp-config*' -o -iname '*sftp*.json' -o -iname .ftpconfig \
+  -o -iname 'appsettings*.json' -o -iname local.settings.json -o -iname launchSettings.json -o -iname 'connectionStrings*.config' \
+  -o -iname 'web*.config' -o -iname app.config -o -iname '*.exe.config' -o -iname '*.dll.config' -o -iname nuget.config \
+  -o -iname 'application*.properties' -o -iname 'application*.yml' -o -iname 'application*.yaml' -o -ipath '*/.m2/settings*.xml' \
+  -o -ipath '*/sites/*/settings*.php' -o -iname '*vault*.yml' -o -iname '*vault*.yaml' -o -iname .terraformrc -o -iname rclone.conf \
+  -o -iname google-services.json -o -iname GoogleService-Info.plist -o -iname sentry.properties -o -iname .sentryclirc \
   -o -ipath '*/secrets/*' -o -ipath '*/.secrets/*' -o -ipath '*/credentials/*' -o -ipath '*/.ssh/*' -o -ipath '*/.gnupg/*' \
   -o -ipath '*/.aws/*' -o -ipath '*/.docker/config.json' -o -ipath '*/.kube/*' -o -ipath '*/.config/gh/*' \) -print
 ```
 
 It does not look into `.git`, `node_modules` and `vendor` below `<dir>`,
-and leaves `.env.example` out. A listed file counts as real unless its
-name and place make it plainly an example (`.env.sample`, a key under
+and leaves out `.env.example` and compiled assemblies with their symbol
+files (`*.dll`, `*.pdb`). A listed file counts as real unless its name
+and place make it plainly an example (`.env.sample`, a key under
 `tests/fixtures`) or source code that only deals with secrets
 (`CredentialsController.php`, `env.d.ts`), or the owner says otherwise;
-it is never opened to find out. A source file that may hold the values
-themselves (`wp-config.php`, `secrets.py`) counts as real. So does a link
-that the listing of links printed and whose target has a name of this
-list, whatever the link itself is called. The list goes by name, so a
-password in `config.php` or `database.yml` is not on it: leave out what
-else you know to hold one.
+it is never opened to find out. A source or settings file that may hold
+the values themselves (`wp-config.php`, `secrets.py`,
+`appsettings.json`) counts as real, and so does each copy of it in build
+output (`bin`, `obj`). So does a link that the listing of links printed
+and whose target has a name of this list, whatever the link itself is
+called. The list goes by name, so a password in `config.php` or
+`database.yml` is not on it: leave out what else you know to hold one.
 
 What the first command skips stays open to the reviewer: the file-reading
 tool opens a file in `.git`, `node_modules` or `vendor` like any other,
