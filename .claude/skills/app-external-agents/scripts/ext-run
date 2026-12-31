@@ -727,6 +727,17 @@ after_preflight_cmd() { # what: after a preflight command, a process of its grou
     end_if_cancelled "during $1"
 }
 
+end_if_cmd_failed() { # outcome what stderr-file: ends the run under that outcome unless the preflight command that just ended (after_preflight_cmd) has status 0; the message names the limit it reached, or its status and the last line of its standard error
+    case "$C_EXIT" in
+        0) return 0 ;;
+        124 | 137) end_as "$1" "$2 timed out after $EXT_RUN_PREFLIGHT_LIMIT (status $C_EXIT)" ;;
+    esac
+    # The status decides; a standard error that cannot be read only leaves
+    # the reason unknown, and the message says so.
+    last_line "$3" || end_as "$1" "$2 failed with status $C_EXIT; its standard error could not be read: $3"
+    end_as "$1" "$2 failed with status $C_EXIT${LAST:+: $LAST}"
+}
+
 # ---------------------------------------------------------------------------
 # The finalizer: the one EXIT trap, run once, whatever ended the runner.
 
@@ -1801,16 +1812,7 @@ oc_version_text() { # raw: the version in what opencode --version printed, "open
 oc_version_guard() { # preflight|later: reads OpenCode's version, records it, and ends the run unless it is one of OC_ACCEPTED_VERSIONS
     local v a shown list
     oc_version
-    case "$C_EXIT" in
-        0) ;;
-        124 | 137) end_as unsupported_version "opencode --version timed out after $EXT_RUN_PREFLIGHT_LIMIT (status $C_EXIT)" ;;
-        *)
-            last_line "$LOCK/cmd.err" ||
-                end_as unsupported_version \
-                    "opencode --version failed with status $C_EXIT; its standard error could not be read: $LOCK/cmd.err"
-            end_as unsupported_version "opencode --version failed with status $C_EXIT${LAST:+: $LAST}"
-            ;;
-    esac
+    end_if_cmd_failed unsupported_version "opencode --version" "$LOCK/cmd.err"
     read_text "$LOCK/cmd.out" || end_read_failure "cannot read $LOCK/cmd.out"
     v="$(oc_version_text "$TEXT")"
     if [ -z "$v" ]; then
@@ -1880,15 +1882,7 @@ oc_resolved_check() { # before every OpenCode attempt, once its config and envir
     run_cmd "$EXT_RUN_PREFLIGHT_LIMIT" "$out" "$err" /dev/null "$PROGRAM" debug agents --standalone
     CMD_ENV=()
     after_preflight_cmd "opencode debug agents"
-    case "$C_EXIT" in
-        0) ;;
-        124 | 137) end_as prerequisite_failed "opencode debug agents timed out after $EXT_RUN_PREFLIGHT_LIMIT (status $C_EXIT)" ;;
-        *)
-            last_line "$err" ||
-                end_as prerequisite_failed "opencode debug agents failed with status $C_EXIT; its standard error could not be read: $err"
-            end_as prerequisite_failed "opencode debug agents failed with status $C_EXIT${LAST:+: $LAST}"
-            ;;
-    esac
+    end_if_cmd_failed prerequisite_failed "opencode debug agents" "$err"
     read_text "$out" || end_read_failure "cannot read $out"
     # Only the word "same" lets the attempt start: a comparison that failed or
     # printed nothing ends the run too.
