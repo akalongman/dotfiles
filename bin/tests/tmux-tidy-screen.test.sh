@@ -79,17 +79,19 @@ within() { # command: true once it is, or false after five seconds
     return 1
 }
 at_prompt() { [[ $(seen) == [24]' '*'|'*' |'* ]]; }
+second_prompt() { [ "$(seen)" = '2 18|❯ |❯' ]; }
 
 # continued and read_e start with an Enter, so that a bare mark stands further
-# up, where a reading of another line than the cursor's would find it.
+# up, where a reading of another line than the cursor's would find it. What is
+# typed before the second prompt stands there is echoed twice.
 keys() { # case: what is typed into its window
     case "$1" in
         bottom) tmux send-keys -t "$w" -N 40 Enter ;;
         typed) tmux send-keys -t "$w" -l 'git sta' ;;
-        continued) tmux send-keys -t "$w" Enter; tmux send-keys -t "$w" -l 'echo "abc'; tmux send-keys -t "$w" Enter ;;
+        continued) tmux send-keys -t "$w" Enter; within second_prompt; tmux send-keys -t "$w" -l 'echo "abc'; tmux send-keys -t "$w" Enter ;;
         two_lines) tmux send-keys -t "$w" C-v C-j; tmux send-keys -t "$w" -l 'echo hidden'; tmux send-keys -t "$w" C-a ;;
         wrapped) tmux send-keys -t "$w" -l "$(printf '%110s' '')echo wrapped"; tmux send-keys -t "$w" C-a ;;
-        read_e) tmux send-keys -t "$w" Enter; tmux send-keys -t "$w" -l "ask() { read -e -p 'name: ' name; }; ask"; tmux send-keys -t "$w" Enter ;;
+        read_e) tmux send-keys -t "$w" Enter; within second_prompt; tmux send-keys -t "$w" -l "ask() { read -e -p 'name: ' name; }; ask"; tmux send-keys -t "$w" Enter ;;
         spaces) tmux send-keys -t "$w" -l '   '; tmux send-keys -t "$w" C-a ;;
         all_three) tmux send-keys -t "$w" -l 'echo one'; tmux send-keys -t "$w" C-v C-j C-v C-j
             tmux send-keys -t "$w" -l 'echo two'; tmux send-keys -t "$w" C-a C-f C-f ;;
