@@ -4586,7 +4586,8 @@ assert_eq "$(st .boundary)" "$WORK" "boundary-own-repo: inherited repository var
 # does it get the caller's OPENCODE_CONFIG, which would add a config file. A
 # stand-in in front of the fake writes only whether each variable reached it,
 # never a value, and then becomes the fake; a run and a continue each start
-# the version command, the look at the resolved rules and an attempt through it.
+# the version command, the look at the resolved rules and an attempt through
+# it, and the continue the session export too.
 new_case oc-git-vars
 git -C "$HOME" init -q --template="$ROOT/tpl"
 WORK="$RUN/bundle"
@@ -4619,8 +4620,8 @@ fake_ul qwen
 play qwen 2 --stdout "$(t_oc_only S)"
 ext continue --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 0 "oc-git-vars continue: rc"
-assert_eq "$(LC_ALL=C sort -u "$CASE/git-vars")" "$none" \
-    "oc-git-vars continue: no variable of the three reached the version command, the look at the rules or the continue attempt"
+assert_eq "$(LC_ALL=C sort -u "$CASE/git-vars")" "$none"$'\nsession GIT_DIR absent GIT_WORK_TREE absent OPENCODE_CONFIG absent' \
+    "oc-git-vars continue: no variable of the three reached the version command, the look at the rules, the session export or the continue attempt"
 
 new_case boundary-git-hangs
 mk_tool "$CASE/slowgit/git" <<< 'sleep 30'
@@ -5506,6 +5507,7 @@ assert_eq "$(stj '[.outcome, .phase, [.attempts[].phase]]')" '["prerequisite_fai
     "resolved-before-resume: the first attempt recorded, and no other"
 assert_eq "$(stj '[.resume_used, .resume_reason]')" '[false,null]' "resolved-before-resume: the resume is not used"
 assert_eq "$(ncalls agents)/$(ncalls qwen)" 2/1 "resolved-before-resume: two looks, one attempt"
+assert_eq "$(ncalls export)" 0 "resolved-before-resume: the session is not asked for before the rules hold"
 assert_nofile "$RUN/qwen.resume1.config.json" "resolved-before-resume: no resume file"
 assert_nofile "$RUN/qwen.lock" "resolved-before-resume: no lock"
 
@@ -5531,6 +5533,7 @@ for row in first fresh resume; do
     assert_eq "$OUT" "qwen: prerequisite_failed (${DIFFERS}a rule after the runner's is edit * allow); status: none" "$CASE_NAME: summary"
     unchanged "$RUN/qwen.status" "$CASE_NAME"
     assert_eq "$(ncalls agents)/$(ncalls qwen)" 2/1 "$CASE_NAME: a second look, no second attempt"
+    assert_eq "$(ncalls export)" 0 "$CASE_NAME: the session is not asked for before the rules hold"
     assert_nofile "$RUN/qwen.continue1.config.json" "$CASE_NAME: no attempt file"
     assert_nofile "$RUN/qwen.lock" "$CASE_NAME: no lock"
     rm "$SCN/opencode.agents"
@@ -5538,6 +5541,456 @@ for row in first fresh resume; do
     assert_eq "$rc" 0 "$CASE_NAME then: the record was still continuable"
     assert_eq "$(ncalls agents)/$(ncalls qwen)" 3/2 "$CASE_NAME then: a look and the attempt"
 done
+
+# ---------------------------------------------------------------------------
+# The session check: OpenCode 2 makes an empty session, without a word, for an
+# id it does not know, so an attempt that was given a session could answer
+# without the task. The runner exports the session before such an attempt, and
+# again before the attempt's answer is published, and holds it against the run:
+# its id, its directory, its first prompt and the agent of its answers.
+
+exported() { # file filter: the file becomes an export of the case's session S in the shape OpenCode 2.6.7 prints, two turns long, changed by the jq filter
+    jq -n --arg d "$WORK" --rawfile p "$RUN/prompt.md" '
+        {info: {id: "S", projectID: "p1", agent: "ext-read", model: {id: "m", providerID: "x", variant: "default"}, cost: 0,
+            outcome: "succeeded", title: "Prompt", location: {directory: $d}},
+         messages: [
+            {id: "msg_1", time: {created: 1}, text: $p, files: [], type: "user"},
+            {id: "msg_2", time: {created: 2}, type: "assistant", agent: "ext-read", content: [], finish: "tool-calls"},
+            {id: "msg_3", time: {created: 3}, type: "assistant", agent: "ext-read", content: [{type: "text", text: "A"}], finish: "stop"},
+            {id: "msg_4", time: {created: 4}, type: "idle", outcome: "succeeded"},
+            {id: "msg_5", time: {created: 5}, text: "A later turn.", files: [], type: "user"},
+            {id: "msg_6", time: {created: 6}, type: "assistant", agent: "ext-read", content: [], finish: "stop"},
+            {id: "msg_7", time: {created: 7}, type: "idle", outcome: "succeeded"}]}
+        | '"$2" > "$1" || _fail "exported: cannot build it with $2"
+}
+
+NOT_HELD='the session S does not hold this run: '
+
+session_unused() { # rc message label: the run just made ended before its resume started, whose files and record show none
+    assert_eq "$rc" "$1" "$3: rc"
+    assert_eq "$(st .message)" "$2" "$3: message"
+    assert_eq "$(stj '[.phase, .answer, .resume_used, .resume_reason, [.attempts[] | [.phase, .verdict]]]')" \
+        '["resume",null,false,null,[["first","empty"]]]' "$3: the first attempt recorded, the resume unused"
+    assert_eq "$(cd "$RUN" && echo qwen.resume1.*)" 'qwen.resume1.*' "$3: no resume file"
+    assert_nofile "$RUN/qwen.out" "$3: no answer file"
+    assert_nofile "$RUN/qwen.lock" "$3: no lock"
+}
+
+session_unpublished() { # rc message label: the run just made ended after its resume had answered LATE, with the answer left in the trace
+    assert_eq "$rc" "$1" "$3: rc"
+    assert_eq "$(st .message)" "$2" "$3: message"
+    assert_eq "$(stj '[.phase, .answer, .resume_used, .resume_reason, [.attempts[] | [.phase, .verdict]]]')" \
+        '["resume",null,true,"empty",[["first","empty"],["resume","answered"]]]' "$3: both attempts recorded, no answer"
+    assert_nofile "$RUN/qwen.out" "$3: no answer file"
+    assert_nofile "$RUN/qwen.out.tmp" "$3: nor a temporary one"
+    assert_contains "$(cat "$RUN/qwen.resume1.stdout" 2>/dev/null)" LATE "$3: the text is in the trace"
+    assert_nofile "$RUN/qwen.lock" "$3: no lock"
+}
+
+refused_before() { # file outcome rc message: OpenCode exports the file's content before the resume of the case's first run, which ends so
+    play qwen 1 --stdout "$(t_oc_empty_final S)"
+    cp "$1" "$SCN/opencode.export.1"
+    ext run --cli qwen --run-dir "$RUN"
+    assert_eq "$OUT" "qwen: $2 ($4); status: $RUN/qwen.status" "$CASE_NAME before: summary"
+    session_unused "$3" "$4" "$CASE_NAME before"
+    assert_eq "$(ncalls export)/$(ncalls qwen)" 1/1 "$CASE_NAME before: one export, no second attempt"
+}
+
+refused_after() { # file outcome rc message: the same after the resume of a second run with the same prompt has answered
+    RUN="$CASE/run2"
+    make_run "$RUN" || exit 2
+    cp "$CASE/run/prompt.md" "$RUN/prompt.md"
+    play qwen 2 --stdout "$(t_oc_empty_final S)"
+    play qwen 3 --stdout "$(t_oc_only S LATE)"
+    cp "$1" "$SCN/opencode.export.3"
+    ext run --cli qwen --run-dir "$RUN"
+    assert_eq "$OUT" "qwen: $2 ($4); status: $RUN/qwen.status" "$CASE_NAME after: summary"
+    session_unpublished "$3" "$4" "$CASE_NAME after"
+    assert_eq "$(ncalls export)/$(ncalls qwen)" 3/3 "$CASE_NAME after: an export on either side of the resume"
+}
+
+# The export is asked for as the attempt is started: in its directory and with
+# its environment, once the version and the rules are judged. The caller names
+# a config folder of its own; the continue starts from another directory.
+new_case session-ok
+mkdir -p "$CASE/caller/dir" "$CASE/elsewhere"
+EXT_VARS=("OPENCODE_CONFIG_DIR=$CASE/caller/dir")
+play qwen 1 --stdout "$(t_oc_empty_final S)"
+play qwen 2 --stdout "$(t_oc_only S)"
+play qwen 3 --stdout "$(t_oc_only S AGAIN)"
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 0 "session-ok: rc"
+assert_eq "$OUT" "qwen: answered_after_resume; status: $RUN/qwen.status" "session-ok: summary"
+assert_eq "$(cat "$RUN/qwen.out" 2>/dev/null)" ONLY "session-ok: the answer"
+assert_eq "$(ncalls export)" 2 "session-ok: one export before the resume and one after it"
+fake_ul qwen
+EXT_CWD="$CASE/elsewhere" ext continue --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 0 "session-ok continue: rc"
+assert_eq "$(cat "$RUN/qwen.out" 2>/dev/null)" AGAIN "session-ok continue: the answer"
+assert_eq "$(ncalls export)" 4 "session-ok continue: two more exports"
+for row in 1:2 2:2 3:3 4:3; do
+    k="${row%:*}" a="${row#*:}"
+    assert_eq "$(argv export "$k")" '["session","export","S","--standalone"]' "session-ok $k: the command"
+    assert_eq "$(callf export "$k" env.json | jq -c "$OC_SWITCHES")" '["1","1","1"]' "session-ok $k: the three switches"
+    assert_eq "$(callf export "$k" env.json)" "$(callf qwen "$a" env.json)" "session-ok $k: the variables are the attempt's"
+    assert_eq "$(callf export "$k" config_dir)" empty "session-ok $k: the config folder was there and empty"
+    assert_eq "$(callf export "$k" cwd)" "$WORK" "session-ok $k: the working directory"
+done
+
+# An attempt that is given no session is not checked: the first, and a
+# continue that starts it again. The resume that follows the latter is.
+new_case session-fresh-start
+play qwen 1 --stdout "$(t_oc_only S)"
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 0 "session-fresh-start: rc"
+assert_eq "$(ncalls export)" 0 "session-fresh-start: a first attempt that answers has no export"
+fake_ul qwen '.fresh_start = true'
+play qwen 2 --stdout "$(t_oc_only S2 AFRESH)"
+ext continue --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 0 "session-fresh-start continue: rc"
+assert_eq "$(st '.attempts[-1].fresh')" true "session-fresh-start continue: the attempt started afresh"
+assert_eq "$(cat "$RUN/qwen.out" 2>/dev/null)" AFRESH "session-fresh-start continue: the answer"
+assert_eq "$(ncalls export)" 0 "session-fresh-start continue: no export either"
+fake_ul qwen '.fresh_start = true'
+play qwen 3 --stdout "$(t_oc_empty_final S3)"
+play qwen 4 --stdout "$(t_oc_only S3 RESUMED)"
+ext continue --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 0 "session-fresh-start then a resume: rc"
+assert_eq "$(st .outcome)" answered_after_resume "session-fresh-start then a resume: outcome"
+assert_eq "$(ncalls export)" 2 "session-fresh-start then a resume: an export on either side of the resume"
+assert_eq "$(argv export 1)" '["session","export","S3","--standalone"]' "session-fresh-start then a resume: of the new session"
+
+# A later attempt that did not answer publishes nothing, and its own outcome
+# stands without a look at the session.
+new_case session-not-answered
+k=0
+for row in empty:11 failure:14 limit:10; do
+    RUN="$CASE/run-${row%:*}" l="session-not-answered ${row%:*}"
+    make_run "$RUN"
+    play qwen $((k + 1)) --stdout "$(t_oc_empty_final S)"
+    case "$row" in
+        empty:*) play qwen $((k + 2)) --stdout "$(t_oc_empty_final S)" ;;
+        failure:*) play qwen $((k + 2)) --stdout "$(t_oc_only S)" --exit 3 ;;
+        limit:*) play qwen $((k + 2)) --stdout-early "$(oc_start S)" --sleep 20 ;;
+    esac
+    n="$(ncalls export)"
+    ext run --cli qwen --run-dir "$RUN" --resume-limit 1s
+    assert_eq "$rc" "${row#*:}" "$l: rc"
+    assert_eq "$(st '.attempts | length')" 2 "$l: the resume ran"
+    assert_eq "$(ncalls export)" $((n + 1)) "$l: one export, before the resume"
+    k=$((k + 2))
+done
+
+# The session is gone before the resume, or was removed while it ran.
+new_case session-missing-before
+: > "$SCN/opencode.export.missing"
+play qwen 1 --stdout "$(t_oc_empty_final S)"
+play qwen 2 --stdout "$(t_oc_only S LATE)"
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$OUT" "qwen: no_handle (${NOT_HELD}OpenCode knows no such session); status: $RUN/qwen.status" "session-missing-before: summary"
+session_unused 16 "${NOT_HELD}OpenCode knows no such session" "session-missing-before"
+assert_eq "$(ncalls agents)/$(ncalls export)/$(ncalls qwen)" 2/1/1 "session-missing-before: the rules looked at, then the session, and no resume"
+
+new_case session-missing-after
+play qwen 1 --stdout "$(t_oc_empty_final S)"
+play qwen 2 --stdout "$(t_oc_only S LATE)" --hold
+ext_bg run --cli qwen --run-dir "$RUN"
+wait_for "$CALLS/qwen.2/started"
+: > "$SCN/opencode.export.missing"
+release qwen 2
+ext_wait
+assert_eq "$OUT" "qwen: no_handle (${NOT_HELD}OpenCode knows no such session); status: $RUN/qwen.status" "session-missing-after: summary"
+session_unpublished 16 "${NOT_HELD}OpenCode knows no such session" "session-missing-after"
+assert_eq "$(ncalls export)/$(ncalls qwen)" 2/2 "session-missing-after: two exports, two attempts"
+
+# The saved trace names a session that no invocation of the case made, as when
+# the files of two runs were mixed up: the stand-in knows it no more than
+# OpenCode does, though the run's own session is there.
+new_case session-unknown-id
+answering qwen 1
+ext run --cli qwen --run-dir "$RUN"
+fake_ul qwen
+t_oc_only S9 A > "$RUN/qwen.first1.stdout"
+play qwen 2 --stdout "$(t_oc_only S9 LATE)"
+ext continue --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 16 "session-unknown-id: rc"
+assert_eq "$OUT" "qwen: no_handle (the session S9 does not hold this run: OpenCode knows no such session); status: none" "session-unknown-id: summary"
+assert_eq "$(argv export 1)" '["session","export","S9","--standalone"]' "session-unknown-id: the session the trace names was asked for"
+assert_eq "$(ncalls qwen)" 1 "session-unknown-id: no attempt"
+
+# The words count wherever they stand on standard error, and only with status 1.
+new_case session-missing-line
+printf 'Session not found: S\nsee the log\n' > "$SCN/opencode.export.stderr"
+echo 1 > "$SCN/opencode.export.exit"
+play qwen 1 --stdout "$(t_oc_empty_final S)"
+ext run --cli qwen --run-dir "$RUN"
+session_unused 16 "${NOT_HELD}OpenCode knows no such session" "session-missing-line"
+RUN="$CASE/run2"
+make_run "$RUN" || exit 2
+echo 2 > "$SCN/opencode.export.exit"
+play qwen 2 --stdout "$(t_oc_empty_final S)"
+ext run --cli qwen --run-dir "$RUN"
+session_unused 18 'opencode session export before the attempt failed with status 2: see the log' "session-missing-line, status 2"
+
+# Each row is one way in which the export is not this run's, with what the
+# message says of it. The four that name something other than the run's are
+# held against a resume that has answered too.
+for row in other-id no-info info-text other-dir no-dir other-prompt no-text no-user-item messages-object no-messages \
+    other-agent no-agent odd-agent; do
+    new_case "session-$row"
+    case "$row" in
+        other-id) f='.info.id = "S2"' what='OpenCode exported the session S2' ;;
+        no-info) f='del(.info)' what='the export names no session' ;;
+        info-text) f='.info = "S"' what='the export names no session' ;;
+        other-dir) f='.info.location.directory += "/sub"' what="it was started in $WORK/sub, not in $WORK" ;;
+        no-dir) f='del(.info.location)' what='the export names no working directory' ;;
+        other-prompt)
+            # A session made for the unknown id: the run's prompt only later.
+            f='.messages[4].text = .messages[0].text | .messages[0].text = "Go on."'
+            what='its first prompt is not the one this run was given'
+            ;;
+        no-text) f='.messages[0].text = [.messages[0].text]' what='its first prompt has no text' ;;
+        no-user-item) f='.messages |= map(select(.type != "user"))' what='it holds no prompt' ;;
+        messages-object) f='.messages |= {first: .[0]}' what='it holds no prompt' ;;
+        no-messages) f='del(.messages)' what='it holds no prompt' ;;
+        other-agent) f='.messages[5].agent = "build"' what='an answer in it is by the agent build, not ext-read' ;;
+        no-agent) f='del(.messages[1].agent)' what='an answer in it names no agent' ;;
+        odd-agent)
+            printf -v x '%292s' ''
+            f='.messages[1].agent = "a\n\u001b[31mb" + "x" * 5000'
+            what="an answer in it is by the agent a  [31mb${x// /x}, not ext-read"
+            ;;
+    esac
+    exported "$CASE/export" "$f"
+    refused_before "$CASE/export" no_handle 16 "$NOT_HELD$what"
+    case "$row" in other-*) refused_after "$CASE/export" no_handle 16 "$NOT_HELD$what" ;; esac
+done
+
+# The first prompt is the first item of a user, whatever stands before it, and
+# an agent-switched item, which has an agent too, is no answer. The export is
+# written out, in the shape OpenCode 2.6.7 prints, for a text no program of the
+# suite made.
+new_case session-first-item-not-user
+cat > "$CASE/export" <<EOF2
+{
+  "info": {
+    "id": "S", "projectID": "28ec", "agent": "ext-read",
+    "model": {"id": "qwen3.8-max", "providerID": "alibaba-token-plan", "variant": "default"},
+    "cost": 0, "outcome": "succeeded", "title": "Prompt",
+    "location": {"directory": "$WORK"}
+  },
+  "messages": [
+    {"id": "msg_0", "time": {"created": 1}, "type": "idle", "outcome": "succeeded"},
+    {"id": "msg_1", "time": {"created": 2}, "type": "agent-switched", "agent": "build"},
+    {"id": "msg_2", "time": {"created": 3}, "text": "PROMPT", "files": [], "type": "user"},
+    {"id": "msg_3", "time": {"created": 4}, "type": "assistant", "agent": "ext-read",
+      "content": [{"type": "text", "text": "ok"}], "finish": "stop", "cost": 0},
+    {"id": "msg_4", "time": {"created": 5}, "type": "idle", "outcome": "succeeded"}
+  ]
+}
+EOF2
+cp "$CASE/export" "$SCN/opencode.export.1"
+cp "$CASE/export" "$SCN/opencode.export.2"
+play qwen 1 --stdout "$(t_oc_empty_final S)"
+play qwen 2 --stdout "$(t_oc_only S)"
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 0 "session-first-item-not-user: rc"
+assert_eq "$OUT" "qwen: answered_after_resume; status: $RUN/qwen.status" "session-first-item-not-user: summary"
+assert_eq "$(ncalls export)" 2 "session-first-item-not-user: both exports were read"
+
+# OpenCode keeps a prompt byte for byte, so the digest is of every byte: a
+# prompt that ends in newlines or carriage returns is the run's own, and one
+# that lacks only the last of them is another.
+new_case session-prompt-newlines
+k=0
+for p in 'PROMPT\n\n\n' 'PROMPT\r\nmore\r\n' 'PROMPT\r' '\n PROMPT \n'; do
+    RUN="$CASE/run-$k" l="session-prompt-newlines $p"
+    make_run "$RUN"
+    # shellcheck disable=SC2059  # the row is the format
+    printf "$p" > "$RUN/prompt.md"
+    play qwen $((k + 1)) --stdout "$(t_oc_empty_final S)"
+    play qwen $((k + 2)) --stdout "$(t_oc_only S)"
+    ext run --cli qwen --run-dir "$RUN"
+    assert_eq "$rc" 0 "$l: rc"
+    k=$((k + 2))
+    assert_eq "$(st .outcome)/$(ncalls export)" "answered_after_resume/$k" "$l: checked twice and answered"
+done
+
+for row in newline cr; do
+    new_case "session-prompt-cut-$row"
+    case "$row" in
+        newline) printf 'PROMPT\n' > "$RUN/prompt.md" ;;
+        cr) printf 'PROMPT\r' > "$RUN/prompt.md" ;;
+    esac
+    exported "$CASE/export" '.messages[0].text = "PROMPT"'
+    refused_before "$CASE/export" no_handle 16 "${NOT_HELD}its first prompt is not the one this run was given"
+done
+
+# The session is held against the prompt the first attempt was given, not
+# against what the prompt file holds by then.
+new_case session-prompt-edited
+play qwen 1 --stdout "$(t_oc_empty_final S)" --hold
+play qwen 2 --stdout "$(t_oc_only S)"
+ext_bg run --cli qwen --run-dir "$RUN"
+wait_for "$CALLS/qwen.1/started"
+printf 'EDITED' > "$RUN/prompt.md"
+release qwen 1
+ext_wait
+assert_eq "$rc" 0 "session-prompt-edited: rc"
+assert_eq "$(ncalls export)" 2 "session-prompt-edited: checked twice"
+
+# The handle in the message is one line of at most 300 characters.
+new_case session-handle-shown
+printf -v x '%400s' ''
+x="${x// /x}"
+: > "$SCN/opencode.export.missing"
+play qwen 1 --stdout "$(t_oc_empty_final $'S\t\033'"$x")"
+ext run --cli qwen --run-dir "$RUN"
+session_unused 16 "the session S ${x:0:298} does not hold this run: OpenCode knows no such session" "session-handle-shown"
+
+# An export that cannot be had is no finding about the session: the command's
+# own status decides, whatever it printed.
+new_case session-export-fails
+k=0
+for row in '2:before:boom' '1:before:Error: database is locked' '1:after:Error: database is locked'; do
+    k=$((k + 1))
+    n="${row%%:*}" row="${row#*:}"
+    at="${row%%:*}" why="${row#*:}"
+    RUN="$CASE/run-$k" l="session-export-fails $n $at"
+    make_run "$RUN"
+    rm -f "$SCN/opencode.export.exit" "$SCN/opencode.export.stderr"
+    # The attempt before the export that fails is held until the failure is set.
+    if [ "$at" = before ]; then
+        play qwen "$k" --stdout "$(t_oc_empty_final S)" --hold
+    else
+        play qwen "$k" --stdout "$(t_oc_empty_final S)"
+        k=$((k + 1))
+        play qwen "$k" --stdout "$(t_oc_only S LATE)" --hold
+    fi
+    ext_bg run --cli qwen --run-dir "$RUN"
+    wait_for "$CALLS/qwen.$k/started"
+    echo "$n" > "$SCN/opencode.export.exit"
+    printf 'starting\n%s\n\n' "$why" > "$SCN/opencode.export.stderr"
+    release qwen "$k"
+    ext_wait
+    why="opencode session export $at the attempt failed with status $n: $why"
+    if [ "$at" = before ]; then session_unused 18 "$why" "$l"; else session_unpublished 18 "$why" "$l"; fi
+done
+
+new_case session-stderr-unreadable
+mk_fail_tail "$CASE/failtail" '*/qwen.lock/cmd.err'
+EXT_PATH="$CASE/failtail:$CASE/bin:$BIN_ROOT/utils"
+: > "$SCN/opencode.export.missing"
+play qwen 1 --stdout "$(t_oc_empty_final S)"
+ext run --cli qwen --run-dir "$RUN"
+session_unused 18 "opencode session export before the attempt failed with status 1; its standard error could not be read: $RUN/qwen.lock/cmd.err" \
+    "session-stderr-unreadable"
+
+for row in text two array empty; do
+    new_case "session-export-garbage-$row"
+    case "$row" in
+        text) printf '\033[2mno session\n\n  here\n' > "$CASE/export" && shown='[2mno session here' ;;
+        two) printf '{}\n{}\n' > "$CASE/export" && shown='{} {}' ;;
+        array) printf '[{"info": {"id": "S"}}]\n' > "$CASE/export" && shown='[{"info": {"id": "S"}}]' ;;
+        empty) : > "$CASE/export" && shown='' ;;
+    esac
+    refused_before "$CASE/export" prerequisite_failed 18 \
+        "opencode session export before the attempt printed '$shown', which is not one JSON object"
+    if [ "$row" = text ]; then
+        refused_after "$CASE/export" prerequisite_failed 18 \
+            "opencode session export after the attempt printed '$shown', which is not one JSON object"
+    fi
+done
+
+new_case session-export-hangs
+: > "$SCN/opencode.export.hold"
+: > "$SCN/opencode.export.ignore-term"
+PRE_LIMIT=1s
+play qwen 1 --stdout "$(t_oc_empty_final S)"
+t0="$EPOCHREALTIME"
+ext run --cli qwen --run-dir "$RUN"
+session_unused 18 'opencode session export before the attempt timed out after 1s (status 137)' "session-export-hangs"
+took_under "$t0" 10 "session-export-hangs: the run ended within 10 s"
+assert_eq "$(alive "$(callf export 1 pid)" && echo alive || echo gone)" gone "session-export-hangs: the command is gone"
+
+# A session of 60,000 items, 21 MB of JSON, is read whole: only its last
+# answer, by another agent, tells it from the run's.
+new_case session-long
+play qwen 1 --stdout "$(t_oc_empty_final S)"
+# shellcheck disable=SC2016  # jq variables
+exported "$SCN/opencode.export.1" '.messages[2] as $m | .messages += [range(60000) as $i | $m | .content[0].text = "x" * 100]
+    | .messages[-1].agent = "build"'
+t0="$EPOCHREALTIME"
+ext run --cli qwen --run-dir "$RUN"
+session_unused 16 "${NOT_HELD}an answer in it is by the agent build, not ext-read" "session-long"
+took_under "$t0" 20 "session-long: the run ended within 20 s"
+
+# A continue of a session looks before it touches the saved status, whether it
+# repeats the first attempt or the resume. The refused record stays byte for
+# byte as it was and can be continued once the session is there again; the
+# continue's answer is held back when the session is gone by then.
+for row in first resume; do
+    new_case "session-continue-$row"
+    answering qwen 1
+    ext run --cli qwen --run-dir "$RUN"
+    case "$row" in
+        first) f=. ;;
+        resume) f='.cut_off_phase = "resume" | .resume_used = true | .resume_reason = "empty"' ;;
+    esac
+    fake_ul qwen "$f"
+    keep "$RUN/qwen.status"
+    : > "$SCN/opencode.export.missing"
+    play qwen 2 --stdout "$(t_oc_only S)"
+    ext continue --cli qwen --run-dir "$RUN"
+    assert_eq "$rc" 16 "$CASE_NAME: rc"
+    assert_eq "$OUT" "qwen: no_handle (${NOT_HELD}OpenCode knows no such session); status: none" "$CASE_NAME: summary"
+    unchanged "$RUN/qwen.status" "$CASE_NAME"
+    assert_eq "$(ncalls export)/$(ncalls qwen)" 1/1 "$CASE_NAME: one export, no second attempt"
+    assert_eq "$(cd "$RUN" && echo qwen.continue1.*)" 'qwen.continue1.*' "$CASE_NAME: no attempt file"
+    assert_nofile "$RUN/qwen.lock" "$CASE_NAME: no lock"
+    rm "$SCN/opencode.export.missing"
+    ext continue --cli qwen --run-dir "$RUN"
+    assert_eq "$rc" 0 "$CASE_NAME then: the record was still continuable"
+    assert_eq "$(ncalls export)/$(ncalls qwen)" 3/2 "$CASE_NAME then: an export on either side of the attempt"
+    fake_ul qwen "$f"
+    play qwen 3 --stdout "$(t_oc_only S LATE)" --hold
+    ext_bg continue --cli qwen --run-dir "$RUN"
+    wait_for "$CALLS/qwen.3/started"
+    : > "$SCN/opencode.export.missing"
+    release qwen 3
+    ext_wait
+    assert_eq "$rc" 16 "$CASE_NAME after: rc"
+    assert_eq "$OUT" "qwen: no_handle (${NOT_HELD}OpenCode knows no such session); status: $RUN/qwen.status" "$CASE_NAME after: summary"
+    assert_eq "$(stj '[.outcome, .phase, .answer, .attempts[-1].phase, .attempts[-1].verdict]')" \
+        '["no_handle","continue",null,"continue","answered"]' "$CASE_NAME after: the attempt recorded, its answer not"
+    assert_nofile "$RUN/qwen.out" "$CASE_NAME after: no answer file"
+    assert_contains "$(cat "$RUN/qwen.continue2.stdout" 2>/dev/null)" LATE "$CASE_NAME after: the text is in the trace"
+done
+
+# A continue that ends without an answer and is resumed: an export before
+# each of the two attempts, and one before the answer is published.
+new_case session-continue-then-resume
+answering qwen 1
+ext run --cli qwen --run-dir "$RUN"
+fake_ul qwen
+play qwen 2 --stdout "$(t_oc_empty_final S)"
+play qwen 3 --stdout "$(t_oc_only S)"
+ext continue --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 0 "session-continue-then-resume: rc"
+assert_eq "$(st .outcome)" answered_after_resume "session-continue-then-resume: outcome"
+assert_eq "$(ncalls export)" 3 "session-continue-then-resume: three exports"
+
+# The other two CLIs have no such command, and none is started for them.
+new_case session-codex-untouched
+play codex 1 --stdout '' --stderr "$(codex_err U1)"
+play codex 2 --stdout A --stderr "$(codex_err U1)"
+ext run --cli codex --run-dir "$RUN"
+assert_eq "$rc/$(st .outcome)" 0/answered_after_resume "session-codex-untouched: codex"
+play agy 1 --stdout "$(t_agy_empty C)"
+play agy 2 --stdout "$(t_agy_answer C)"
+ext run --cli agy --run-dir "$RUN"
+assert_eq "$rc/$(st .outcome)" 0/answered_after_resume "session-codex-untouched: agy"
+assert_eq "$(ncalls export)/$(ncalls codex)/$(ncalls agy)" 0/2/2 "session-codex-untouched: no export, and nothing but the attempts"
 
 # ---------------------------------------------------------------------------
 # agy's prompt copy and the before snapshot.
@@ -6827,6 +7280,84 @@ for label in oc-config oc-folder oc-listing oc-compare gid-file start; do
 done
 assert_eq "$(ncalls codex)/$(ncalls qwen)" 0/0 "group-signal-preflight: no attempt"
 
+# The session check's own reads, before a resume and before its answer is
+# published: the comparison, the digest of the session's first prompt (the
+# text jq takes from the export, and its checksum) and the digest the status
+# records. One that fails is no finding about the session: the resume does
+# not start, or its answer is not published, and a signal to the runner's
+# whole process group decides as elsewhere.
+new_case group-signal-session
+EXT_PATH="$CASE/hold:$CASE/bin:$BIN_ROOT/utils"
+k=0
+for row in before:compare before:prompt before:sum before:record after:compare; do
+    at="${row%%:*}" label="${row#*:}"
+    for sig in TERM none; do
+        k=$((k + 1))
+        RUN="$CASE/run$k" l="group-signal-session $label $at $sig" n=1
+        make_run "$RUN"
+        if [ "$at" = after ]; then n=2; fi
+        outcome=prerequisite_failed rc0=18
+        case "$label" in
+            compare) prog=jq glob="-R *$RUN/qwen.lock/session.json" msg='cannot compare the session OpenCode exported with this run' ;;
+            prompt) prog=jq glob="-j *$RUN/qwen.lock/session.json" msg='cannot read the first prompt of the session OpenCode exported' ;;
+            sum)
+                # The first checksum is the one the run takes of its prompt.
+                prog=sha256sum glob='' n=2
+                msg='cannot take the checksum of the first prompt of the session OpenCode exported'
+                ;;
+            record) prog=jq glob='-r .prompt_sha256' outcome=runner_failure rc0=21 msg='cannot read prompt_sha256 from the status object' ;;
+        esac
+        c="$(ncalls qwen)"
+        play qwen $((c + 1)) --stdout "$(t_oc_empty_final S)"
+        play qwen $((c + 2)) --stdout "$(t_oc_only S LATE)"
+        rm -rf "$CASE/hold"
+        mk_hold "$prog" "$glob" "$n"
+        hold_row "$sig" run --cli qwen --run-dir "$RUN"
+        expect_held "$sig" "$outcome" "$rc0" "$msg" "$RUN/qwen.status" "$l"
+        if [ "$sig" != none ]; then rc0=20 msg="the runner received SIG$sig; $msg"; fi
+        if [ "$at" = before ]; then session_unused "$rc0" "$msg" "$l"; else session_unpublished "$rc0" "$msg" "$l"; fi
+    done
+done
+
+# A signal to the runner alone once the checks before a resume have begun:
+# the read it falls in is whole, and the last look at a signal stands after
+# the last check, so the resume is neither started nor recorded as used. It
+# falls in the comparison of the resolved rules (the session export is then
+# not started), in the last read of the session check, and, for a CLI that has
+# neither, in the look at the handle.
+new_case term-before-resume-checked
+EXT_PATH="$CASE/hold:$CASE/bin:$BIN_ROOT/utils"
+for label in rules session handle; do
+    RUN="$CASE/run-$label" l="term-before-resume-checked $label" cli=qwen n=1 when='before the resume started'
+    make_run "$RUN"
+    case "$label" in
+        rules) glob="* $RUN/qwen.lock/agents.json" n=2 when='before opencode session started' ;;
+        session) glob='-r .prompt_sha256' ;;
+        handle) cli=codex glob='-r .handle_source | strings' ;;
+    esac
+    c="$(ncalls "$cli")"
+    if [ "$cli" = codex ]; then
+        play codex 1 --stdout '' --stderr "$(codex_err U1)"
+        play codex 2 --stdout LATE --stderr "$(codex_err U1)"
+    else
+        play qwen $((c + 1)) --stdout "$(t_oc_empty_final S)"
+        play qwen $((c + 2)) --stdout "$(t_oc_only S LATE)"
+    fi
+    rm -rf "$CASE/hold" "$CASE/hold-entered" "$CASE/hold-go"
+    mk_hold jq "$glob" "$n"
+    ext_bg_group run --cli "$cli" --run-dir "$RUN"
+    wait_for "$CASE/hold-entered"
+    kill -TERM "$BG"
+    : > "$CASE/hold-go"
+    ext_wait
+    assert_eq "$rc" 20 "$l: rc"
+    assert_eq "$OUT" "$cli: cancelled (the runner received SIGTERM $when); status: $RUN/$cli.status" "$l: summary"
+    assert_eq "$(stj '[.phase, .resume_used, .resume_reason, [.attempts[].phase]]')" '["resume",false,null,["first"]]' "$l: the resume unused"
+    assert_eq "$(ncalls "$cli")" $((c + 1)) "$l: no resume call"
+    assert_eq "$(cd "$RUN" && echo "$cli".resume1.*)" "$cli.resume1.*" "$l: no resume file"
+    assert_nofile "$RUN/$cli.lock" "$l: no lock"
+done
+
 # The answer's rename into place, stopped before it renamed and after: the
 # run ends cancelled with the answer unpublished (answer null) and still in
 # the trace. Stopped before, no answer file is left, nor the temporary one;
@@ -7145,6 +7676,40 @@ assert_eq "$(st .phase)" preflight "term-in-resolved: phase"
 assert_eq "$(ncalls qwen)" 0 "term-in-resolved: no attempt"
 assert_eq "$(alive_yn "$(callf agents 1 pid)")" no "term-in-resolved: the command is gone"
 assert_nofile "$RUN/qwen.lock" "term-in-resolved: no lock"
+
+# The same during the session export, before the resume and after it: the
+# resume stays unused, and an answer whose session was not checked stays in
+# the trace.
+new_case term-in-session
+for at in before after; do
+    RUN="$CASE/run-$at" l="term-in-session $at"
+    make_run "$RUN"
+    if [ "$at" = before ]; then
+        k=1
+        play qwen 1 --stdout "$(t_oc_empty_final S)"
+        : > "$SCN/opencode.export.hold"
+        ext_bg run --cli qwen --run-dir "$RUN"
+    else
+        k=3
+        rm "$SCN/opencode.export.hold"
+        play qwen 2 --stdout "$(t_oc_empty_final S)"
+        play qwen 3 --stdout "$(t_oc_only S LATE)" --hold
+        ext_bg run --cli qwen --run-dir "$RUN"
+        wait_for "$CALLS/qwen.3/started"
+        : > "$SCN/opencode.export.hold"
+        release qwen 3
+    fi
+    wait_for "$CALLS/export.$k/started"
+    kill -TERM "$BG"
+    ext_wait
+    assert_eq "$(st .outcome)" cancelled "$l: outcome"
+    if [ "$at" = before ]; then
+        session_unused 20 "the runner received SIGTERM during opencode session export before the attempt" "$l"
+    else
+        session_unpublished 20 "the runner received SIGTERM during opencode session export after the attempt" "$l"
+    fi
+    assert_eq "$(alive_yn "$(callf export "$k" pid)")" no "$l: the command is gone"
+done
 
 # The signal arrives during the --local-env-vars call: the call ends at its
 # limit, and the signal decides.

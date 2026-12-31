@@ -100,8 +100,8 @@ shift; exec "$@"'
 
 # Commands and attempts.
 ARGV=() STDIN_FILE=/dev/null  # the next attempt's arguments and standard input
-ARGV_ENV=()                   # NAME=VALUE pairs for the environment of the next attempt and of the check of the resolved rules before it, alone
-CMD_ENV=()                    # the same for the command run_cmd starts; run_attempt and oc_resolved_check set and clear it
+ARGV_ENV=()                   # NAME=VALUE pairs for the environment of the next attempt and of the checks around it (oc_resolved_check, oc_session_check), alone
+CMD_ENV=()                    # the same for the command run_cmd starts; run_attempt and those two checks set and clear it
 OC_AGENT=ext-read             # the agent of every OpenCode attempt, the one opencode/read-agent.json defines
 PROMPT_FILE=''                # the file the first attempt is given
 declare -A FOLLOWUP=()        # the four texts of prompts/followup.md by section, read once in step 2
@@ -1898,6 +1898,81 @@ oc_resolved_check() { # before every OpenCode attempt, once its config and envir
     esac
 }
 
+# The session check, over what opencode session export printed. oc_asked gives
+# the prompts of the export, in order. oc_session, over the raw text, prints
+# "same", "no object" when the text is not one JSON object, or else what tells
+# the session from this run's: its id, its directory, no prompt in it, or an
+# answer by another agent. It leaves the prompt itself to the caller, since jq
+# takes no digest. Only an assistant item is an answer; an agent-switched item
+# has an agent too.
+# shellcheck disable=SC2016  # jq variables
+JQ_SESSION='
+def g(f): try f catch null;
+def line: .[0:300] | gsub("[[:cntrl:]]"; " ");
+def items($type): [.messages | arrays | .[] | objects | select(.type == $type)];
+def oc_asked: items("user") | map(.text);
+def oc_session($id; $dir; $agent): [fromjson?] as $text
+    | if ($text | length) != 1 or ($text[0] | type) != "object" then "no object"
+      else $text[0]
+      | g(.info.id) as $i
+      | g(.info.location.directory) as $d
+      | oc_asked as $asked
+      | [items("assistant")[] | .agent | select(. != $agent)] as $others
+      | if ($i | type) != "string" then "the export names no session"
+        elif $i != $id then "OpenCode exported the session \($i | line)"
+        elif ($d | type) != "string" then "the export names no working directory"
+        elif $d != $dir then "it was started in \($d | line), not in \($dir | line)"
+        elif ($asked | length) == 0 then "it holds no prompt"
+        elif ($asked[0] | type) != "string" then "its first prompt has no text"
+        elif ($others | length) == 0 then "same"
+        elif ($others[0] | type) != "string" then "an answer in it names no agent"
+        else "an answer in it is by the agent \($others[0] | line), not \($agent)" end
+      end;
+'
+
+end_not_held() { # what: ends the run as no_handle, since HANDLE's session is not this run's
+    one_line "$HANDLE"
+    end_as no_handle "the session $ONE_LINE does not hold this run: $1"
+}
+
+oc_session_check() { # before|after: before an attempt that is given HANDLE, and after it before its answer is published, with that attempt's environment: ends the run unless the session OpenCode exports is this run's by its id, its directory, its first prompt and the agent of every answer
+    local out="$LOCK/session.json" err="$LOCK/cmd.err" text="$LOCK/session.prompt" what="opencode session export $1 the attempt" found want
+    # OpenCode 2 makes an empty session, without a word, for an id it does
+    # not know, and an attempt in one answers without the task.
+    CMD_ENV=("${ARGV_ENV[@]}")
+    run_cmd "$EXT_RUN_PREFLIGHT_LIMIT" "$out" "$err" /dev/null "$PROGRAM" session export "$HANDLE" --standalone
+    CMD_ENV=()
+    after_preflight_cmd "$what"
+    # Every failure of the export has status 1; its text tells an unknown id.
+    if [ "$C_EXIT" = 1 ] && tail_lines "$err" && [[ ${TAIL[*]} == *'Session not found'* ]]; then
+        end_not_held 'OpenCode knows no such session'
+    fi
+    end_if_cmd_failed prerequisite_failed "$what" "$err"
+    # Only the word "same" goes on, as in oc_resolved_check. A comparison or
+    # a digest that failed is no finding about the session.
+    found="$(jq -R -r -s --arg id "$HANDLE" --arg dir "$CWD" --arg agent "$OC_AGENT" \
+        "$JQ_SESSION oc_session(\$id; \$dir; \$agent)" "$out" 2>/dev/null)" && [ -n "$found" ] ||
+        end_helper_failure prerequisite_failed "cannot compare the session OpenCode exported with this run"
+    case "$found" in
+        same) ;;
+        'no object')
+            read_text "$out" || end_read_failure "cannot read $out"
+            one_line "$TEXT"
+            end_as prerequisite_failed "$what printed '${ONE_LINE:0:200}', which is not one JSON object"
+            ;;
+        *) end_not_held "$found" ;;
+    esac
+    # OpenCode keeps a prompt byte for byte, so the digest of the first one is
+    # the digest taken of the file the first attempt was given.
+    { jq -j "$JQ_SESSION oc_asked[0]" "$out" > "$text"; } 2>/dev/null ||
+        end_helper_failure prerequisite_failed "cannot read the first prompt of the session OpenCode exported"
+    file_sum "$text" ||
+        end_helper_failure prerequisite_failed "cannot take the checksum of the first prompt of the session OpenCode exported"
+    want="$(jq -r .prompt_sha256 <<< "$ST" 2>/dev/null)" && [ -n "$want" ] ||
+        end_read_failure "cannot read prompt_sha256 from the status object"
+    [ "$SUM" = "$want" ] || end_not_held 'its first prompt is not the one this run was given'
+}
+
 # ---------------------------------------------------------------------------
 # Attempts: argument vectors, one attempt, classification and its record.
 
@@ -2418,14 +2493,21 @@ do_resume() { # limit|empty: the one resume of the session, always at the read l
     text="$(followup_text "$1" "${after[@]}")"
     # OpenCode: the directories the status records and the boundary may have
     # changed while the attempt ran, so they are judged again, then the
-    # version, then the rules OpenCode resolves. A refusal ends the run with
-    # the resume unused.
+    # version, then the rules OpenCode resolves, then the session. A refusal
+    # ends the run with the resume unused.
     if [ "$KIND" = opencode ]; then
         recheck_context "${ALLOW_CANON[@]}"
         oc_version_guard later
     fi
     build_later_argv read "$text"
-    if [ "$KIND" = opencode ]; then oc_resolved_check; fi
+    if [ "$KIND" = opencode ]; then
+        oc_resolved_check
+        oc_session_check before
+    fi
+    # The last look at a signal before the resume is recorded as used, as
+    # before a first attempt and a continue: one that arrived during the
+    # checks above leaves it unstarted too.
+    end_if_cancelled "before the resume started"
     # shellcheck disable=SC2016  # a jq variable
     st_update '.resume_reason = $r | .resume_used = true' --arg r "$1"
     IN_RESUME=1
@@ -2464,6 +2546,10 @@ record_cut_off() { # the usage-limit fields after the attempt just classified: r
 end_with_verdict() { # ends the run under the verdict of the attempt just classified
     case "$VERDICT" in
         answered)
+            # An attempt that was given a session: whether it answered in the
+            # session of this run is settled before anything is published. A
+            # refusal leaves the text in the trace and the answer null.
+            if [ "$KIND" = opencode ] && [ "$A_CREATES" = 0 ]; then oc_session_check after; fi
             HAS_ANSWER=1
             ANSWER_TEXT="$A_ANSWER"
             if [ "$IN_RESUME" = 1 ]; then end_as answered_after_resume ''; fi
@@ -2701,7 +2787,11 @@ do_continue() {
             build_later_argv read "$text"
         fi
     fi
-    if [ "$KIND" = opencode ]; then oc_resolved_check; fi
+    if [ "$KIND" = opencode ]; then
+        oc_resolved_check
+        # A continue that starts afresh is given no session.
+        if [ "$FRESH" = 0 ]; then oc_session_check before; fi
+    fi
     # Step 7: the status file is this invocation's from here on. The earlier
     # cut's reset time belongs to that usage limit; a new one records its own.
     # The snapshot's notes stay, none in a record written before they were

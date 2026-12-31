@@ -20,6 +20,21 @@
 # $SCN/opencode.agents.{hold,release,ignore-term,exit} do what the version's
 # do, and $SCN/opencode.agents.stderr is printed on standard error.
 #
+# opencode session export <id> is recorded the same way, under the key export.
+# Its n-th call prints the file $SCN/opencode.export.<n>, or else the session of
+# that id as OpenCode 2 would have it after the invocations recorded so far.
+# The command names no run, so the stand-in takes the run from its own
+# OPENCODE_CONFIG_DIR, <run>/<prefix>.lock/oc-config, and looks only at the
+# invocations of the key <prefix> that were given the same folder. One without
+# -s whose trace names the id made the session, in its directory; one with
+# -s <id> added a turn, or made an empty session of that id where there was
+# none, as OpenCode 2 does. Each turn is the text after "--", an answer of the
+# agent ext-read and an idle item. When no invocation made the session, or
+# $SCN/opencode.export.missing exists, it prints "Session not found: <id>" on
+# standard error and ends with status 1. The files
+# $SCN/opencode.export.{hold,release,ignore-term,exit,stderr} do what those of
+# the agents do.
+#
 # opencode run refuses --pure, --variant and a text, its last argument, that
 # begins with "-", as OpenCode 2 does, before it is an invocation. After a "--"
 # every argument is text.
@@ -138,7 +153,10 @@ case "$me" in
             if [ "$prev" = --model ]; then model="${a%%#*}"; break; fi
             prev="$a"
         done
-        if [ "${1:-} ${2:-}" = 'debug agents' ]; then model=agents; fi
+        case "${1:-} ${2:-}" in
+            'debug agents') model=agents ;;
+            'session export') model='export' ;;
+        esac
         case "$model" in
             alibaba-token-plan/deepseek-v4-pro-0813) key=deepseek ;;
             alibaba-token-plan/qwen3.8-max) key=qwen ;;
@@ -219,14 +237,47 @@ resolved_agents() { # the default answer of opencode debug agents
                 + [rule("browser"; "*"; "deny"), rule("skill"; "browser"; "deny")])}]'
 }
 
-if [ "$key" = agents ]; then
-    base="$SCN/opencode.agents"
+exported_session() { # id: the default answer of opencode session export; 1 when no invocation made that session
+    local p="${OPENCODE_CONFIG_DIR:-}" j=1 d
+    p="${p%/oc-config}"
+    p="${p##*/}"
+    p="${p%.lock}"
+    while [ -n "$p" ] && [ -d "$CALLS/$p.$j" ]; do
+        d="$CALLS/$p.$j"
+        cat "$SCN/$p.$j/stdout-early" "$SCN/$p.$j/stdout" 2>/dev/null |
+            jq -cnR --slurpfile a "$d/argv.json" --slurpfile e "$d/env.json" --rawfile cwd "$d/cwd" '
+                ($a[0] | index("--")) as $end
+                | ($a[0] | .[:$end] | index("-s")) as $s
+                | {folder: $e[0].OPENCODE_CONFIG_DIR, cwd: ($cwd | rtrimstr("\n")), text: $a[0][$end + 1],
+                   given: (if $s == null then null else $a[0][$s + 1] end),
+                   named: [inputs | fromjson? | objects | .sessionID]}'
+        j=$((j + 1))
+    done | jq -e -s --arg id "$1" --arg folder "${OPENCODE_CONFIG_DIR:-}" '
+        reduce (.[] | select(.folder == $folder)) as $i (null;
+            if $i.given == null and any($i.named[]; . == $id) then {cwd: $i.cwd, texts: [$i.text]}
+            elif $i.given == $id then {cwd: (.cwd // $i.cwd), texts: (.texts + [$i.text])}
+            else . end)
+        | if . == null then empty else {
+            info: {id: $id, agent: "ext-read", location: {directory: .cwd}},
+            messages: [.texts[] | {type: "user", text: ., files: []},
+                {type: "assistant", agent: "ext-read", content: [], finish: "stop"},
+                {type: "idle", outcome: "succeeded"}]} end'
+}
+
+if [ "$key" = agents ] || [ "$key" = export ]; then
+    base="$SCN/opencode.$key" answer="$SCN/opencode.agents"
+    if [ "$key" = export ]; then answer="$base.$k"; fi
     if [ -e "$base.ignore-term" ]; then trap '' TERM; fi
     : > "$rec/started"
     if [ -e "$base.hold" ]; then wait_file "$base.release" "$key.$k"; fi
     if [ -f "$base.stderr" ]; then cat "$base.stderr" >&2; fi
-    if [ -f "$base" ]; then
-        cat "$base"
+    if [ -f "$answer" ]; then
+        cat "$answer"
+    elif [ "$key" = export ]; then
+        if [ -e "$base.missing" ] || ! exported_session "${3:-}"; then
+            printf 'Session not found: %s\n' "${3:-}" >&2
+            exit 1
+        fi
     elif ! resolved_agents; then
         trouble "cannot resolve the agents of OPENCODE_CONFIG_CONTENT"
         exit 96
