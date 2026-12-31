@@ -2,16 +2,17 @@
 # Close the idle shell windows of one tmux project (look, then a guarded
 # kill).
 #
-# So far this file holds the kill and nothing that looks: a window is
-# killed by one tmux command behind a condition that the tmux server
-# evaluates itself at that moment, so whatever changed since the look
-# keeps the window. A test can source the file: that sets the locale and
-# the names below, and runs nothing.
+# So far this file holds the kill and one part of the look, the reading of
+# the screen. A window is killed by one tmux command behind a condition
+# that the tmux server evaluates itself at that moment, so whatever changed
+# since the look keeps the window. A test can source the file: that sets
+# the locale and the names below, and runs nothing.
 #
 # Design: ~/.claude/docs/specs/2026-12-30-tmux-tidy-guarded-kill-design.md
 
-# Under a locale without UTF-8 tmux prints _ for the prompt's mark and bash
-# counts its bytes. tidy_tmux adds -u for the same reason.
+# Under a locale without UTF-8 bash counts the bytes of the prompt's mark,
+# and tmux answers a format with _ for such a character (a captured screen
+# keeps it). tidy_tmux adds -u for the second.
 export LC_ALL=C.UTF-8
 
 # The prompt's mark: an empty prompt is this and one space.
@@ -96,12 +97,42 @@ tidy_kill() {
         'display-message -p SKIPPED'
 }
 
+# tidy_screen target: rule 10, the bare prompt. Prints what speaks against
+# it: 10.line, the cursor's line is not just the mark; 10.col, the cursor is
+# not right after the mark and its space; 10.below, a line under the
+# cursor's holds text. Nothing for a bare prompt, and 10.unread for a screen
+# that could not be read whole. target is the id of a window, "$<n>:" before
+# it or not, or of a pane; nothing else is sent, since for an empty one tmux
+# takes a window of its own choice.
+tidy_screen() {
+    local answer=() x y height below reasons=""
+    # One call, so the cursor belongs to the screen. Its lines are counted,
+    # the blank ones at the bottom too, which $( ) would drop.
+    if [[ $1 =~ ^((\$[0-9]+:)?@|%)[0-9]+$ ]]; then
+        mapfile -t answer < <(tidy_tmux display-message -p -t "$1" \
+            '#{cursor_x} #{cursor_y} #{pane_height}' \; capture-pane -p -t "$1")
+    fi
+    IFS=' ' read -r x y height <<< "${answer[0]:-}"
+    if [[ ! "$x $y $height" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]] || [ "${#answer[@]}" -ne $((height + 1)) ]; then
+        printf '10.unread'
+        return 0
+    fi
+    # answer[0] holds the numbers, so line y of the screen is answer[y + 1].
+    printf -v below '%s' "${answer[@]:y + 2}"
+    [ "${answer[y + 1]}" = "$TIDY_MARK" ] || reasons+=" 10.line"
+    [ "$x" -eq $((${#TIDY_MARK} + 1)) ] || reasons+=" 10.col"
+    [ -z "$below" ] || reasons+=" 10.below"
+    printf '%s' "${reasons# }"
+}
+
 main() {
-    echo 'tmux-tidy: nothing to run yet, the file holds only the kill condition' >&2
+    echo 'tmux-tidy: nothing to run yet, the file holds only the kill condition and the reading of the screen' >&2
     return 2
 }
 
-if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+# Only a sourced file may return here. The names do not tell: a shell can
+# source this file and carry its path as $0.
+if ! (return 0 2>/dev/null); then
     set -uo pipefail
     main "$@"
 fi
