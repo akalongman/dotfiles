@@ -71,15 +71,10 @@ HAS_ANSWER=0 ANSWER_TEXT=''
 # tripping set -u.
 # shellcheck disable=SC2034
 {
-    OC_ACCEPTED_VERSIONS=() OC_ASK_REJECT_TEXT=''
+    OC_ACCEPTED_VERSIONS=() OC_RULE_DENIED_RE='' OC_ASK_REJECT_TEXT=''
     AGY_EXTRA_ARGS=() CODEX_EXTRA_ARGS=() CODEX_WRITE_REFUSED=no
     AGY_QUOTA_STDERR_TEXT='' AGY_QUOTA_ERROR_TEXT=''
 }
-
-# The start of OpenCode's error for a call that a permission rule denied; the
-# message goes on with the rules. An asked and refused permission has its own
-# text, OC_ASK_REJECT_TEXT.
-OC_RULE_TEXT='The user has specified a rule which prevents you from using this specific tool call'
 
 # Test knobs, with their defaults.
 EXT_RUN_GRACE="${EXT_RUN_GRACE:-10s}"                   # timeout's kill grace; the stop's wait after TERM, for the group and then the session
@@ -111,7 +106,8 @@ HANDLES=()                    # what read_handles read: the distinct session han
 TRACE_OF='' T_EVENTS='' T_SKIPPED=0 T_DAMAGED=false
 T_RESULT=false T_STATUS='' T_DENIED_N=0 T_DENIED_TOOLS=''          # agy
 T_RESULT_ERROR='' T_NO_TURN=false # agy: the last result's error text; true when no step_update is of a type other than user_input, system_message or error_message
-T_LAST='' T_REASON='' T_ERROR_SEEN=false T_ERROR='' T_ASK_REFUSED=false # OpenCode
+T_FINISHED=false T_REASON=''  # OpenCode: whether its last message has a finish, and that finish's reason
+T_ERROR_SEEN=false T_ERROR='' T_ASK_REFUSED=false # OpenCode: an error event and its text; true when the last message ended on tool calls and an asked and refused permission is among them
 GID=''                        # the group read from the gid file
 CANCEL_SIG=''                 # the signal that set CANCEL: TERM, HUP or INT
 C_EXIT='' C_WALL='' C_WALL_US=0 C_END_US=0 C_PGID='' C_SIGNALLED=false # the last command run_cmd ran; C_END_US is when it ended
@@ -1306,6 +1302,32 @@ read_trace() { # file: sets T_EVENTS (a file of the parsed events, one per line)
 
 # jq definitions the trace readers share; each works on the slurped events.
 # g() reads a path and gives null where an event has another shape.
+#
+# OpenCode's events name the assistant message they belong to, and
+# oc_messages gives the messages in the order of their first events. Only a
+# step_start, text, tool_use or step_finish event makes or extends one; every
+# other type (retry, error, background_wait, one not seen yet) is passed
+# over, and events without an id make one message together. The last message
+# is not the one of the trace's last event: when the run ends OpenCode prints
+# what its live events missed, so the finish of a message that failed and was
+# tried again can follow the answer's.
+#
+# oc_split tells the answer from the earlier text. The last message answers,
+# and the walk back from it finds the messages it goes on from. oc_walk says
+# what the walk does at a message that called no tool: one the output limit
+# cut (finish length) is taken in front, because OpenCode told the model to
+# go on from there; one that was abandoned (finish error, or none), or that
+# stopped without visible text, is passed over, because OpenCode went on
+# after it without starting the answer again. Any other message, each that
+# called a tool included, ends the walk. For example, PART ONE (length), HALF
+# (error), PART TWO (stop) answers PART ONE and PART TWO, and HALF is earlier
+# text. A trace whose last message ended on tool calls has no answer, and all
+# its text is earlier text. oc_lines prints texts one per line, piece by
+# piece for jq -j, because join takes quadratic time over many of them.
+#
+# A denied call is one whose whole error matches OC_RULE_DENIED_RE or equals
+# OC_ASK_REJECT_TEXT; an empty setting denies nothing. The pattern stands
+# between \A and \z because its own $ would also match before a last newline.
 # shellcheck disable=SC2016  # jq variables
 JQ_TRACE='
 def g(f): try f catch null;
@@ -1327,29 +1349,44 @@ def agy_tokens: agy_result | if . == null then null else g(.result) as $x
 def agy_reported: {model: (first | g(.init.model) | if type == "string" and . != "" then . else null end), effort: null};
 
 def oc_handles: [.[] | g(.sessionID) | select(type == "string" and . != "")] | distinct | .[];
-def oc_bound: . as $e
-    | [range(0; length) | select($e[.].type == "step_finish" and ($e[.] | g(.part.reason)) == "tool-calls")] | last;
-def oc_texts: . as $e
-    | [range(0; length) | select($e[.].type == "text") | {i: ., t: ($e[.] | g(.part.text))}
-        | select((.t | type) == "string" and .t != "")];
-def oc_answer: oc_bound as $b | oc_texts | map(select($b == null or .i > $b) | .t) | join("\n");
-def oc_earlier: oc_bound as $b | oc_texts | map(select($b != null and .i < $b) | .t) | join("\n");
+def oc_messages: . as $e
+    | [range(0; length) | {at: ., event: $e[.]} | select(.event.type | IN("step_start", "text", "tool_use", "step_finish"))
+        | {at: .at, type: .event.type, part: (.event | g(.part)),
+           id: (.event | g(.part.messageID) | if type == "string" then . else "" end)}]
+    | group_by(.id) | sort_by(.[0].at)
+    | map({events: ., called: any(.[]; .type == "tool_use"),
+           texts: [.[] | select(.type == "text") | g(.part.text) | select(type == "string" and . != "")],
+           finish: ([.[] | select(.type == "step_finish") | {reason: g(.part.reason)}] | last)});
+def oc_walk: if .called then "ends"
+    elif .finish.reason == "length" then "in front"
+    elif .finish == null or .finish.reason == "error" then "over"
+    elif .finish.reason == "stop" and (any(.texts[]; test("\\S")) | not) then "over"
+    else "ends" end;
+def oc_split: oc_messages | (length - 1) as $last | map(. + {walk: oc_walk}) | . as $m
+    | ([range(0; $last) | select($m[.].walk == "ends")] | last // -1) as $end
+    | ($m[-1].finish.reason != "tool-calls") as $answered
+    | [range(0; length) | {texts: $m[.].texts,
+        answers: ($answered and (. == $last or (. > $end and $m[.].walk == "in front")))}];
+def oc_lines: .[0:1][], (.[1:][] | "\n" + .);
+def oc_answer: oc_split | map(select(.answers) | .texts[]) | oc_lines;
+def oc_earlier: oc_split | map(select(.answers | not) | .texts[]) | oc_lines;
 def oc_failed_calls: .[] | select(.type == "tool_use") | g(.part) | select(type == "object" and g(.state.status) == "error");
-def oc_error_has($t): g(.state.error) | type == "string" and contains($t);
-def oc_refused($ask): $ask != "" and oc_error_has($ask);
-def oc_denied($rule; $ask): [oc_failed_calls | select(oc_error_has($rule) or oc_refused($ask))
+def oc_rule_denied($re): $re != "" and (g(.state.error) | type == "string" and test("\\A(?:" + $re + ")\\z"));
+def oc_refused($ask): $ask != "" and g(.state.error) == $ask;
+def oc_denied($re; $ask): [oc_failed_calls | select(oc_rule_denied($re) or oc_refused($ask))
     | g(.state.error) as $x
     | g(.state.input) as $i
     | {tool: (g(.tool) | text1),
        input: (if ($i | g(.command) | type) == "string" then $i.command
-               elif ($i | g(.filePath) | type) == "string" then $i.filePath
+               elif ($i | g(.path) | type) == "string" then $i.path
                else $i | tojson end),
        error: $x}];
+def oc_sum(f): map(g(f) | num) | add // 0;
 def oc_tokens: [.[] | select(.type == "step_finish") | g(.part)]
-    | {total: (map(g(.tokens.total) | num) | add // 0), input: (map(g(.tokens.input) | num) | add // 0),
-       output: (map(g(.tokens.output) | num) | add // 0), reasoning: (map(g(.tokens.reasoning) | num) | add // 0),
-       cached: (map(g(.tokens.cache.read) | num) | add // 0), cost: (map(g(.cost) | num) | add // 0),
-       steps: length};
+    | {input: oc_sum(.tokens.input), output: oc_sum(.tokens.output), reasoning: oc_sum(.tokens.reasoning),
+       cached: oc_sum(.tokens.cache.read), cache_written: oc_sum(.tokens.cache.write),
+       cost: oc_sum(.cost), steps: length}
+    | {total: (.input + .output + .reasoning + .cached + .cache_written)} + .;
 '
 
 # Each of these takes the events file.
@@ -1360,11 +1397,11 @@ agy_tokens() { jq -c -s "$JQ_TRACE agy_tokens" "$1"; }     # the last result's n
 agy_denied() { jq -c -s "$JQ_TRACE agy_denied" "$1"; }     # the last result's denied actions as [{tool, input, error}]
 agy_reported() { jq -c -s "$JQ_TRACE agy_reported" "$1"; } # {model, effort} of the first event
 oc_handles() { jq -r -s "$JQ_TRACE oc_handles" "$1"; }     # the distinct handles, one per line
-oc_answer() { jq -j -s "$JQ_TRACE oc_answer" "$1"; }       # the text after the last tool-calling step
-oc_earlier() { jq -j -s "$JQ_TRACE oc_earlier" "$1"; }     # the text before it
+oc_answer() { jq -j -s "$JQ_TRACE oc_answer" "$1"; }       # the last message's text, after the text of those it goes on from
+oc_earlier() { jq -j -s "$JQ_TRACE oc_earlier" "$1"; }     # every other text
 oc_tokens() { jq -c -s "$JQ_TRACE oc_tokens" "$1"; }       # the sums over the step_finish events
 oc_denied() { # events: the calls a permission denied, as [{tool, input, error}]
-    jq -c -s --arg rule "$OC_RULE_TEXT" --arg ask "$OC_ASK_REJECT_TEXT" "$JQ_TRACE"' oc_denied($rule; $ask)' "$1"
+    jq -c -s --arg re "$OC_RULE_DENIED_RE" --arg ask "$OC_ASK_REJECT_TEXT" "$JQ_TRACE"' oc_denied($re; $ask)' "$1"
 }
 
 trace_facts() { # sets the T_ facts the classification rules read from T_EVENTS
@@ -1393,25 +1430,22 @@ trace_facts() { # sets the T_ facts the classification rules read from T_EVENTS
             T_RESULT_ERROR="${f[4]}" T_NO_TURN="${f[5]}"
             ;;
         opencode)
-            # The last step is the events after the step_finish before the last
-            # one; an asked and refused permission in it ends a run with reason
-            # tool-calls, and such a run is not a failure (it gets the resume).
+            # OpenCode goes on after a permission that was asked and refused, so
+            # a trace whose last message ended on such a call was cut short; it
+            # is not a failure (it gets the resume).
             # shellcheck disable=SC2016  # jq variables
-            out="$(jq -r -s --arg ask "$OC_ASK_REJECT_TEXT" "$JQ_TRACE"' . as $e | length as $n
-                | [range(0; $n) | select($e[.].type == "step_finish")] as $f | ($f | length) as $k
-                | (if $k > 0 then $e[$f[$k - 1]] | g(.part.reason) else null end) as $reason
-                | (if $k > 0 then $e[(if $k > 1 then $f[$k - 2] + 1 else 0 end):$f[$k - 1]] else [] end) as $step
+            out="$(jq -r -s --arg ask "$OC_ASK_REJECT_TEXT" "$JQ_TRACE"' (oc_messages | last) as $m | $m.finish.reason as $reason
                 | (map(select(.type == "error")) | first) as $err
-                | (if $n > 0 then $e[$n - 1].type else null end | text1),
+                | ($m.finish != null),
                   ($reason | text1),
                   ($err != null),
-                  ($err | g(.error) | (if type == "object" then [g(.name), g(.data.message)]
+                  ($err | g(.error) | (if type == "object" then [g(.type), g(.message)]
                       | map(select(type == "string" and . != "")) | join(": ") else . end) | text1 | .[0:300]),
-                  ($reason == "tool-calls" and any($step | oc_failed_calls; oc_refused($ask))),
+                  ($reason == "tool-calls" and any($m.events | oc_failed_calls; oc_refused($ask))),
                   "."' "$T_EVENTS" 2>/dev/null)" &&
                 mapfile -t f <<< "$out" && [ "${#f[@]}" = 6 ] && [ "${f[5]}" = . ] ||
                 end_read_failure "cannot read the events in $T_EVENTS"
-            T_LAST="${f[0]}" T_REASON="${f[1]}" T_ERROR_SEEN="${f[2]}" T_ERROR="${f[3]}" T_ASK_REFUSED="${f[4]}"
+            T_FINISHED="${f[0]}" T_REASON="${f[1]}" T_ERROR_SEEN="${f[2]}" T_ERROR="${f[3]}" T_ASK_REFUSED="${f[4]}"
             ;;
     esac
 }
@@ -2321,16 +2355,17 @@ classify() { # phase n: sets RULE and VERDICT by the first of the twelve rules t
             A_REASON="a line of the trace that begins with { is not valid JSON: $base.stdout"
         elif [ "$KIND" = agy ] && [ "$T_RESULT" = false ]; then
             A_REASON="agy's trace has no result event: $base.stdout"
-        elif [ "$KIND" = opencode ] && [ "$T_LAST" != step_finish ]; then
-            A_REASON="opencode's trace does not end with a step_finish event: $base.stdout"
+        elif [ "$KIND" = opencode ] && [ "$T_FINISHED" = false ]; then
+            A_REASON="opencode's trace has no step_finish event for its last message: $base.stdout"
         fi
         if [ -n "$A_REASON" ]; then
             RULE=9 VERDICT=trace_unreadable
             return
         fi
     fi
-    # A permission asked and refused ends OpenCode's run after a tool-calling
-    # step; that is no failure, the answer is merely missing (rules 11 and 12).
+    # A run that stopped on a permission asked and refused, on which OpenCode
+    # goes on by itself, is no failure; the answer is merely missing (rules 11
+    # and 12).
     if [ "$KIND" = opencode ] && [ "$T_REASON" != stop ] && [ "$T_ASK_REFUSED" = false ]; then
         one_line "$T_REASON"
         RULE=10 VERDICT=cli_failure A_REASON="opencode's last step ended with reason ${ONE_LINE:-(none)}"
@@ -2353,7 +2388,7 @@ write_earlier() { # phase n: the attempt's earlier text to <p>.<ph><n>.earlier.t
     EARLIER='' EARLIER_BYTES=null
     case "$KIND" in
         opencode)
-            # The text of the steps before the final one.
+            # Every text the answer does not hold.
             t="$(oc_earlier "$T_EVENTS" && printf x)" || end_read_failure "cannot read the earlier text in $T_EVENTS"
             t="${t%x}"
             [ -n "$t" ] || return 0

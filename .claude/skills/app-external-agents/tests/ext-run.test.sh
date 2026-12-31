@@ -595,9 +595,9 @@ codex_err() { # uuid [last lines...]: a Codex standard error in the saved shape
         "session id: $u" '--------' user PROMPT "$@"
 }
 
-# OpenCode's error text for a call a permission rule denied, and agy's denied
-# actions, in the saved shapes.
-RULE_TEXT='The user has specified a rule which prevents you from using this specific tool call.'
+# OpenCode's error text for a call a permission rule denied (the action it
+# names is the rule's), and agy's denied actions, in the saved shapes.
+RULE_TEXT='Permission denied: external_directory'
 DENIED_JSON='[{"action":"read_file","display_name":"ReadFile"}]'
 
 # One agy trace line each, in the shapes of the saved traces.
@@ -634,21 +634,26 @@ oc_tool() { # tool input-key sid mid value [completed|error] [error text]: a too
 }
 
 oc_shell() { oc_tool shell command "$@"; } # sid mid command [completed|error] [error text]
-oc_read() { oc_tool read filePath "$@"; }  # sid mid path [completed|error] [error text]
+oc_read() { oc_tool read path "$@"; }      # sid mid path [completed|error] [error text]
 
 oc_text() { # sid mid text
     jq -cn --arg s "$1" --arg m "$2" --arg t "$3" '{type: "text", sessionID: $s, part: {messageID: $m, text: $t}}'
 }
 
-oc_finish() { # sid mid reason [input output reasoning cache_read cache_write cost]: the total is the sum of the five token counts
+oc_finish() { # sid mid reason [input output reasoning cache_read cache_write cost]
     jq -cn --arg s "$1" --arg m "$2" --arg r "$3" --argjson i "${4:-4}" --argjson o "${5:-3}" \
         --argjson rs "${6:-2}" --argjson cr "${7:-1}" --argjson cw "${8:-0}" --argjson c "${9:-0.5}" '{type: "step_finish",
-        sessionID: $s, part: {messageID: $m, reason: $r, tokens: {total: ($i + $o + $rs + $cr + $cw),
-            input: $i, output: $o, reasoning: $rs, cache: {read: $cr, write: $cw}}, cost: $c}}'
+        sessionID: $s, part: {messageID: $m, reason: $r, tokens: {input: $i, output: $o, reasoning: $rs,
+            cache: {read: $cr, write: $cw}}, cost: $c}}'
+}
+
+oc_retry() { # sid mid: OpenCode tries the message's model call again; the id stands at the top of the event, not in a part
+    jq -cn --arg s "$1" --arg m "$2" '{type: "retry", sessionID: $s, messageID: $m, attempt: 1, nextRetryAt: 2,
+        error: {type: "provider.transport", message: "stream ended"}}'
 }
 
 oc_error() { # sid type message
-    jq -cn --arg s "$1" --arg t "$2" --arg m "$3" '{type: "error", sessionID: $s, error: {name: $t, data: {message: $m}}}'
+    jq -cn --arg s "$1" --arg t "$2" --arg m "$3" '{type: "error", sessionID: $s, error: {type: $t, message: $m}}'
 }
 
 # Whole traces, used by name in later cases.
@@ -1920,7 +1925,7 @@ x="$(callf codex 1 stdin | wc -c)"
 assert_eq "${x//[[:space:]]/}" 200000 "big-prompt-codex: the whole prompt on standard input"
 
 # ---------------------------------------------------------------------------
-# OpenCode traces: steps, answers, damaged lines, denied calls, tokens.
+# OpenCode traces: messages, answers, damaged lines, denied calls, tokens.
 
 new_case oc-boundary
 play qwen 1 --stdout "$(
@@ -1934,8 +1939,8 @@ play qwen 1 --stdout "$(
 )"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$(st .outcome)" answered "oc-boundary: outcome"
-assert_eq "$(cat "$RUN/qwen.out" 2>/dev/null)" ANSWER "oc-boundary: the answer is the final step's text"
-assert_eq "$(cat "$RUN/qwen.first1.earlier.txt" 2>/dev/null)" NOTE "oc-boundary: the earlier step's text"
+assert_eq "$(cat "$RUN/qwen.out" 2>/dev/null)" ANSWER "oc-boundary: the answer is the last message's text"
+assert_eq "$(cat "$RUN/qwen.first1.earlier.txt" 2>/dev/null)" NOTE "oc-boundary: the earlier message's text"
 assert_eq "$(st '.attempts[0].earlier_text')" qwen.first1.earlier.txt "oc-boundary: earlier_text"
 assert_eq "$(st '.attempts[0].earlier_text_bytes')" 4 "oc-boundary: earlier_text_bytes"
 assert_eq "$(st .handle)" S "oc-boundary: handle"
@@ -1955,25 +1960,28 @@ assert_eq "$(cat "$RUN/qwen.out" 2>/dev/null)" ONLY "oc-only-text: the answer"
 assert_nofile "$RUN/qwen.first1.earlier.txt" "oc-only-text: no earlier text file"
 assert_eq "$(st '.attempts[0].earlier_text')" null "oc-only-text: earlier_text"
 
-# Several text parts of one step are joined with a newline: the final step's
-# into the answer, the earlier steps' into the earlier text.
+# Several text parts of one message are joined with a newline, empty ones left
+# out: the last message's into the answer, the earlier messages' into the
+# earlier text.
 new_case oc-two-parts
 play qwen 1 --stdout "$(
     oc_start S m1
     oc_text S m1 N1
+    oc_text S m1 ''
     oc_shell S m1 ls
     oc_text S m1 N2
     oc_finish S m1 tool-calls
     oc_start S m2
     oc_text S m2 A
+    oc_text S m2 ''
     oc_text S m2 B
     oc_finish S m2 stop
 )"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 0 "oc-two-parts: rc"
-assert_eq "$(cat "$RUN/qwen.out" 2>/dev/null)" "$(printf 'A\nB')" "oc-two-parts: the final step's parts, one per line"
+assert_eq "$(cat "$RUN/qwen.out" 2>/dev/null)" "$(printf 'A\nB')" "oc-two-parts: the last message's parts, one per line"
 assert_eq "$(cat "$RUN/qwen.first1.earlier.txt" 2>/dev/null)" "$(printf 'N1\nN2')" \
-    "oc-two-parts: the earlier step's parts, one per line"
+    "oc-two-parts: the earlier message's parts, one per line"
 assert_eq "$(st '.attempts[0].earlier_text_bytes')" 5 "oc-two-parts: earlier_text_bytes"
 
 new_case oc-length
@@ -1983,11 +1991,191 @@ assert_eq "$(st .outcome)" cli_failure "oc-length: outcome"
 assert_eq "$(st '.attempts[0].rule')" 10 "oc-length: rule"
 assert_nofile "$RUN/qwen.out" "oc-length: no answer file"
 
+oc_answers() { # label answer earlier trace: one run on the trace, which has to be answered with that text and to leave that earlier text ('' for none)
+    play qwen 1 --stdout "$4"
+    ext run --cli qwen --run-dir "$RUN"
+    assert_eq "$(st .outcome)" answered "$1: outcome"
+    assert_eq "$(cat "$RUN/qwen.out" 2>/dev/null)" "$2" "$1: the answer"
+    if [ -n "$3" ]; then
+        assert_eq "$(cat "$RUN/qwen.first1.earlier.txt" 2>/dev/null)" "$3" "$1: the earlier text"
+    else
+        assert_nofile "$RUN/qwen.first1.earlier.txt" "$1: no earlier text"
+    fi
+}
+
+# OpenCode starts a message again when the model's stream breaks: under the
+# same id when nothing had come yet, under a new one after output. What the
+# broken one wrote is earlier text, also when its finish, reason error, is
+# printed at the end of the run.
+new_case oc-retry
+oc_answers oc-retry WHOLE HALF "$(
+    oc_start S m1
+    oc_text S m1 HALF
+    oc_retry S m1
+    oc_start S m2
+    oc_text S m2 WHOLE
+    oc_finish S m2 stop
+)"
+
+new_case oc-retry-same-message
+oc_answers oc-retry-same-message WHOLE '' "$(
+    oc_start S m1
+    oc_retry S m1
+    oc_text S m1 WHOLE
+    oc_finish S m1 stop
+)"
+
+new_case oc-late-error-finish
+oc_answers oc-late-error-finish WHOLE HALF "$(
+    oc_start S m1
+    oc_text S m1 HALF
+    oc_retry S m1
+    oc_start S m2
+    oc_text S m2 WHOLE
+    oc_finish S m2 stop
+    oc_finish S m1 error
+)"
+
+# After a reply that the output limit cut, OpenCode tells the model to go on
+# from there in a new message, so the answer is the parts together. A message
+# lost to a broken stream, or one without visible text, may stand between
+# them. Whatever ends the walk back leaves the parts before it earlier text.
+new_case oc-length-continued
+oc_answers oc-length-continued $'PART ONE\nPART TWO' '' "$(
+    oc_start S m1
+    oc_text S m1 'PART ONE'
+    oc_finish S m1 length
+    oc_start S m2
+    oc_text S m2 'PART TWO'
+    oc_finish S m2 stop
+)"
+
+# Two cut replies, and a part of the first that is printed only at the end:
+# the parts stand in the order of the messages' first events, not of the later
+# events and not of the ids.
+new_case oc-length-late-text
+oc_answers oc-length-late-text $'PART ONE\nPART TWO\nPART THREE' '' "$(
+    oc_start S z
+    oc_start S y
+    oc_text S y 'PART TWO'
+    oc_finish S y length
+    oc_start S x
+    oc_text S x 'PART THREE'
+    oc_finish S x stop
+    oc_text S z 'PART ONE'
+    oc_finish S z length
+)"
+
+new_case oc-length-after-tools
+oc_answers oc-length-after-tools 'PART TWO' 'PART ONE' "$(
+    oc_start S m1
+    oc_shell S m1 ls
+    oc_text S m1 'PART ONE'
+    oc_finish S m1 length
+    oc_start S m2
+    oc_text S m2 'PART TWO'
+    oc_finish S m2 stop
+)"
+
+oc_between() { # events...: a cut reply m1, the events of m2, and the rest of the reply, m3
+    oc_start S m1
+    oc_text S m1 'PART ONE'
+    oc_finish S m1 length
+    oc_start S m2
+    printf '%s\n' "$@"
+    oc_start S m3
+    oc_text S m3 'PART TWO'
+    oc_finish S m3 stop
+}
+
+new_case oc-length-retried
+oc_answers oc-length-retried $'PART ONE\nPART TWO' HALF \
+    "$(oc_between "$(oc_text S m2 HALF)" "$(oc_retry S m2)" "$(oc_finish S m2 error)")"
+
+new_case oc-length-retried-no-finish
+oc_answers oc-length-retried-no-finish $'PART ONE\nPART TWO' HALF \
+    "$(oc_between "$(oc_text S m2 HALF)" "$(oc_retry S m2)")"
+
+new_case oc-length-empty
+oc_answers oc-length-empty $'PART ONE\nPART TWO' '' "$(oc_between "$(oc_finish S m2 stop)")"
+
+# A text of blanks alone is no visible reply for OpenCode either. It is kept
+# as earlier text, a file of one newline.
+new_case oc-length-blank
+play qwen 1 --stdout "$(oc_between "$(oc_text S m2 $'\n')" "$(oc_finish S m2 stop)")"
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$(cat "$RUN/qwen.out" 2>/dev/null)" $'PART ONE\nPART TWO' "oc-length-blank: the answer holds both parts"
+assert_eq "$(st '.attempts[0].earlier_text_bytes')" 1 "oc-length-blank: the blank text is the earlier text"
+
+# What stands between ends the walk when it called a tool, whatever its
+# finish, when it answered, and when it finished for another reason.
+new_case oc-length-tools-between
+oc_answers oc-length-tools-between 'PART TWO' $'PART ONE\nHALF' \
+    "$(oc_between "$(oc_shell S m2 ls)" "$(oc_text S m2 HALF)" "$(oc_finish S m2 error)")"
+
+new_case oc-length-answer-between
+oc_answers oc-length-answer-between 'PART TWO' $'PART ONE\nFIRST' \
+    "$(oc_between "$(oc_text S m2 FIRST)" "$(oc_finish S m2 stop)")"
+
+new_case oc-length-other-between
+oc_answers oc-length-other-between 'PART TWO' 'PART ONE' "$(oc_between "$(oc_finish S m2 content-filter)")"
+
+# A reply that ended for a reason other than stop is no answer, and what an
+# earlier message wrote does not take its place.
+new_case oc-finish-other
+play qwen 1 --stdout "$(t_oc_only S; oc_start S m2; oc_text S m2 CUT; oc_finish S m2 content-filter)"
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$(st .outcome)" cli_failure "oc-finish-other: outcome"
+assert_eq "$(st '.attempts[0].rule')" 10 "oc-finish-other: rule"
+assert_eq "$(st .message)" "opencode's last step ended with reason content-filter" "oc-finish-other: message"
+assert_nofile "$RUN/qwen.out" "oc-finish-other: no answer file"
+play a-b 1 --stdout "$(t_oc_only S; oc_start S m2; oc_text S m2 CUT; oc_finish S m2 error)"
+ext run --cli a/b --run-dir "$RUN"
+assert_eq "$(st '.attempts[0].rule')" 10 "oc-finish-other error: rule"
+assert_nofile "$RUN/a-b.out" "oc-finish-other error: no answer file"
+
+# Two replies after the last tool call, as when a background job wakes the
+# model again: the last one answers, the other is earlier text.
+new_case oc-two-messages-after-tools
+oc_answers oc-two-messages-after-tools SECOND $'NOTE\nFIRST' "$(
+    oc_start S m1
+    oc_shell S m1 ls
+    oc_text S m1 NOTE
+    oc_finish S m1 tool-calls
+    oc_start S m2
+    oc_text S m2 FIRST
+    oc_finish S m2 stop
+    oc_start S m3
+    oc_text S m3 SECOND
+    oc_finish S m3 stop
+)"
+
+new_case oc-background-wait-last
+oc_answers oc-background-wait-last ONLY '' "$(
+    t_oc_only S
+    jq -cn '{type: "background_wait", sessionID: "S", jobs: [{id: "job_1", kind: "shell", title: "sleep 5"}]}'
+)"
+
+# Only the four events of a message make one: an event of a type the runner
+# does not know is passed over, with a message id of its own too.
+new_case oc-unknown-event
+oc_answers oc-unknown-event ONLY '' "$(
+    t_oc_only S
+    jq -cn '{type: "note", sessionID: "S", part: {messageID: "m9", text: "STRAY", reason: "error"}}'
+)"
+assert_eq "$(st .tokens.steps)" 1 "oc-unknown-event: steps"
+
+# Events without a message id belong to one message, whose last finish counts.
+new_case oc-no-message-id
+oc_answers oc-no-message-id NOTE '' "$(t_oc_empty_final S | jq -c 'del(.part.messageID)')"
+
 new_case oc-no-finish
 play qwen 1 --stdout "$(oc_start S m1; oc_text S m1 X)"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$(st .outcome)" trace_unreadable "oc-no-finish: outcome"
 assert_eq "$(st '.attempts[0].rule')" 9 "oc-no-finish: rule"
+assert_eq "$(st .message)" "opencode's trace has no step_finish event for its last message: $RUN/qwen.first1.stdout" \
+    "oc-no-finish: message"
 
 new_case oc-unfinished-step
 play qwen 1 --stdout "$(t_oc_only S; oc_start S m2; oc_text S m2 MORE)"
@@ -2006,6 +2194,22 @@ for x in 0 1; do
     assert_eq "$(st '.attempts[0].rule')" 6 "$name: rule"
     assert_contains "$(st .message)" boom "$name: message"
 done
+
+new_case oc-error-fields
+play qwen 1 --exit 1 --stdout "$(oc_error S provider.no-route 'Variant unavailable for a/b: c')"
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$(st '.attempts[0].rule')" 6 "oc-error-fields: rule"
+assert_eq "$(st .message)" 'opencode reported an error: provider.no-route: Variant unavailable for a/b: c' "oc-error-fields: message"
+
+# OpenCode colours its own lines on standard error, and such a line can be
+# the last one, the reason of rule 8.
+new_case oc-stderr-colour
+play qwen 1 --exit 3 --stdout "$(t_oc_only S)" \
+    --stderr $'\033[93m\033[1m! \033[0mpermission requested: shell (x); auto-rejecting'
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$(st '.attempts[0].rule')" 8 "oc-stderr-colour: rule"
+assert_contains "$(st .message)" 'permission requested: shell (x); auto-rejecting' "oc-stderr-colour: the line is the reason"
+assert_eq "$(st '.message | explode | map(select(. < 32)) | length')" 0 "oc-stderr-colour: no control character in the message"
 
 new_case oc-warning-line
 play qwen 1 --stdout "$(oc_start S m1; printf 'warning: not json\n'; oc_text S m1 A; oc_finish S m1 stop)"
@@ -2048,12 +2252,14 @@ assert_eq "$(st '.attempts[0].rule')" 8 "oc-startup-failure: rule"
 assert_eq "$(ncalls qwen)" 1 "oc-startup-failure: one call"
 assert_contains "$(st .message)" 'database is locked' "oc-startup-failure: message"
 
-oc_denied_trace() { # the trace of oc-denied: denied by rule, asked and refused, failed otherwise, denied by rule
+oc_denied_trace() { # two calls a rule denied, one asked and refused, two that failed otherwise, and a denied call without a path or a command
     oc_start S m1
-    oc_read S m1 /x error "$RULE_TEXT"
-    oc_read S m1 /y error 'x ASK-REFUSED y'
+    oc_shell S m1 'cat /w' error 'Permission denied: shell'
+    oc_read S m1 /x/y error 'Permission denied: external_directory'
+    oc_read S m1 /y error ASK-REFUSED
     oc_read S m1 /z error 'ENOENT: no such file'
-    oc_shell S m1 'cat /w' error "$RULE_TEXT"
+    oc_shell S m1 silent error ''
+    oc_tool glob pattern S m1 '*.x' error 'Permission denied: glob'
     oc_finish S m1 tool-calls
     oc_start S m2
     oc_text S m2 A
@@ -2064,28 +2270,109 @@ new_case oc-denied
 play qwen 1 --stdout "$(oc_denied_trace)"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$(st .outcome)" answered "oc-denied: outcome"
-assert_eq "$(st '.denied | length')" 3 "oc-denied: three denied calls"
-assert_eq "$(st '.attempts[0].denied | length')" 3 "oc-denied: the attempt's list"
-assert_eq "$(stj '.denied[0]')" \
-    "$(jq -cnS --arg e "$RULE_TEXT" '{attempt: "first1", error: $e, input: "/x", tool: "read"}')" "oc-denied: the first"
-assert_eq "$(st '.denied[2].input')" 'cat /w' "oc-denied: a command's input"
+assert_eq "$(stj .denied)" "$(jq -cnS '[{error: "Permission denied: shell", input: "cat /w", tool: "shell"},
+    {error: "Permission denied: external_directory", input: "/x/y", tool: "read"},
+    {error: "ASK-REFUSED", input: "/y", tool: "read"},
+    {error: "Permission denied: glob", input: "{\"pattern\":\"*.x\"}", tool: "glob"}] | map({attempt: "first1"} + .)')" \
+    "oc-denied: each denied call with its command, its path or its whole input"
+assert_eq "$(st '.attempts[0].denied | length')" 4 "oc-denied: the attempt's list"
 
 new_case oc-no-ask-text
 conf_set "OC_ASK_REJECT_TEXT=''"
 play qwen 1 --stdout "$(oc_denied_trace)"
 ext run --cli qwen --run-dir "$RUN"
-assert_eq "$(st '.denied | length')" 2 "oc-no-ask-text: only the rule's denials"
+assert_eq "$(stj '[.denied[].input]')" '["cat /w","/x/y","{\"pattern\":\"*.x\"}"]' "oc-no-ask-text: only the rule's denials"
 
-new_case oc-ask-refused
-play qwen 1 --stdout "$(oc_start S m1; oc_shell S m1 'echo x' error 'x ASK-REFUSED y'; oc_finish S m1 tool-calls)"
+new_case oc-no-rule-text
+conf_set "OC_RULE_DENIED_RE=''"
+play qwen 1 --stdout "$(oc_denied_trace)"
 ext run --cli qwen --run-dir "$RUN"
-assert_eq "$(st '.attempts[0].verdict')" empty "oc-ask-refused: verdict"
-assert_eq "$(st '.attempts[0].rule')" 12 "oc-ask-refused: rule 12, not rule 10"
-assert_eq "$(st '.denied | length')" 1 "oc-ask-refused: the refused call is recorded"
+assert_eq "$(stj '[.denied[].input]')" '["/y"]' "oc-no-rule-text: only the refused call"
+
+# A command that the system refused, not a rule of OpenCode's.
+new_case oc-denied-fs-error
+play qwen 1 --stdout "$(
+    oc_start S m1
+    oc_shell S m1 'cat /etc/shadow' error 'cat: /etc/shadow: Permission denied'
+    oc_finish S m1 tool-calls
+    t_oc_only S | sed 's/"m1"/"m2"/'
+)"
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$(st .outcome)" answered "oc-denied-fs-error: outcome"
+assert_eq "$(stj .denied)" '[]' "oc-denied-fs-error: denied"
+
+oc_near_trace() { # calls whose errors only hold one of the two texts, and one denied call
+    local e
+    oc_start S m1
+    for e in $'Permission denied: shell\n' 'Permission denied: shell (x)' 'sh: Permission denied: shell' \
+        $'sh\nPermission denied: shell' $'Permission denied: shell\nmore' \
+        'x ASK-REFUSED' 'ASK-REFUSED y' $'ASK-REFUSED\n' ASK-; do
+        oc_shell S m1 near error "$e"
+    done
+    oc_shell S m1 exact error 'Permission denied: shell'
+    oc_finish S m1 tool-calls
+    oc_start S m2
+    oc_text S m2 A
+    oc_finish S m2 stop
+}
+
+# Both settings are held against the whole error, the pattern also when it
+# brings no anchors of its own.
+new_case oc-denied-whole
+play qwen 1 --stdout "$(oc_near_trace)"
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$(stj '[.denied[].input]')" '["exact"]' "oc-denied-whole: the pattern of the settings file"
+conf_set "OC_RULE_DENIED_RE='Permission denied: glob|Permission denied: shell'"
+play a-b 1 --stdout "$(oc_near_trace)"
+ext run --cli a/b --run-dir "$RUN"
+assert_eq "$(stj '[.denied[].input]')" '["exact"]' "oc-denied-whole: a pattern without anchors"
+
+# The model goes on after a refused permission, so a later reply answers.
+# The text is OpenCode's own and the settings file is the shipped one,
+# without the lines the suite adds.
+new_case oc-ask-refused
+cp "$SKILL/scripts/ext-run.conf" "$CASE/skill/scripts/ext-run.conf"
+x='This non-interactive run cannot ask the user for permission, so the request was rejected. Continue without this action.'
+play qwen 1 --stdout "$(
+    oc_start S m1
+    oc_shell S m1 'echo x' error "$x"
+    oc_finish S m1 tool-calls
+    oc_start S m2
+    oc_text S m2 A
+    oc_finish S m2 stop
+)"
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$(st .outcome)" answered "oc-ask-refused: outcome"
+assert_eq "$(stj .denied)" "$(jq -cnS --arg e "$x" '[{attempt: "first1", error: $e, input: "echo x", tool: "shell"}]')" \
+    "oc-ask-refused: the refused call is recorded"
+
+# A trace that ends on the refused call was cut short: what the model wrote
+# beside the call is no answer.
+new_case oc-ask-refused-last
+play qwen 1 --stdout "$(oc_start S m1; oc_text S m1 NOTE; oc_shell S m1 'echo x' error ASK-REFUSED; oc_finish S m1 tool-calls)"
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$(st '.attempts[0].verdict')" empty "oc-ask-refused-last: verdict"
+assert_eq "$(st '.attempts[0].rule')" 12 "oc-ask-refused-last: rule 12, not rule 10"
+assert_eq "$(st '.denied | length')" 1 "oc-ask-refused-last: the refused call is recorded"
+assert_nofile "$RUN/qwen.out" "oc-ask-refused-last: no answer file"
+assert_eq "$(cat "$RUN/qwen.first1.earlier.txt" 2>/dev/null)" NOTE "oc-ask-refused-last: the note is earlier text"
+
+new_case oc-ask-refused-earlier
+play qwen 1 --stdout "$(
+    oc_start S m1
+    oc_shell S m1 'echo x' error ASK-REFUSED
+    oc_finish S m1 tool-calls
+    oc_start S m2
+    oc_shell S m2 ls
+    oc_finish S m2 tool-calls
+)"
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$(st .outcome)" cli_failure "oc-ask-refused-earlier: outcome"
+assert_eq "$(st '.attempts[0].rule')" 10 "oc-ask-refused-earlier: a call refused in an earlier message does not count"
 
 new_case oc-ask-refused-no-text
 conf_set "OC_ASK_REJECT_TEXT=''"
-play qwen 1 --stdout "$(oc_start S m1; oc_shell S m1 'echo x' error 'x ASK-REFUSED y'; oc_finish S m1 tool-calls)"
+play qwen 1 --stdout "$(oc_start S m1; oc_shell S m1 'echo x' error ASK-REFUSED; oc_finish S m1 tool-calls)"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$(st .outcome)" cli_failure "oc-ask-refused-no-text: outcome"
 assert_eq "$(st '.attempts[0].rule')" 10 "oc-ask-refused-no-text: rule"
@@ -2098,17 +2385,21 @@ assert_eq "$(st .outcome)" cli_failure "oc-rule-denied-last: outcome"
 assert_eq "$(st '.attempts[0].rule')" 10 "oc-rule-denied-last: the rule's text does not widen rule 10"
 assert_eq "$(st '.denied | length')" 1 "oc-rule-denied-last: the denied call is recorded"
 
+# The three steps of a real run; OpenCode states no total.
 new_case oc-tokens
 play qwen 1 --stdout "$(
     oc_start S m1
     oc_shell S m1 ls
-    oc_finish S m1 tool-calls 4 3 2 1 0 0.5
+    oc_finish S m1 tool-calls 6 125 1325 0 2814 0
     oc_start S m2
-    oc_text S m2 A
-    oc_finish S m2 stop 11 7 5 2 0 0.25
+    oc_shell S m2 ls
+    oc_finish S m2 tool-calls 6 147 42 2814 1608 0
+    oc_start S m3
+    oc_text S m3 A
+    oc_finish S m3 stop 6 540 24 4422 249 0
 )"
 ext run --cli qwen --run-dir "$RUN"
-x='{"cached":3,"cost":0.75,"input":15,"output":10,"reasoning":7,"steps":2,"total":35}'
+x='{"cache_written":4671,"cached":7236,"cost":0,"input":18,"output":812,"reasoning":1391,"steps":3,"total":14128}'
 assert_eq "$(stj '.attempts[0].tokens')" "$x" "oc-tokens: the attempt's sums"
 assert_eq "$(stj .tokens)" "$x" "oc-tokens: the run's"
 
@@ -3125,7 +3416,7 @@ assert_eq "$(argv qwen 2)" "$(jq -cn --arg t "$EMPTY_TEXT" '["run", "--standalon
 assert_eq "$(agent_env_is qwen 2 read-agent.json)" true "oc-resume: the read agent, the config folder and the switches"
 assert_eq "$(cat "$RUN/qwen.first1.earlier.txt" 2>/dev/null)" NOTE "oc-resume: the first attempt's note is kept"
 assert_eq "$(cat "$RUN/qwen.out" 2>/dev/null)" ONLY "oc-resume: the answer"
-assert_eq "$(stj .tokens)" '{"cached":3,"cost":1.5,"input":12,"output":9,"reasoning":6,"steps":3,"total":30}' \
+assert_eq "$(stj .tokens)" '{"cache_written":0,"cached":3,"cost":1.5,"input":12,"output":9,"reasoning":6,"steps":3,"total":30}' \
     "oc-resume: the run's tokens are the sums over both attempts"
 
 new_case oc-denied-empty
@@ -3151,7 +3442,7 @@ assert_eq "$(st '.denied | length')" 3 "oc-denied-empty: the denials of both att
 assert_eq "$(st '.denied[2].attempt')" resume1 "oc-denied-empty: the resume's denial"
 
 new_case oc-ask-refused-resume
-play qwen 1 --stdout "$(oc_start S m1; oc_shell S m1 'echo x' error 'x ASK-REFUSED y'; oc_finish S m1 tool-calls)"
+play qwen 1 --stdout "$(oc_start S m1; oc_shell S m1 'echo x' error ASK-REFUSED; oc_finish S m1 tool-calls)"
 play qwen 2 --stdout "$(t_oc_only S)"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 0 "oc-ask-refused-resume: rc"

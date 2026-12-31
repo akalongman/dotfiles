@@ -958,7 +958,7 @@ A section without it is incomplete:
 ```
 Codex <version>: <model>, effort <effort>. <tokens> tokens, <wall> s. Session <handle> (ext-run continue --cli codex --run-dir <run>).
 agy: <model>. <total> tokens (<input> in, <output> out, <thinking> thinking), <wall> s, <turns> turn(s). Conversation <handle> (ext-run continue --cli agy --run-dir <run>).
-<name>: <model> via opencode <version>, variant <effort>. <total> tokens (<input> in, <output> out, <reasoning> reasoning, <cached> cached), $<cost>, <wall> s, <steps> step(s). Session <handle> (ext-run continue --cli <name> --run-dir <run>).
+<name>: <model> via opencode <version>, variant <effort>. <total> tokens (<input> in, <output> out, <reasoning> reasoning, <cached> cached, <cache_written> cache written), $<cost>, <wall> s, <steps> step(s). Session <handle> (ext-run continue --cli <name> --run-dir <run>).
 ```
 
 The continue command stands in the parentheses in place of the CLI's
@@ -973,7 +973,7 @@ otherwise left out.
 |---|---|---|---|
 | model | `reported.model`; else `requested.model` followed by "(requested, not reported)" | `reported.model`, which agy reports only when `--model` was passed; else `requested.model` followed by "(requested, not reported)"; without `--model`, `configured_model` followed by "(configured default, not reported)" | `oc_model` followed by "(requested, not reported)" |
 | effort | `reported.effort`; else `requested.effort` followed by "(requested, not reported)" | none: the model id carries it | `requested.effort` as ", variant <value>" after the version, only when it was named |
-| tokens | `tokens.reported`, one value per attempt as Codex printed it, never added up, because whether Codex counts across a resume is not established | `tokens`: `total`, `input`, `output`, `thinking` and `turns`, from the last result event (agy reports a conversation's running total) | `tokens`: `total`, `input`, `output`, `reasoning`, `cached`, `cost` and `steps`, summed over the attempts; the two aliases always report cost 0, written `$0 (plan)` |
+| tokens | `tokens.reported`, one value per attempt as Codex printed it, never added up, because whether Codex counts across a resume is not established | `tokens`: `total`, `input`, `output`, `thinking` and `turns`, from the last result event (agy reports a conversation's running total) | `tokens`: `total` (the sum of the next five), `input`, `output`, `reasoning`, `cached`, `cache_written`, `cost` and `steps`, summed over the attempts; the two aliases always report cost 0, written `$0 (plan)` |
 | wall | `attempts[].wall`, one value per attempt with its phase when there is more than one | the same | the same |
 | handle | `handle` | the same | the same |
 | version | `versions.preflight`, the version Codex printed above the header of the first attempt; a later attempt's is in `versions.later`, named only when it differs. It is recorded, not checked: Codex has no tested version | none | `versions.preflight`, followed by "untested" when `version_untested` is true |
