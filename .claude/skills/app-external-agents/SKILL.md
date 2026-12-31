@@ -128,9 +128,9 @@ to search, and `glob` passes over one it meets on the way (both seen;
 the other two cases are read). And `grep` shows a `.env` file, one that
 git ignores too: a search of the project passes over an ignored file,
 but one that names the file in `path`, or matches it by `include`, does
-not (seen). Inside an ignored directory `include` finds a file only when
-the pattern matches the directory too, as `*` does and `*.env` does not
-(read). The runner looks for neither such links nor such files; step 3
+not (seen). A search that starts above an ignored directory shows a file
+in it only when `include` matches the directory too, as `*` does and
+`*.env` does not (read). The runner looks for neither such links nor such files; step 3
 says how the session finds both, and a bundle built by its rules holds
 none.
 
@@ -462,8 +462,8 @@ name and place make it plainly an example (`.env.sample`, a key under
 (`CredentialsController.php`, `env.d.ts`), or the owner says otherwise;
 it is never opened to find out. A source file that may hold the values
 themselves (`wp-config.php`, `secrets.py`) counts as real. So does a link
-that the listing of links printed and whose target has the name of such a
-file, whatever the link itself is called. The list goes by name, so a
+that the listing of links printed and whose target has a name of this
+list, whatever the link itself is called. The list goes by name, so a
 password in `config.php` or `database.yml` is not on it: leave out what
 else you know to hold one.
 
@@ -489,8 +489,9 @@ A file it prints calls for a bundle, like a listed one; a bundle holds no
 because a token can stand in its place; the `git@` of an ssh remote does
 not. `find` starts `grep` itself, since in an agent's shell `grep` can be
 a function that skips what git ignores. The command does not find the
-login of a proxy that is written without a scheme, nor one in a file of
-another name that `include.path` points to.
+login of a proxy that is written without a scheme, a key of another name
+(`apikey` for example), a login in a file of another name that
+`include.path` points to, or a credentials file inside `.git`.
 
 What either command could not open is named on standard error, and its
 list is then not complete.
@@ -511,12 +512,13 @@ the top of the work tree and one `:(top,exclude)` for each file:
 -- ':(top)' ':(top,exclude)config/prod.env'
 ```
 
-Of a renamed file leave out both names, which stand here as one deleted
-(`D`) and one added (`A`); the same command with `-M` in place of
-`--no-renames` prints such a pair on one line, `R<n> <old> <new>`, if the
-file kept at least half of its content. Before the diff is written, run
-the names command once more with the exclusion at its end: a file it still
-names is still in the diff.
+When a file with secrets stands there as deleted (`D`), it may have been
+renamed: run the same command with `-M` in place of `--no-renames`, which
+prints a rename on one line, `R<n> <old> <new>`, if the file kept at least
+half of its content. Leave out both names, and treat the new one as a file
+with secrets on disk too, which calls for a bundle. Before the diff is
+written, run the names command once more with the exclusion at its end: a
+file it still names is still in the diff.
 
 Worked example: another project, `/home/me/bills`, has a `.env` that git
 ignores, and all four reviewers are asked about its last three commits.
