@@ -8884,6 +8884,11 @@ assert_eq "$(grep -c -F 'Write your complete answer as your final message' "$SKI
 assert_eq "$(grep -c -F 'Never tell a reviewer not to question, argue with or reverse a decision.' "$SKILL/prompts/review.md")" 1 "the ban is stated"
 assert_eq "$(grep -c -F 'Decisions I would reopen' "$SKILL/prompts/review.md")" 1 "the reopen section is named"
 assert_eq "$(grep -c -E 'timeout 30m|codex exec --skip-git' "$SKILL/SKILL.md")" 0 "no hand-typed command line is left"
+# what OpenCode 1.19.0 had and the runner no longer uses is not in the skill, and the refused level is stated once
+for x in --pure --variant CONTEXT.md OC_TESTED_VERSION ext-edit; do
+    assert_eq "$(grep -c -F -- "$x" "$SKILL/SKILL.md")" 0 "SKILL.md does not name $x"
+done
+assert_eq "$(grep -c -F 'OpenCode runs at the read level only' "$SKILL/SKILL.md")" 1 "OpenCode's only level is stated"
 
 # ---------------------------------------------------------------------------
 # Step 7: the end of the suite.

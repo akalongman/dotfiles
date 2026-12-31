@@ -8,8 +8,10 @@ user-invocable: true
 # External agents: Codex, agy and OpenCode
 
 Run the Codex CLI, the Antigravity CLI (`agy`) and OpenCode headlessly on
-the user's behalf and relay what they answer. All three CLIs are trusted
-and run with the user's own configuration, environment and allow-rules.
+the user's behalf and relay what they answer. All three CLIs are trusted.
+Codex and agy run with the user's own configuration, environment and
+allow-rules, OpenCode with the user's sign-in and environment but not
+the user's OpenCode configuration (see "What each CLI is given").
 
 Every run goes through the runner, `scripts/ext-run` in this skill's
 directory. One invocation runs one CLI to exactly one named outcome: it
@@ -19,6 +21,12 @@ usage limit when asked, and writes a status file from which the session
 reports. The session keeps the judgement: which CLIs, what to ask, how to
 weigh the answers. It never starts a task on `codex`, `agy` or `opencode`
 itself.
+
+A statement about OpenCode's behaviour is marked by its ground: "seen" on
+OpenCode 2.6.7, in the evidence of 2026-12-31; "read" in its source at
+v2.6.7, and not seen in a run; or "on 1.19.0", with a date, for the
+version used before, not tried on 2.6.7. One without a mark is about
+the runner and what it passes on.
 
 ## Aliases
 
@@ -31,16 +39,16 @@ works when the user names it in full (`provider/model`).
 | `qwen` | `alibaba-token-plan/qwen3.8-max` | Alibaba Model Studio Token Plan |
 
 `kimi` is not a name the runner accepts: the alias was removed on
-2026-11-20, because OpenCode on this machine lists no provider for its
-model. When the user asks for Kimi, say so; a full OpenCode model id
-that the user names can be run like any other, with no promise that it
-answers.
+2026-11-20, because OpenCode, then 1.19.0, listed no provider for its
+model; whether 2.6.7 lists one was not looked up. When the user asks for
+Kimi, say so; a full OpenCode model id that the user names can be run
+like any other, with no promise that it answers.
 
 ## Levels
 
 A run is at the read level unless the user asked for changes to files;
-then it is at the edit level. The runner passes each CLI's own flag for
-the level.
+then it is at the edit level, which Codex and agy have and OpenCode has
+not. The runner passes each CLI's own flag or agent for the level.
 
 What stops a write at the read level is stated in one of three words.
 Enforced: a boundary outside the model stops the write, whatever the
@@ -52,7 +60,7 @@ nothing else stops it.
 |---|---|---|---|
 | Codex | `-s read-only` | `-s workspace-write` | enforced: its OS sandbox; a write under `read-only` was seen refused |
 | agy | no flag | `--mode accept-edits` | instructed only: it can write files |
-| OpenCode | agent `ext-read`, from `opencode/read-agent.json` | agent `ext-edit`, from `opencode/edit-agent.json` | fenced |
+| OpenCode | agent `ext-read`, from `opencode/read-agent.json` | none | fenced |
 
 Codex's word rests on `CODEX_WRITE_REFUSED=yes` in `scripts/ext-run.conf`:
 a probe of 2026-11-15 (Codex 0.169.0), repeated on 2026-12-31 (0.180.0),
@@ -78,48 +86,58 @@ therefore takes the before snapshot for every agy run, unless the work
 tree ignores the working directory (see step 7), and the report
 compares the working tree with it.
 
-OpenCode has no sandbox flag: its permissions are per-agent config, so
-each run injects one of the two agent files through the
-`OPENCODE_CONFIG_CONTENT` environment variable, which merges with the
-user's own OpenCode config. The read agent denies edits, writes outside
-the project, web access and every shell command except a short read-only
-list that its system prompt states, and within that list it denies
-output redirection and the `find`, `git` and `rg` options that write
-files or run programs. Four ways through that fence are known. A write
-shaped to get past the patterns (a redirection after a pipeline or a
-`{ }` group) is stopped only by its instructions. An allowed command
-that runs a helper program runs that program, for example `git diff`
-with an external diff or text-conversion driver set in git config; only
-the owner's own configuration can name such a helper, because a cloned
-repository cannot set one. Outside paths leak: OpenCode infers the
-directory of a shell command from its text on a best-effort basis, so on
-a file outside the project and every granted directory the read tool and
-`cat` were denied while `grep -n`, `head -1` and `ls` completed. And a
-symbolic link leads out: in the acceptance run of 2026-11-16 the read
-tool of two models (`deepseek`, `qwen`) read a file through a link
-inside the project whose target lay outside the project and every
-granted directory, so a project that holds such a link exposes its
-target. The edit agent's write and edit tools follow such a link too:
-in the acceptance rerun of 2026-11-18 (OpenCode 1.19.0, `qwen`, edit
-level), the write tool created a file and the edit tool changed one
-through a link inside the project whose target lay outside the project
-and every granted directory; both calls completed without a permission
-being asked, and both files changed on disk. The
-runner does not look for such links; step 3 says how the session finds
-one that leads into a protected directory, and a bundle built by step
-3's rules holds none, because its copies follow links. Before an
-edit-level OpenCode run, the session lists the links under the project
-that lead outside it to something the owner can write, names each to the
-owner by its path and target, and asks before starting the run. Step 3
-("Links out of the project at the edit level") has the command and says
-what counts. OpenCode's
-own tool-output directory (`~/.local/share/opencode/tool-output/`) stays
-readable in every run. The edit agent allows edits and shell commands
-inside the project. Its rule denies the direct `git commit` and
-`git push` commands only; a wrapped or scripted commit or push
-(`git -c ... commit`, `sh -c '...'`, a script the agent wrote) is
-stopped only by its instructions. Neither agent may start OpenCode
-subagents or use OpenCode's skill tool.
+OpenCode runs at the read level only. Rules cannot fence an agent that
+may edit: they are held against a shell command's text as the model
+wrote it, so an agent with the whole shell gets around them, and the
+permission to edit also brings a tool that removes another worktree of
+the project (both read). The level comes back when the runner has an
+operating-system sandbox. When the user asks OpenCode for changes to
+files, say so and offer Codex or agy for the edit; the runner refuses
+the run otherwise (`usage_error`).
+
+OpenCode's permissions are rules of an agent, which each run injects as
+its only configuration (`OPENCODE_CONFIG_CONTENT`, see "What each CLI is
+given"). The first rule denies everything. Those after it open file
+reading, the `glob` and `grep` tools, the outside directories the run
+was given, and a short list of read-only shell commands, without output
+redirection and without the `find`, `git` and `rg` options that write
+files or run programs. The last rule that matches decides (read), so
+before every attempt the runner asks OpenCode how it resolves the agent
+(`opencode debug agents`, no model call) and ends the run
+`prerequisite_failed` unless these rules stand there in order, only
+denies follow them and the system text is the injected one. The shipped
+file passes on 2.6.7, with and without outside directories (seen).
+
+What the fence promises, by mechanism; the runs seen (`qwen`) had a
+smaller agent of the same shape, with `ls` and `cat` as its commands:
+
+| Mechanism | At the read level | Ground |
+|---|---|---|
+| Tools that write files, reach the web, start subagents, load skills, ask the user or manage sessions and worktrees | not offered to the model | read. Seen: asked for its tools, the model named `glob`, `grep`, `read` and `shell` only |
+| The file-reading tool | opens files of the project and of the outside directories given, but no `*.env` or `*.env.*` (`*.env.example` is open) | seen: a file of the project was read, one outside refused with `Permission denied: external_directory`. Read: the rest |
+| The `glob` and `grep` tools | search the same places; `grep` shows what a `.env` file there holds | read |
+| Shell commands | only those on the list, in the forms its patterns recognise; they read outside the project and in `.env` files too | seen: `ls -la` ran, `touch` was refused with `Permission denied: shell`. Read: the rest |
+
+Four ways through the fence are known, none of them tried on 2.6.7. A
+write shaped to get past the patterns, by an option written in another
+form or a redirection that OpenCode's reading of the command leaves out
+(read), is stopped only by the agent's instructions. An allowed command
+runs the helper programs that git config names, for example the external
+diff or text-conversion driver of `git diff`; only the owner's own
+configuration can name one, because a cloned repository cannot. A shell
+command reads any absolute path the owner can read, because OpenCode
+asks only about the directory a command starts in or changes to (read).
+And the file-reading tool follows a symbolic link out of the project,
+because it judges the path as written (read); on 1.19.0 it went through
+one link on 2026-11-16 (`deepseek`, `qwen`) and through two in a row on
+2026-11-20 (`qwen`). The runner does not look for such links; step 3
+says how the session finds one that leads into a protected directory,
+and a bundle built by step 3's rules holds none.
+
+Of a tool output over 2,000 lines or 50 KiB the model gets the two ends;
+the whole is kept in a file under `~/.local/share/opencode` (read),
+which the file-reading tool may not open, as it could on 1.19.0
+(2026-11-13). What a model does then was not looked at.
 
 A resume always runs at the read level, whatever the level of the first
 attempt; for agy that, too, is an instruction only.
@@ -127,39 +145,55 @@ attempt; for agy that, too, is an instruction only.
 Hard rules:
 
 - Never pass `--dangerously-skip-permissions`,
-  `--dangerously-bypass-approvals-and-sandbox`, `-s danger-full-access`
-  or OpenCode's `--auto`. This includes the bypass flag that agy's stderr
-  may suggest after a denial: when relaying that text, say that this
-  skill never uses it.
+  `--dangerously-bypass-approvals-and-sandbox`, `-s danger-full-access`,
+  or OpenCode's `--auto` or `--yolo`, a hidden name for the same (read).
+  This includes the bypass flag that agy's stderr may suggest after a
+  denial: when relaying that text, say that this skill never uses it.
 - Never edit the settings, allow-rules or credential store of any of the
   three CLIs, including everything under `~/.config/opencode`,
-  `~/.local/share/opencode` (where OpenCode keeps `auth.json`) and
-  `~/.opencode`; on Windows the same paths under the user profile. When
-  a run is denied something, report it and let the user decide.
-- Edit level runs one CLI at a time, across all three. Two agents editing
-  one working tree collide.
+  `~/.local/share/opencode` (whose database holds OpenCode's sign-in
+  data: read), `~/.local/state/opencode` and `~/.opencode`; on
+  Windows the same paths under the user profile. Never start, stop or
+  configure OpenCode's background service (`opencode service`), which
+  belongs to the owner and which the runner does not use. When a run is
+  denied something, report it and let the user decide.
+- Edit level runs one CLI at a time, Codex or agy. Two agents editing one
+  working tree collide.
 
 ## What each CLI is given
 
 The four reviewers do not start equal. "Loaded" below means that the CLI
 puts the item in front of the model without the prompt asking for it.
+OpenCode's column names what the runner sets and what follows (read).
 
 | | Codex | agy | OpenCode |
 |---|---|---|---|
 | Owner's global `~/.claude/CLAUDE.md` | no | no sign of it | not loaded (`OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1`) |
-| Project `CLAUDE.md` | no | not checked | not loaded |
-| Project `AGENTS.md` | loaded (seen in an older session) | not checked | the first one found of `AGENTS.md` and `CONTEXT.md`, OpenCode's own instruction files, which the switches do not touch (the order is a reading of the 1.19.0 binary, not rechecked) |
-| Skills | kept out by `-c skills.include_instructions=false`: asked for its skills on 2026-11-15, Codex named none with it and 33 without it | `--disable-slash-commands`, which its help describes as turning off slash command and skill expansion in print mode; what agy loads from the superpowers plugin in its config directory was not established | the skill tool is denied, so OpenCode does not offer it (`OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1` as well); that skill descriptions do not reach the model rests on the model's own account |
-| Plugins | its own | not checked | none (`--pure`) |
+| Project `CLAUDE.md` | no | not checked | not loaded (the same variable) |
+| Project `AGENTS.md` | loaded (seen in an older session) | not checked | not loaded at the start (`OPENCODE_CONFIG_PROJECT_DISABLE=1`), but those of folders below the working directory are added while files are read (below) |
+| Skills | kept out by `-c skills.include_instructions=false`: asked for its skills on 2026-11-15, Codex named none with it and 33 without it | `--disable-slash-commands`, which its help describes as turning off slash command and skill expansion in print mode; what agy loads from the superpowers plugin in its config directory was not established | not offered: the agent's first rule keeps the skill tool and the skills' descriptions from the model, and `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1` leaves out `.claude` skills |
+| Plugins | its own | not checked | none but the built-in ones, and no MCP server: the project's configuration is off (`OPENCODE_CONFIG_PROJECT_DISABLE=1`) and the owner's kept out (`OPENCODE_CONFIG_DIR` names an empty folder) |
 
 The runner passes all of these on every attempt, first, resume and
-continue, from `scripts/ext-run.conf` and the agent files. The owner's
-CLI configuration is not edited: the switches are environment variables
-and flags of the run.
+continue: the flags of Codex and agy from `scripts/ext-run.conf`,
+OpenCode's variables by itself. The owner's CLI configuration is not
+edited: the switches are environment variables and flags of the run.
+
+The owner's OpenCode settings, with the plugins and MCP servers they
+name, therefore do not reach a reviewer; the sign-in does. With these
+variables 2.6.7 listed the injected configuration as its only one, and
+both aliases answered (seen); a managed configuration of the machine
+would still load (read). Every OpenCode command but `--version` gets a
+private server (`--standalone`), because a background service knows only
+the agents of its own start (read).
 
 What stays unequal:
 
-- Codex and OpenCode load a project's `AGENTS.md` by themselves; a
+- Codex loads a project's `AGENTS.md` by itself. OpenCode does so only
+  in part: after it has read a file of the project, it adds the
+  `AGENTS.md` of each folder between that file and the working directory
+  (read). So the one in `src/` reaches the model once it reads
+  `src/main.c`, and the one in the working directory itself does not. A
   project's `CLAUDE.md` reaches a reviewer only when the prompt names it.
   So the prompt names the project's instruction files by path for every
   reviewer, whatever each CLI also loads.
@@ -255,11 +289,14 @@ runs of several CLIs share one run directory and one `prompt.md`; each
 writes its files under its own prefix, `<p>` below: `codex`, `agy`, the
 alias, or a full model id with every `/` replaced by `-`. At the edit
 level each run
-gets a run directory of its own, with the CLI name or alias in the slug.
+gets a run directory of its own, with the CLI name in the slug.
 The before snapshot (`before.txt` and `before.diff`, see step 7) belongs
 to the run directory, not to a prefix: a run that takes one, at the edit
 level or agy at either level, refuses a run directory that already holds
 either file, and a new run directory is the remedy.
+For every CLI the runner also refuses a run directory that is, lies
+inside or contains a protected directory (see step 6), since it writes
+there.
 The skill never deletes a run directory; the owner does.
 
 ### 3. Build a bundle when the material calls for one
@@ -302,16 +339,7 @@ links it prints lead to, while a path through them goes on through the
 links met there, for a copy that follows links as for a file OpenCode's
 read tool opens: with `proj/a` a link to `other` and `other/b` a link
 to a protected directory, it prints `proj/a` only, and a copy of `proj`
-holds `a/b` with the protected directory's files. On 2026-11-20
-(OpenCode 1.19.0, `qwen`, read level, the runner of public-dotfiles
-commit e453297, whose runner code is that of 14f78bd) OpenCode's read
-tool was seen to go on through two links in a row: in a project whose
-link `chain` leads to a scratch directory outside it and every granted
-directory, in which a link `next` leads to a second such directory, it
-completed a read of `chain/next/deep.txt` with no permission asked, and
-the answer gave that file's line; the listing command of step 3 printed
-`chain` when run on the project, and `next` only when run again on the
-directory `chain` leads to. So run it again on
+holds `a/b` with the protected directory's files. So run it again on
 each target it prints that is a directory outside `<dir>`, then on each
 such directory those runs print, and so on, each directory once, until
 no new one appears; a target that already calls for a bundle (below)
@@ -325,11 +353,7 @@ because a protected directory may itself be a link into another
 directory: `realpath -m -- ~/.ssh` gives the path to compare with for
 `~/.ssh`, and so on for each. A
 target that is, lies inside or contains a protected directory (the home
-directory, for example) calls for a bundle. At the edit level, which
-never runs from a bundle, the session names the link to the owner
-before the run, by its path and target, and asks before starting the
-run, whether or not the owner can write its target (see "Links out of
-the project at the edit level" below).
+directory, for example) calls for a bundle.
 Worked example: the private dotfiles checkout, `~/.dotfiles-private`,
 is a git work tree of its own whose top overlaps no protected directory,
 so an OpenCode run started in it passes the boundary check. Until
@@ -370,73 +394,6 @@ after the copy. Codex and agy can still open the originals by their
 paths, and agy writes files of its own outside the working directory. The
 bundle decides what OpenCode is granted and what every reviewer is
 pointed at, nothing more. An edit-level task is never run from a bundle.
-
-Links out of the project at the edit level. OpenCode's write and edit
-tools follow a link inside the project out of it, with no permission
-asked (see "Levels"), and the runner does not look for links. Before an
-edit-level OpenCode run, the session lists the links under the project
-that lead outside it to something the owner can write, names each to the
-owner by its path and target, and asks before starting the run. An
-edit-level run has no granted directory, because the runner refuses
-`--allow-dir` at the edit level, so such a link also leads outside every
-granted directory. Something the owner can write is a target writable by
-the owner, a directory holding something writable by the owner, or a
-missing target whose nearest existing directory above it is writable by
-the owner, because the write tool may create the missing target through
-the link; that was not checked, since the acceptance rerun of 2026-11-18
-created its file inside a linked directory that existed. A link to a
-file the owner cannot write, such as a
-virtualenv's link to the system python, is not such a link. A
-virtualenv's link to an interpreter that uv manages, under
-`~/.local/share/uv/python`, which the owner can write, is such a link.
-This prints each such link under `<boundary>`, the project boundary of
-step 6, as `<link path> -> <target>`:
-
-```
-top=<boundary>
-T=$(realpath -- "$top")
-find -H "$top" -type l -print0 | while IFS= read -r -d '' l; do
-  t=$(realpath -m -- "$l") || continue
-  case "$t/" in "$T"/*) continue ;; esac
-  if [ -e "$t" ]; then
-    w=$(find "$t" -writable -print -quit 2>/dev/null)
-  else
-    a=$t; until [ -e "${a:-/}" ]; do a=${a%/*}; done
-    w=''; if [ -d "${a:-/}" ] && [ -w "${a:-/}" ]; then w=${a:-/}; fi
-  fi
-  if [ -n "$w" ]; then printf '%s -> %s\n' "$l" "$t"; fi
-done
-```
-
-It prints nothing for a link whose target lies inside the project or
-holds nothing writable by the owner. Inside a linked directory the
-search stops at the first entry writable by the owner, so a large tree
-that holds nothing the owner can write is searched whole. A link to
-`/usr` does not lead to such a tree on this machine:
-`/usr/lib/systemd/system` holds links to `/dev/null` (masked services
-such as `sudo.service`), which count as writable, so the command prints
-a link to `/usr`. The search does not follow the
-links it meets inside a linked directory: one of them counts only when
-its own target is writable by the owner, so something writable, a file
-or a directory, below an unwritable directory it leads to, or a missing
-target it names, is missed. A link that cannot be
-resolved, a loop for example, is named by
-`realpath` on standard error and skipped, since nothing can be written
-through it. When the command prints nothing, the run starts without the
-question; otherwise it starts only when the owner says so, and what the
-run writes through such a link does not show in the snapshot comparison
-(see "Report"). Worked example: in the acceptance rerun of 2026-11-18
-the project `edit-proj` held `link`, a link to the scratch directory
-`edit-outside`, which the owner can write, and the command prints
-`.../edit-proj/link -> .../edit-outside`. A virtualenv's `bin/python`
-that links to the system python, `/usr/bin/python3`, resolves on this
-machine to `/usr/bin/python3.14`, which the owner cannot write, and
-prints nothing. One that uv made with an interpreter it manages links to
-`~/.local/share/uv/python/...`, which the owner can write, so the
-command prints it and the other interpreter links beside it (`python3`,
-`python3.14`), and the session asks before every edit-level OpenCode run
-in that project: on 2026-11-18, 10 of the 16 virtualenvs under
-`~/projects` were of that kind.
 
 ### 4. Write `<run>/prompt.md`
 
@@ -480,7 +437,8 @@ Write your complete answer as your final message, after your last tool call. Tex
 - Name files by path; never paste their contents or a diff into the
   prompt (a diff goes into a bundle as a file).
 - `# What to return` ends with the closing instruction shown above, word
-  for word: OpenCode's answer is the text of its final step, and earlier
+  for word: OpenCode's answer is the text of its last message, after the
+  parts of the same reply that the output limit cut before it, and other
   text is kept apart. agy's answer is the response of its last result
   when the attempt answers; the response of an agy attempt that ended
   any other way (a result whose status is not `SUCCESS`, a denial, a
@@ -521,8 +479,8 @@ of the run:
 ~/.claude/skills/app-external-agents/scripts/ext-run run --cli <name> --run-dir <run> --allow-dir <dir>
 ```
 
-Edit level, one CLI at a time, each in a run directory of its own and
-never from a bundle:
+Edit level, Codex or agy (OpenCode has none, see "Levels"), one CLI at a
+time, each in a run directory of its own and never from a bundle:
 
 ```
 ~/.claude/skills/app-external-agents/scripts/ext-run run --cli codex --run-dir <run> --level edit
@@ -553,8 +511,10 @@ and the runner refuses `--effort` for agy:
 ```
 
 An OpenCode alias or full model id names the model itself, so the runner
-refuses `--model` with it; an effort the user names is passed as
-OpenCode's `--variant`:
+refuses `--model` with it. An effort the user names is passed as the
+model's variant, `<model id>#<effort>`, and must be one word without `#`
+or `/`; one that the model does not have ends the run `cli_failure` with
+OpenCode's `Variant unavailable for ...` (seen on `qwen`):
 
 ```
 ~/.claude/skills/app-external-agents/scripts/ext-run run --cli qwen --run-dir <run> --effort <value>
@@ -565,22 +525,27 @@ show each on its own.
 
 Outside directories. They must be absolute directories: a single file
 cannot be granted, so name the directory that holds it, or copy the file
-into a bundle. OpenCode is granted them for reading at the read level
-only; an edit-level OpenCode run given one is refused before it starts.
+into a bundle. OpenCode is granted them for reading.
 For OpenCode the runner also refuses the root and every directory
 directly under it (`/tmp`, `/etc`, `/home`), `/var/tmp`, the home
-directory or an ancestor of it, a canonical name that holds `*` or `?`
-(pattern characters in OpenCode's rules), and any directory that
+directory or an ancestor of it, a canonical name that holds `*`, `?`,
+`{`, `}` or a backslash (OpenCode's rules or its configuration would
+read them as something else), and any directory that
 is, lies inside or contains a protected directory. Protected are the
-settings and credential directories of the three CLIs (`~/.codex`,
-`~/.gemini`, `~/.config/opencode`, `~/.local/share/opencode`,
-`~/.opencode`), the Claude config directories (`~/.claude` and its
+settings, state and credential directories of the three CLIs
+(`~/.codex`, `~/.gemini`, `~/.config/opencode`,
+`~/.local/share/opencode`, `~/.local/state/opencode`, `~/.opencode`),
+the Claude config directories (`~/.claude` and its
 numbered copies such as `~/.claude2`), and the owner's key stores
 (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.secrets`, `~/.config/gh`). Where
-`CODEX_HOME`, `XDG_CONFIG_HOME` or `XDG_DATA_HOME` moves one of them, the
+`CODEX_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` or `XDG_STATE_HOME`
+moves one of them, the
 moved location is protected as well as the default one, and so are
-`GH_CONFIG_DIR`, `CLAUDE_CONFIG_DIR` and `GNUPGHOME` (which moves
-`~/.gnupg`) when they are set. For agy the runner names in its prompt
+`GH_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`, `GNUPGHOME` (which moves
+`~/.gnupg`) and `OPENCODE_CONFIG_DIR` when they are set, and the
+directory that holds the file `OPENCODE_CONFIG` or `OPENCODE_DB` names:
+with `OPENCODE_CONFIG=~/x.json` that is the whole home directory. For
+agy the runner names in its prompt
 copy, by their real paths, those of the directories that its
 file-reading tool cannot open, to be read with shell commands. Codex
 reads anywhere and ignores them. Never
@@ -593,17 +558,34 @@ The project boundary. An OpenCode run is also refused when its project
 boundary (the top of the git work tree that holds the working directory,
 or the directory itself outside a work tree) is the home directory or an
 ancestor of it, or is, contains or lies inside a protected directory,
-because the credential directories would then be part of the project.
+because the credential directories would then be part of the project. So
+is one started below the top of a Mercurial checkout that has no git work
+tree, because OpenCode would take the whole checkout as the project
+(read).
 The refusal names the remedy: a bundle. Both checks, of the outside
 directories and of the boundary, compare their own paths, not the links
 inside them, so a project or an outside directory that holds a link into
 a protected directory is not refused; step 3 says how the session finds
-one. Codex and agy are not refused;
-they already read anywhere, on the owner's own subscriptions.
+one. The runner makes both again before a resume and in a continue.
+Codex and agy are refused neither; they already read anywhere, on the
+owner's own subscriptions.
 
-Start OpenCode runs a few seconds apart. Two started within a second once
-failed with `database is locked`; whether the gap prevents it is not
-established.
+OpenCode's session check. OpenCode makes an empty session, without a
+word, for a session id it does not know (read), and an attempt in one
+could answer without the task. Before a resume or a continue goes on in
+a session, and again before its answer is published, the runner exports it
+(`opencode session export`, no model call) and compares its id, working
+directory, first prompt and answering agents with the run's. A session
+that does not hold this run ends it `no_handle`, an export that failed
+`prerequisite_failed`. This narrows the window in which a session
+deleted and made again could answer, and does not close it.
+
+Start OpenCode runs a few seconds apart. On 1.19.0 (2026-11-13) one
+started a second after another failed with `database is locked`; whether
+the gap prevents it is not established. A run now starts OpenCode for its
+checks too, on the same database (read), and a check that fails on it
+ends the run `prerequisite_failed`. On 2.6.7 four such checks at a time
+ended normally (seen); two attempts at a time were not tried.
 
 agy's prompt copy. For agy the runner writes `<run>/agy-prompt.md` once:
 `prompt.md` followed by the shell commands agy's settings allow, the
@@ -622,8 +604,10 @@ such a command starts with the interrupt ignored. The runner passes the
 signal to the CLI's process group, then to every process still alive in
 the session that group leads, which reaches a worker that moved to a
 process group of its own (Codex's `node_repl` and `codex-code-mode` did
-in the acceptance run of 2026-11-16), and records the outcome; the same
-stop, without the signal, follows every command it starts. A worker that
+in the acceptance run of 2026-11-16), then to OpenCode's private server
+(below), and records the outcome; the same
+stop, without the signal, follows every command it starts. A worker of
+Codex or agy that
 starts a session of its own escapes both. agy was seen to start such a
 process: in the process listings of the acceptance runs of 2026-11-21,
 2026-11-22 and 2026-11-23 on its default model, a process named `agy`,
@@ -632,7 +616,23 @@ to 12.6 s after the start in the first run, 0.5 s after it in the
 second, there with a child of its own, also `agy`, and 0.9 s after it
 in the third); none was seen in the run on `gemini-3.8-flash-low`.
 Neither stop reaches such a process, and `ps -s <id>` below does not
-list it. A signal that
+list it.
+
+OpenCode's private server, `opencode serve --stdio`, is a child of the
+CLI in a session of its own (seen). The runner notes it in
+`<p>.lock/server` and stops it too: after a signal with TERM, otherwise
+only once it has had ten seconds to leave, and in the end with KILL. On
+2.6.7 it was gone a second after the CLI's process group got TERM, and a
+second after it got KILL (one run each, seen). The runner does not look
+for what can still escape: a shell command of the model, which runs
+under a helper process that ends it with the server, when that helper
+could not start and the server had to be killed (read); a background
+child of a shell command that had ended successfully, which OpenCode
+leaves alone (read); and a server that starts too shortly before its
+command's end to be noted. At the read level the list of shell commands
+is short and read-only.
+
+After a signal. One that
 arrives before or while the CLI runs ends the run as `cancelled`, unless
 a failure that keeps its own outcome (below) ends it first. One
 sent to the runner's process, as above, that arrives after the CLI has
@@ -640,7 +640,12 @@ exited leaves that attempt's verdict standing: a run whose CLI answered
 ends under that answer, `answered`, or `answered_after_resume` when the
 answer came from the resume or a continue of it, and keeps it, and a run
 whose attempt failed ends under that failure; a resume that would have
-followed is not started, and the run then ends `cancelled`. The answer
+followed is not started, also when the signal comes during the checks
+before it, and the run then ends `cancelled`. The answer of an OpenCode
+attempt that was given a session (a resume or a continue) is the
+exception: a signal that comes before the session has been exported for
+the check of that answer ends the run `cancelled`, and the answer stays
+in the trace. The answer
 is kept only when the signal reaches the runner's own process. A signal
 sent to its whole process group (a terminal's interrupt or hang-up, a
 tool that stops a process tree) also stops any program the runner runs
@@ -668,19 +673,26 @@ the claim. Four kinds of failure keep their own outcome after a
 signal. A write that the
 runner's own shell makes through its redirection, with no program (an
 attempt's `.stdout`, `.stderr`, `.time` or `.exit`, the output files of
-the sandbox probe and the version command, OpenCode's config, agy's
+the sandbox probe, of the version command and of OpenCode's two checks,
+OpenCode's config, the note of its private server, also when
+`<p>.lock` was removed under a running command, agy's
 prompt copy, the before snapshot's files, the earlier text), ends the
 run `runner_failure`: an attempt's `.exit` that cannot be written after
 a TERM ends it so. A check that refuses what it was given, made in the
 runner's own shell or from the answer of a program that was not
-stopped, keeps its outcome: a run directory with no `prompt.md`, or an
+stopped, keeps its outcome: a run directory that is protected or holds
+no `prompt.md`, or an
 agy or OpenCode `prompt.md` of 131072 bytes or more, is a `usage_error`
-also after a signal. A failure that a command's exit status decided
+also after a signal, and so rules or a session that OpenCode reported
+and that are not the run's stay `prerequisite_failed` and `no_handle`. A
+failure that a command's exit status decided
 (rule 8's CLI failure, a failed Codex sandbox probe, a failed
-`opencode --version`) keeps its outcome when the signal stops only the
+`opencode --version`, `opencode debug agents` or
+`opencode session export`) keeps its outcome when the signal stops only the
 read of its reason, its message saying that the reason could not be
 read (see "Outcomes"). And a stop that cannot confirm the CLI's
-processes gone, because a process outlived the kill or the signal
+processes gone, because a process, OpenCode's private server included,
+outlived the kill or the signal
 stopped its last look at the process table
 (`could not stop ...: ps could not list the processes`), ends the run
 `runner_failure`. A kill signal (KILL) or
@@ -691,9 +703,12 @@ possibly still writing, and the claim stays, so a later run or continue
 of the prefix is refused with `pid <n> is not running` and the command
 that removes the claim. So stop a run with TERM only, and after any
 other stop look before reporting: `<run>/<p>.lock/gid` holds the id of
-the session of the last command the runner started (the CLI, once an
-attempt has begun), `ps -s <id>` lists what is left of it, and the
+the session of the last command the runner started (the CLI, while an
+attempt runs), `ps -s <id>` lists what is left of it, and the
 report names what still runs; the owner decides whether to stop it.
+OpenCode's private server is not in that session:
+`<run>/<p>.lock/server` holds its process id and its start time (field
+22 of `/proc/<pid>/stat`; another start time is another process).
 
 ### 7. When a run ends
 
@@ -715,7 +730,7 @@ Files in the run directory, under the prefix `<p>`:
 
 - `<p>.status`: the status object, one JSON object; `<p>.status.tmp` is
   the temporary name it is written through.
-- `<p>.out`: the final answer, present when an attempt answered;
+- `<p>.out`: the final answer, present when it was published;
   `<p>.out.tmp` is the temporary name it is published through. It holds
   the answer with its trailing newlines replaced by one newline, so an
   answer that ends without a newline gains one and one that ends in
@@ -723,7 +738,9 @@ Files in the run directory, under the prefix `<p>`:
   bash drops with a warning on standard error. When it cannot be
   published, `answer` stays null, the temporary file is removed and the
   answer stays in the attempt's files: a `runner_failure`, or
-  `cancelled` once a stop signal has arrived (see "Stopping a run"). A
+  `cancelled` once a stop signal has arrived (see "Stopping a run"). So
+  does an answer that OpenCode's session check refused (`no_handle`) or
+  could not check (`prerequisite_failed`). A
   signal to the runner's process group can stop the `mv` that renames
   it, which leaves no `<p>.out` when it was stopped before the rename
   and a complete one when it was stopped after it, or the update of the
@@ -734,8 +751,11 @@ Files in the run directory, under the prefix `<p>`:
   trace), wall seconds and exit status. The phase is `first`, `resume`
   or `continue`, and `<n>` counts from 1 within a phase, so `qwen.first1`
   and `qwen.resume1`. No attempt file is overwritten.
-- `<p>.<phase><n>.earlier.txt`: for OpenCode, the text that attempt
-  wrote in steps before its final one; for agy, the response of that
+- `<p>.<phase><n>.earlier.txt`: for OpenCode, what that attempt wrote
+  outside its reply: the text before its last tool call, a message lost
+  to a broken stream, the earlier of two replies, and all of its text
+  when it ended on a tool call. Any other attempt that did not answer
+  leaves its last message in the trace alone. For agy, the response of that
   attempt's last result when the attempt did not answer, never published
   as the answer. agy's response is kept as written, and so are
   OpenCode's text parts, joined by a newline with empty ones left out;
@@ -746,7 +766,7 @@ Files in the run directory, under the prefix `<p>`:
   damaged; and for any attempt left unclassified because a process
   outlived the kill (its `verdict` is null).
 - `<p>.<phase><n>.config.json` (OpenCode): the config injected into that
-  attempt.
+  attempt; none when a check ended the run before the attempt started.
 - `codex.probe.err`: the standard error of the last Codex sandbox probe.
 - `agy-prompt.md`: agy's prompt copy.
 - `before.txt` and `before.diff`: the before snapshot, written by an
@@ -773,12 +793,12 @@ Files in the run directory, under the prefix `<p>`:
   and starts the CLI; a snapshot there would have held only the other
   edits to the dotfiles. Such a run in `~/.claude/skills/x`, which the
   ignore file lets in, keeps its snapshot of the home directory's work
-  tree. An OpenCode run is refused in both directories before any
-  snapshot, because its project boundary is the home directory (see
-  step 6).
+  tree.
   git's answer comes from `git check-ignore`; one that fails ends the
   run `prerequisite_failed`, as above.
 - `<p>.lock/`: the claim on the prefix, present while the runner runs.
+  For an OpenCode run it also holds `oc-config`, the empty configuration
+  folder, and `server`, the note of the private server.
 
 The claim. Each invocation claims its prefix in the run directory before
 it writes anything: it makes `<p>.lock` and then creates `<p>.lock/pid`
@@ -807,17 +827,20 @@ because an action was
 denied; `usage_limit`, the provider refused further work until a stated
 time; `cli_failure`, the CLI exited with an error not named here. Three
 concern the trace and the session: `trace_unreadable`, the CLI's output
-could not be parsed; `no_handle`, a resume or a continue was due and the
-attempt that created the session left no session handle;
+could not be parsed or lacks its end; `no_handle`, a resume or a
+continue was due and the
+attempt that created the session left no session handle, or, for
+OpenCode, the session it left does not hold this run;
 `handle_conflict`, that attempt's files held more than one handle, or a
 later attempt reported another handle than the one it was passed. Six
 are decided around the CLI: `prerequisite_failed`, something the runner
 needs is missing or failed (among them a helper program, bash 5, jq
 1.7, a `ps` that lists the processes, its settings file, its follow-up
-texts, agy's settings file, the Codex sandbox probe, git; the table
+texts, an absolute `HOME`, agy's settings file, the Codex sandbox probe,
+OpenCode's checks of its rules and its session, git; the table
 below names each);
-`unsupported_version`, the OpenCode version guard refused (a major
-version other than the tested one, or a version command that failed,
+`unsupported_version`, the OpenCode version guard refused (a version
+that is not on the list of accepted ones, or a version command that failed,
 did not answer or printed no version); `cancelled`,
 a signal stopped the runner before or
 while the CLI ran, or before a resume, or a step of the runner that
@@ -828,18 +851,22 @@ otherwise (see "Stopping a run");
 `runner_failure`, the runner could not read or write one of its own
 files, claim the prefix or start a command, with no signal behind the
 failure, or could not write a file that its own shell writes with no
-program (an attempt's files, OpenCode's config, agy's prompt copy, the
+program (an attempt's files, OpenCode's config, the note of its private
+server, agy's prompt copy, the
 before snapshot, the earlier text), signal or not; or it could not
 confirm that the CLI's processes had ended, or exited in a way nobody
 planned; `usage_error`,
-bad input (an argument, a refused outside directory or project boundary,
+bad input (an argument, an edit-level run of OpenCode, a protected run
+directory, a refused outside directory or project boundary,
 a claimed prefix, files of the prefix that already exist, a before
 snapshot already in the run directory of a run that takes one, a saved record
 that a continue cannot continue, a prompt changed before a start-again),
 or, for OpenCode, a git that ran and failed while the project boundary
-was checked, before the invocation owned a status file (its
+was checked (its
 `git rev-parse --local-env-vars` call, or the boundary query where a
-`.git` lies above the directory);
+`.git` lies above the directory); a `usage_error` is recorded in a
+status file only when the checks before an OpenCode resume refuse, and
+the resume is then unused;
 `missing_cli`, the CLI is not on PATH. The runner prints the same list
 with `outcomes`:
 
@@ -855,15 +882,15 @@ with `outcomes`:
 | `empty` | 11 | that the CLI ended without an answer, also after the resume, and any earlier text, as unpublished text of a failed attempt, which may be cut off, never as the answer |
 | `denied` | 12 | the denied actions from `denied`, and the last lines of the attempt's standard error verbatim, including where agy says an allow-rule goes; for a refused file read, the rule shape agy's message gives. The skill never adds the rule: the owner decides, and a bundle is the way that needs none. Any earlier text, as unpublished text of a failed attempt, which may be cut off, never as the answer |
 | `usage_limit` | 13 | the message, the reset time (`reset_at`) and the continue command. For Codex the limit is its `hit your usage limit` error and `reset_at` the time it states; for agy it is its quota error (`Individual quota reached` in the result's error, or `RESOURCE_EXHAUSTED (code 429)` on standard error) and `reset_at` the attempt's end plus the `Resets in` duration it states, as a local time. `continue` waits for the owner's word: the runner never waits for a reset, and the session continues only when the owner says so. Before continuing an edit-level run whose status says `fresh_start: true`, compare the working tree with the before snapshot. Any earlier text, as unpublished text of a failed attempt, which may be cut off, never as the answer |
-| `cli_failure` | 14 | the message, which carries the CLI's own error, and the last lines of the attempt's standard error verbatim. For agy's result whose status is not `SUCCESS` the message is `agy's result has status <status>: <agy's error>`, the status and the error each made one line of at most 300 characters (the status alone when the result holds no error text); agy can end so with exit status 0 and an empty standard error, and the message is then the only place outside the trace that holds its error. Any earlier text of the attempt (for agy the result's response, which can be a complete answer) is reported as the text of a failed attempt, never as an answer: unpublished, and possibly cut off. When that standard error cannot be read, the outcome still rests on the CLI's exit status, and the message says that the reason could not be read and names the file. After an OpenCode start-up failure nothing is started again by itself: a read-level run may be started again under a new prefix (the full model id in place of the alias, or a new run directory); before an edit-level run is started again, compare the working tree with the before snapshot. A missing or rejected key ends here too: point the user to "Prerequisite" |
-| `trace_unreadable` | 15 | the message and the attempt's standard output file, which holds the trace |
-| `no_handle` | 16 | that the run could not be resumed or continued, and the attempt files |
+| `cli_failure` | 14 | the message, which carries the CLI's own error, and the last lines of the attempt's standard error verbatim. For agy's result whose status is not `SUCCESS` the message is `agy's result has status <status>: <agy's error>`, the status and the error each made one line of at most 300 characters (the status alone when the result holds no error text); agy can end so with exit status 0 and an empty standard error, and the message is then the only place outside the trace that holds its error. Any earlier text of the attempt (for agy the result's response, which can be a complete answer) is reported as the text of a failed attempt, never as an answer: unpublished, and possibly cut off. When that standard error cannot be read, the outcome still rests on the CLI's exit status, and the message says that the reason could not be read and names the file. After an OpenCode start-up failure nothing is started again by itself: the run may be started again under a new prefix (the full model id in place of the alias, or a new run directory). An error of OpenCode's provider about its key or sign-in ends here too: point the user to "Prerequisite" |
+| `trace_unreadable` | 15 | the message, which says whether a line could not be parsed or the end is missing (agy's result, the finish of OpenCode's last message), and the attempt's standard output file, which holds the trace |
+| `no_handle` | 16 | that the run could not be resumed or continued, the message, and the attempt files. For OpenCode the message can say that the session does not hold this run, and what differs; an answer that a resume or a continue had given by then (the last entry of `attempts` has the verdict `answered`) is in its trace, reported as unpublished text from a session not shown to be this run's, never as the answer |
 | `handle_conflict` | 17 | the handles the message names, each made one line of at most 300 characters (the attempt's files hold them whole); nothing further is resumed. Any earlier text, as unpublished text of a failed attempt, which may be cut off, never as the answer |
-| `prerequisite_failed` | 18 | what the message names, one of these: bash older than 5; a missing helper program; a jq older than 1.7 (one that does not take `--raw-output0`); a `ps` that does not list the processes (its `ps -A -o pid=,pgid=,sid=,stat=` fails or does not show the runner's own process, checked once before anything starts, in a run and a continue alike, because every stop of a started command reads that table); the settings file `scripts/ext-run.conf` missing or unreadable (or the runner's own directory, where it is looked for, not found), and for OpenCode an `OC_TESTED_VERSION` in it that is not a version, or a `HOME` that is not an absolute path; a test setting of the runner (`EXT_RUN_GRACE`, `EXT_RUN_KILL_WAIT`, `EXT_RUN_PREFLIGHT_LIMIT`, `EXT_RUN_POLL`, `EXT_RUN_START_WAIT`) set in the environment to a value it refuses, or an `awk` that cannot convert one; the follow-up texts (`prompts/followup.md` missing, or one of its four sections missing or empty, found before any CLI starts, in a run and a continue alike); agy's settings file that cannot be read or is not one JSON object (an agy run, refused before it writes anything); the OpenCode agent files, when the config to inject cannot be built from them; git that did not answer or cannot be run, or whose `git rev-parse --local-env-vars` answered (status 0) with what is not a list of variable names or without `GIT_DIR`; git that failed in the before snapshot where a `.git` lies above the working directory, and, for Codex and agy, which ask git only there, a `git rev-parse --local-env-vars` call that failed, whether or not a `.git` lies above the working directory (git's reason is in the message, and the CLI was not started; for OpenCode, which asks git first for the project boundary, such a call that failed is a `usage_error`); or the Codex sandbox probe (then "Prerequisite", quoting `<run>/codex.probe.err`) |
-| `unsupported_version` | 19 | the OpenCode version found and the accepted ones the message lists; when `opencode --version` failed, did not answer within the preflight limit or printed what is not a version, the message says so instead, and when it failed and its standard error could not be read, the message says that too and names the file |
-| `cancelled` | 20 | that the run was stopped, and what the attempt files hold: an attempt's trace (agy, OpenCode) or standard output (Codex) may still hold a complete answer that was not published (`answer` null), reported as unpublished text unless `<p>.out` holds it. When the message names a failure after the signal, that step of the runner failed once the signal had arrived, which is why the run ends `cancelled` and not under the failure's own outcome |
-| `runner_failure` | 21 | the message and standard error. When the summary line names a status file, that file records the failure; when it ends `status: none`, see below. When the answer could not be published (`cannot write the answer file`), `answer` is null and the answer is still in the attempt's trace or standard output, reported as unpublished text |
-| `usage_error` | 64 | the fault the message names. A refused outside directory or project boundary needs a bundle; a git that ran and failed while OpenCode's project boundary was checked (its `git rev-parse --local-env-vars` call, or the boundary query where a `.git` lies above the directory) is reported with git's own reason, which the message quotes, rather than with a bundle as the remedy, and the repair, of git or of that repository, is the owner's; a before snapshot already in the run directory needs a new run directory; a claimed prefix comes with the runner's verdict on the claim's owner and, when that owner is not running or unknown, the command that removes the claim, which the owner decides on |
+| `prerequisite_failed` | 18 | what the message names, one of these: bash older than 5; a missing helper program; a jq older than 1.7 (one that does not take `--raw-output0`); a `ps` that does not list the processes (its `ps -A -o pid=,ppid=,pgid=,sid=,stat=` fails or does not show the runner's own process, checked once before anything starts, in a run and a continue alike, because every stop of a started command and the look for OpenCode's private server read that table); the settings file `scripts/ext-run.conf` missing or unreadable (or the runner's own directory, where it is looked for, not found), and for OpenCode an `OC_ACCEPTED_VERSIONS` in it that is empty or holds what is not a version; a `HOME` that is not an absolute path; a test setting of the runner (`EXT_RUN_GRACE`, `EXT_RUN_KILL_WAIT`, `EXT_RUN_PREFLIGHT_LIMIT`, `EXT_RUN_POLL`, `EXT_RUN_START_WAIT`) set in the environment to a value it refuses, or an `awk` that cannot convert one; the follow-up texts (`prompts/followup.md` missing, or one of its four sections missing or empty, found before any CLI starts, in a run and a continue alike); agy's settings file that cannot be read or is not one JSON object (an agy run, refused before it writes anything); the OpenCode agent file, when the config to inject cannot be built from it; OpenCode's rules check or session check, when `opencode debug agents` or `opencode session export` failed, did not end within the preflight limit or printed what is not JSON, or its answer could not be compared, and for the rules also when the agent is not resolved as injected (the message names the first difference; look for a managed configuration of OpenCode). After a resume or a continue that had answered by then, the text is in its trace, as for `no_handle`; git that did not answer or cannot be run, or whose `git rev-parse --local-env-vars` answered (status 0) with what is not a list of variable names or without `GIT_DIR`; git that failed in the before snapshot where a `.git` lies above the working directory, and, for Codex and agy, which ask git only there, a `git rev-parse --local-env-vars` call that failed, whether or not a `.git` lies above the working directory (git's reason is in the message, and the CLI was not started; for OpenCode, which asks git first for the project boundary, such a call that failed is a `usage_error`); or the Codex sandbox probe (then "Prerequisite", quoting `<run>/codex.probe.err`) |
+| `unsupported_version` | 19 | the OpenCode version found and the accepted ones the message lists, and that a new version has to be accepted first (see "Accepted versions" under "Prerequisite"); when `opencode --version` failed, did not answer within the preflight limit or printed what is not a version, the message says so instead, and when it failed and its standard error could not be read, the message says that too and names the file |
+| `cancelled` | 20 | that the run was stopped, and what the attempt files hold: an attempt's trace (agy, OpenCode) or standard output (Codex) may still hold a complete answer that was not published (`answer` null; for OpenCode also when the signal came before its session check was done), reported as unpublished text unless `<p>.out` holds it. When the message names a failure after the signal, that step of the runner failed once the signal had arrived, which is why the run ends `cancelled` and not under the failure's own outcome |
+| `runner_failure` | 21 | the message and standard error. When the summary line names a status file, that file records the failure; when it ends `status: none`, see below. When an attempt answered and the answer could not be published (`cannot write the answer file`, for example), `answer` is null and the answer is still in the attempt's trace or standard output, reported as unpublished text |
+| `usage_error` | 64 | the fault the message names. For an edit-level run of OpenCode, offer Codex or agy (see "Levels"); a protected run directory needs one elsewhere; a refused outside directory or project boundary, a Mercurial checkout included, needs a bundle; a git that ran and failed while OpenCode's project boundary was checked (its `git rev-parse --local-env-vars` call, or the boundary query where a `.git` lies above the directory) is reported with git's own reason, which the message quotes, rather than with a bundle as the remedy, and the repair, of git or of that repository, is the owner's; a before snapshot already in the run directory needs a new run directory; a claimed prefix comes with the runner's verdict on the claim's owner and, when that owner is not running or unknown, the command that removes the claim, which the owner decides on |
 | `missing_cli` | 127 | which CLI is not on PATH |
 
 A summary line that ends `status: none`. A `runner_failure` that no
@@ -899,12 +926,15 @@ fault the message names lies:
 
 - Outside the run's files: the command line (a run directory or `--cli`
   that names no status file, or a `--cli` other than the one the status
-  file was written for), a claimed prefix, a missing CLI, a prerequisite
+  file was written for), a run directory that a variable such as
+  `OPENCODE_CONFIG_DIR` now makes a protected one, a claimed
+  prefix, a missing CLI, a prerequisite
   (any the `prerequisite_failed` row names, apart from agy's settings
   file and the before snapshot, which a continue neither reads nor
   takes), for OpenCode a `git rev-parse --local-env-vars` call that
   failed (a `usage_error`), an OpenCode
-  version the guard refused, a process group or session that outlived
+  version the guard refused, a process group, a session or a private
+  server of OpenCode's that outlived
   the kill, or a signal (a `cancelled` whose message names, after the
   signal, a check of the record or the prompt that failed with it is
   this case too). A record that could be continued before still can be: once
@@ -924,15 +954,20 @@ fault the message names lies:
   read as one JSON object, is incomplete, contradicts itself or does not
   match the CLI's kind or prefix; an outcome other than `usage_limit` (a
   run that ended otherwise, or one that still says `running` because a
-  kill signal or a power loss stopped it); files of the attempt that
+  kill signal or a power loss stopped it); for OpenCode, a recorded edit
+  level, or an effort that is not one word without `#` or `/`; files of
+  the attempt that
   created the session that hold no session handle or more than one
-  (`no_handle`, `handle_conflict`). The runner never changes a saved
-  record, so such a run cannot be continued at all.
+  (`no_handle`, `handle_conflict`); an OpenCode session that does not
+  hold this run (`no_handle`). The runner never changes a saved
+  record, so such a run cannot be continued at all, except that a
+  session OpenCode did not find can be there again later.
 
 The continue. It repeats the phase that the usage limit cut off. A cut
 off first attempt is continued in the same session at its original
 level, with the continue text and the full first-attempt limit, and may
-be followed by the one resume. A cut off resume is continued at the read
+be followed by the one resume; OpenCode's session is checked first (see
+step 6). A cut off resume is continued at the read
 level with the same write-now text and the resume limit, and no further
 resume. When the limit refused the first attempt before its first model
 turn (`fresh_start` is true), there is no session to continue, so the
@@ -973,30 +1008,34 @@ otherwise left out.
 |---|---|---|---|
 | model | `reported.model`; else `requested.model` followed by "(requested, not reported)" | `reported.model`, which agy reports only when `--model` was passed; else `requested.model` followed by "(requested, not reported)"; without `--model`, `configured_model` followed by "(configured default, not reported)" | `oc_model` followed by "(requested, not reported)" |
 | effort | `reported.effort`; else `requested.effort` followed by "(requested, not reported)" | none: the model id carries it | `requested.effort` as ", variant <value>" after the version, only when it was named |
-| tokens | `tokens.reported`, one value per attempt as Codex printed it, never added up, because whether Codex counts across a resume is not established | `tokens`: `total`, `input`, `output`, `thinking` and `turns`, from the last result event (agy reports a conversation's running total) | `tokens`: `total` (the sum of the next five), `input`, `output`, `reasoning`, `cached`, `cache_written`, `cost` and `steps`, summed over the attempts; the two aliases always report cost 0, written `$0 (plan)` |
+| tokens | `tokens.reported`, one value per attempt as Codex printed it, never added up, because whether Codex counts across a resume is not established | `tokens`: `total`, `input`, `output`, `thinking` and `turns`, from the last result event (agy reports a conversation's running total) | `tokens`: `total` (the sum of the next five), `input`, `output`, `reasoning`, `cached`, `cache_written`, `cost` and `steps`, summed over the attempts; a cost of 0, which every finished step of both aliases reported on 2.6.7 (seen), is written `$0 (plan)` |
 | wall | `attempts[].wall`, one value per attempt with its phase when there is more than one | the same | the same |
 | handle | `handle` | the same | the same |
-| version | `versions.preflight`, the version Codex printed above the header of the first attempt; a later attempt's is in `versions.later`, named only when it differs. It is recorded, not checked: Codex has no tested version | none | `versions.preflight`, followed by "untested" when `version_untested` is true |
+| version | `versions.preflight`, the version Codex printed above the header of the first attempt; a later attempt's is in `versions.later`, named only when it differs. It is recorded, not checked | none | `versions.preflight`, always an accepted one when an attempt ran; a later attempt's is in `versions.later`, named only when it differs |
 | outside directories (after the first line) | `allow_dirs` is `[]`: Codex is given none and reads anywhere | `allow_dirs`: exactly the directories its prompt copy names to be read with shell commands, by their real paths; one inside the working directory or under a file-reading directory is not named and not listed | `allow_dirs`: the directories it was granted, by their canonical paths |
-| snapshot notes (after the first line) | `notes`: the before snapshot's notes, `not a git repository: no before snapshot`, `the working directory is in a git repository but not in a work tree: no before snapshot`, `the working directory is ignored by its git work tree: no before snapshot` or `no commit yet: before.diff is empty`, also joined after the message; a continue keeps them and repeats them after its own message; empty when there are none | the same | the same |
+| snapshot notes (after the first line) | `notes`: the before snapshot's notes, `not a git repository: no before snapshot`, `the working directory is in a git repository but not in a work tree: no before snapshot`, `the working directory is ignored by its git work tree: no before snapshot` or `no commit yet: before.diff is empty`, also joined after the message; a continue keeps them and repeats them after its own message; empty when there are none | the same | none: an OpenCode run takes no snapshot |
 
 After the first line, as they apply:
 
 - the outcome and its message (`outcome`, `message`), as the
   "Outcomes" table says;
 - when a resume ran, its reason (`resume_reason`) and both wall times;
-- an OpenCode version other than the tested one: the versions in
-  `versions` (`preflight` and `later`) and that it is untested;
 - earlier text, per attempt (`attempts[].earlier_text`, a file in the
   run directory, and `earlier_text_bytes`): say that it exists and where.
   Read it before relaying the answer, because a model may have written
-  findings in a step before its final one. agy's earlier text is the
+  findings in a message before its last one. An OpenCode attempt that
+  did not answer leaves its last message in the trace alone, so look
+  there too. agy's earlier text is the
   response of an attempt that did not answer, and it can be a complete
   answer, as in the run of 2026-11-21: name it as unpublished text of a
   failed attempt, which may be cut off, never as the answer;
 - denied calls, verbatim from `denied` (the attempt, the tool, its input
-  and the error), and that the edit level or an outside directory is
-  needed if the task required them;
+  and the error), and what the task lost by them. For OpenCode these are
+  the calls its rules refused; a command that the system refused
+  (`cat: x: Permission denied`) is not among them. A read or a search
+  refused outside the project works in a new run that is given that
+  directory (`--allow-dir`), or from a bundle; no run opens a shell
+  command outside the list, or a `.env` file for the file-reading tool;
 - skipped trace lines (`attempts[].skipped_lines` above 0): lines of the
   trace that did not begin with `{`, such as a warning, which the runner
   skipped;
@@ -1040,9 +1079,11 @@ later (its clock is `EPOCHREALTIME`), `jq` 1.7 or later (it reads lists
 ended by NUL bytes with jq's `--raw-output0`, which jq 1.6, still shipped
 by Ubuntu 22.04 and Debian 12, lacks), and `timeout` (with `-k`),
 `setsid`, `realpath`, `ps`, `sha256sum` and `awk` on PATH, with a `ps`
-that lists the processes with their group and session (procps's does);
+that lists the processes with their parent, group and session (procps's
+does), and a `HOME` that is an absolute path;
 when bash is older, jq does not take `--raw-output0`,
-`ps -A -o pid=,pgid=,sid=,stat=` does not show the runner's own process,
+`ps -A -o pid=,ppid=,pgid=,sid=,stat=` does not show the runner's own
+process, `HOME` is not absolute
 or a program is missing, it ends `prerequisite_failed` before anything
 starts and names what is missing. `timeout` and `realpath` may be GNU's or the Rust coreutils
 (uutils). git is asked for OpenCode's project boundary and the before
@@ -1057,13 +1098,17 @@ before snapshot, and `usage_error` for OpenCode, which asks git first
 for the project boundary, before the run or the continue owns its status
 file. The
 runner was built and tested on Linux. macOS ships bash 3.2 and no
-`setsid`, so it needs bash 5, coreutils and util-linux installed. On
+`setsid`, so it needs bash 5, coreutils and util-linux installed; it has
+no `/proc` either, by which the runner notes OpenCode's private server,
+so there that server would be neither noted nor stopped, with no message.
+On
 Windows the runner would run in Git Bash, where the `timeout` on PATH
 must be Git Bash's copy, not `C:\Windows\System32\timeout.exe`, which is
 a different program. Neither macOS nor Git Bash on Windows was checked.
-The two OpenCode agent files list POSIX commands (`ls`, `cat`, `grep`,
-...), so on Windows OpenCode's bash tool has to run Git Bash; set
-`OPENCODE_GIT_BASH_PATH` when OpenCode does not find it.
+The OpenCode agent file lists POSIX commands (`ls`, `cat`, `grep`,
+...), while OpenCode on Windows runs the shell that `SHELL` names and
+without one takes PowerShell before Git Bash (read), so `SHELL` has to
+name Git Bash's `bash.exe` there.
 
 ## Prerequisite
 
@@ -1091,13 +1136,28 @@ that file. What the sandbox needs:
   installed into `/etc/apparmor.d` and loaded, as the Codex sandbox
   documentation describes.
 
-OpenCode needs no sandbox; the runner checks its version instead and
-refuses a major version other than the tested one, and a version
-command that fails, does not answer within the preflight limit or
-prints what is not a version (`unsupported_version`). The two aliases,
-`deepseek` and `qwen`, need one subscription, entered once with
-`opencode auth login`: the Alibaba
-Model Studio Token Plan (provider "Alibaba Token Plan", key
-`ALIBABA_TOKEN_PLAN_API_KEY`). A run without its key ends
-`cli_failure` with OpenCode's own error; report it and point the user to
+For OpenCode there is no sandbox to probe. Before each attempt the
+runner checks its version, the rules it resolves (see "Levels") and,
+where the attempt goes on in a session, that session (step 6).
+
+Accepted versions. The runner runs only the OpenCode versions listed as
+`OC_ACCEPTED_VERSIONS` in `scripts/ext-run.conf`. Every other one, a
+later release of the same major version included, ends
+`unsupported_version`, and so does a version command that fails, does
+not answer within the preflight limit or prints what is not a version:
+an update can put a tool under a permission the agent already has, and
+the rules then look the same (read). A version joins the list on the
+owner's word, after the acceptance checks of
+`2026-12-31-external-agents-opencode-2-design.md` have passed on it.
+An automatic update of OpenCode can therefore end every run on it from
+one day to the next: report the version found, and leave the list and
+OpenCode's settings to the owner.
+
+The two aliases, `deepseek` and `qwen`, need one subscription, the
+Alibaba Model Studio Token Plan. Its key was entered on 2026-10-02,
+before OpenCode 2, with `opencode auth login` (provider "Alibaba Token
+Plan", key `ALIBABA_TOKEN_PLAN_API_KEY`); on 2.6.7 both aliases answered
+(seen), and a sign-in was not tried. An error of OpenCode's about a
+missing or rejected key ends the run `cli_failure`, in words that were
+not seen on 2.6.7; report it and point the user to
 this section. Never enter, read or print a key.
