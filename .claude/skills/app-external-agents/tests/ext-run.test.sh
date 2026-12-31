@@ -623,48 +623,48 @@ agy_result() { # cid status response [denied-json [total input output thinking]]
 }
 
 # One OpenCode trace line each, in the shapes of the saved traces.
-oc_start() { # sid
-    jq -cn --arg s "$1" '{type: "step_start", sessionID: $s, part: {}}'
+oc_start() { # sid mid: the first event of the message mid
+    jq -cn --arg s "$1" --arg m "$2" '{type: "step_start", sessionID: $s, part: {messageID: $m}}'
 }
 
-oc_tool() { # tool input-key sid value [completed|error] [error text]: a tool_use event; error is null when no text is given
-    jq -cn --arg tool "$1" --arg k "$2" --arg s "$3" --arg v "$4" --arg st "${5:-completed}" \
-        --arg e "${6-}" --argjson has "$#" '{type: "tool_use", sessionID: $s, part: {tool: $tool,
-        state: {status: $st, input: {($k): $v}, error: (if $has >= 6 then $e else null end)}}}'
+oc_tool() { # tool input-key sid mid value [completed|error] [error text]: a tool_use event; error is null when no text is given
+    jq -cn --arg tool "$1" --arg k "$2" --arg s "$3" --arg m "$4" --arg v "$5" --arg st "${6:-completed}" \
+        --arg e "${7-}" --argjson has "$#" '{type: "tool_use", sessionID: $s, part: {messageID: $m, tool: $tool,
+        state: {status: $st, input: {($k): $v}, error: (if $has >= 7 then $e else null end)}}}'
 }
 
-oc_bash() { oc_tool bash command "$@"; } # sid command [completed|error] [error text]
-oc_read() { oc_tool read filePath "$@"; } # sid path [completed|error] [error text]
+oc_shell() { oc_tool shell command "$@"; } # sid mid command [completed|error] [error text]
+oc_read() { oc_tool read filePath "$@"; }  # sid mid path [completed|error] [error text]
 
-oc_text() { # sid text
-    jq -cn --arg s "$1" --arg t "$2" '{type: "text", sessionID: $s, part: {text: $t}}'
+oc_text() { # sid mid text
+    jq -cn --arg s "$1" --arg m "$2" --arg t "$3" '{type: "text", sessionID: $s, part: {messageID: $m, text: $t}}'
 }
 
-oc_finish() { # sid reason [total input output reasoning cached cost]
-    jq -cn --arg s "$1" --arg r "$2" --argjson t "${3:-10}" --argjson i "${4:-4}" --argjson o "${5:-3}" \
-        --argjson rs "${6:-2}" --argjson cr "${7:-1}" --argjson c "${8:-0.5}" '{type: "step_finish",
-        sessionID: $s, part: {reason: $r,
-            tokens: {total: $t, input: $i, output: $o, reasoning: $rs, cache: {read: $cr, write: 0}}, cost: $c}}'
+oc_finish() { # sid mid reason [input output reasoning cache_read cache_write cost]: the total is the sum of the five token counts
+    jq -cn --arg s "$1" --arg m "$2" --arg r "$3" --argjson i "${4:-4}" --argjson o "${5:-3}" \
+        --argjson rs "${6:-2}" --argjson cr "${7:-1}" --argjson cw "${8:-0}" --argjson c "${9:-0.5}" '{type: "step_finish",
+        sessionID: $s, part: {messageID: $m, reason: $r, tokens: {total: ($i + $o + $rs + $cr + $cw),
+            input: $i, output: $o, reasoning: $rs, cache: {read: $cr, write: $cw}}, cost: $c}}'
 }
 
-oc_error() { # sid name message
-    jq -cn --arg s "$1" --arg n "$2" --arg m "$3" '{type: "error", sessionID: $s, error: {name: $n, data: {message: $m}}}'
+oc_error() { # sid type message
+    jq -cn --arg s "$1" --arg t "$2" --arg m "$3" '{type: "error", sessionID: $s, error: {name: $t, data: {message: $m}}}'
 }
 
 # Whole traces, used by name in later cases.
 t_oc_only() { # sid [text]: one step that writes the text (ONLY by default) and stops
-    oc_start "$1"
-    oc_text "$1" "${2-ONLY}"
-    oc_finish "$1" stop
+    oc_start "$1" m1
+    oc_text "$1" m1 "${2-ONLY}"
+    oc_finish "$1" m1 stop
 }
 
 t_oc_empty_final() { # sid: a note in a tool-calling step, then a final step without text
-    oc_start "$1"
-    oc_bash "$1" ls
-    oc_text "$1" NOTE
-    oc_finish "$1" tool-calls
-    oc_start "$1"
-    oc_finish "$1" stop
+    oc_start "$1" m1
+    oc_shell "$1" m1 ls
+    oc_text "$1" m1 NOTE
+    oc_finish "$1" m1 tool-calls
+    oc_start "$1" m2
+    oc_finish "$1" m2 stop
 }
 
 t_agy_answer() { # cid [text]: a command, then a result that answers with the text (ANSWER by default)
@@ -1924,13 +1924,13 @@ assert_eq "${x//[[:space:]]/}" 200000 "big-prompt-codex: the whole prompt on sta
 
 new_case oc-boundary
 play qwen 1 --stdout "$(
-    oc_start S
-    oc_bash S ls
-    oc_text S NOTE
-    oc_finish S tool-calls
-    oc_start S
-    oc_text S ANSWER
-    oc_finish S stop
+    oc_start S m1
+    oc_shell S m1 ls
+    oc_text S m1 NOTE
+    oc_finish S m1 tool-calls
+    oc_start S m2
+    oc_text S m2 ANSWER
+    oc_finish S m2 stop
 )"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$(st .outcome)" answered "oc-boundary: outcome"
@@ -1959,15 +1959,15 @@ assert_eq "$(st '.attempts[0].earlier_text')" null "oc-only-text: earlier_text"
 # into the answer, the earlier steps' into the earlier text.
 new_case oc-two-parts
 play qwen 1 --stdout "$(
-    oc_start S
-    oc_text S N1
-    oc_bash S ls
-    oc_text S N2
-    oc_finish S tool-calls
-    oc_start S
-    oc_text S A
-    oc_text S B
-    oc_finish S stop
+    oc_start S m1
+    oc_text S m1 N1
+    oc_shell S m1 ls
+    oc_text S m1 N2
+    oc_finish S m1 tool-calls
+    oc_start S m2
+    oc_text S m2 A
+    oc_text S m2 B
+    oc_finish S m2 stop
 )"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 0 "oc-two-parts: rc"
@@ -1977,20 +1977,20 @@ assert_eq "$(cat "$RUN/qwen.first1.earlier.txt" 2>/dev/null)" "$(printf 'N1\nN2'
 assert_eq "$(st '.attempts[0].earlier_text_bytes')" 5 "oc-two-parts: earlier_text_bytes"
 
 new_case oc-length
-play qwen 1 --stdout "$(oc_start S; oc_text S CUT; oc_finish S length)"
+play qwen 1 --stdout "$(oc_start S m1; oc_text S m1 CUT; oc_finish S m1 length)"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$(st .outcome)" cli_failure "oc-length: outcome"
 assert_eq "$(st '.attempts[0].rule')" 10 "oc-length: rule"
 assert_nofile "$RUN/qwen.out" "oc-length: no answer file"
 
 new_case oc-no-finish
-play qwen 1 --stdout "$(oc_start S; oc_text S X)"
+play qwen 1 --stdout "$(oc_start S m1; oc_text S m1 X)"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$(st .outcome)" trace_unreadable "oc-no-finish: outcome"
 assert_eq "$(st '.attempts[0].rule')" 9 "oc-no-finish: rule"
 
 new_case oc-unfinished-step
-play qwen 1 --stdout "$(t_oc_only S; oc_start S; oc_text S MORE)"
+play qwen 1 --stdout "$(t_oc_only S; oc_start S m2; oc_text S m2 MORE)"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$(st .outcome)" trace_unreadable "oc-unfinished-step: outcome"
 assert_eq "$(st '.attempts[0].rule')" 9 "oc-unfinished-step: rule"
@@ -2000,7 +2000,7 @@ for x in 0 1; do
     name=oc-error-event
     if [ "$x" = 1 ]; then name=oc-error-nonzero; fi
     new_case "$name"
-    play qwen 1 --exit "$x" --stdout "$(oc_start S; oc_text S X; oc_error S APIError boom)"
+    play qwen 1 --exit "$x" --stdout "$(oc_start S m1; oc_text S m1 X; oc_error S APIError boom)"
     ext run --cli qwen --run-dir "$RUN"
     assert_eq "$(st .outcome)" cli_failure "$name: outcome"
     assert_eq "$(st '.attempts[0].rule')" 6 "$name: rule"
@@ -2008,7 +2008,7 @@ for x in 0 1; do
 done
 
 new_case oc-warning-line
-play qwen 1 --stdout "$(oc_start S; printf 'warning: not json\n'; oc_text S A; oc_finish S stop)"
+play qwen 1 --stdout "$(oc_start S m1; printf 'warning: not json\n'; oc_text S m1 A; oc_finish S m1 stop)"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$(st .outcome)" answered "oc-warning-line: outcome"
 assert_eq "$(st '.attempts[0].skipped_lines')" 1 "oc-warning-line: skipped_lines"
@@ -2027,7 +2027,7 @@ assert_eq "$(st .outcome)" cli_failure "oc-damaged-nonzero: outcome"
 assert_eq "$(st '.attempts[0].rule')" 8 "oc-damaged-nonzero: rule"
 
 new_case oc-damaged-error
-play qwen 1 --stdout "$(oc_start S; oc_error S APIError boom; printf '{"type":"te\n')"
+play qwen 1 --stdout "$(oc_start S m1; oc_error S APIError boom; printf '{"type":"te\n')"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$(st .outcome)" trace_unreadable "oc-damaged-error: outcome"
 assert_eq "$(st '.attempts[0].rule')" 9 "oc-damaged-error: rule 9, not rule 6"
@@ -2049,15 +2049,15 @@ assert_eq "$(ncalls qwen)" 1 "oc-startup-failure: one call"
 assert_contains "$(st .message)" 'database is locked' "oc-startup-failure: message"
 
 oc_denied_trace() { # the trace of oc-denied: denied by rule, asked and refused, failed otherwise, denied by rule
-    oc_start S
-    oc_read S /x error "$RULE_TEXT"
-    oc_read S /y error 'x ASK-REFUSED y'
-    oc_read S /z error 'ENOENT: no such file'
-    oc_bash S 'cat /w' error "$RULE_TEXT"
-    oc_finish S tool-calls
-    oc_start S
-    oc_text S A
-    oc_finish S stop
+    oc_start S m1
+    oc_read S m1 /x error "$RULE_TEXT"
+    oc_read S m1 /y error 'x ASK-REFUSED y'
+    oc_read S m1 /z error 'ENOENT: no such file'
+    oc_shell S m1 'cat /w' error "$RULE_TEXT"
+    oc_finish S m1 tool-calls
+    oc_start S m2
+    oc_text S m2 A
+    oc_finish S m2 stop
 }
 
 new_case oc-denied
@@ -2077,7 +2077,7 @@ ext run --cli qwen --run-dir "$RUN"
 assert_eq "$(st '.denied | length')" 2 "oc-no-ask-text: only the rule's denials"
 
 new_case oc-ask-refused
-play qwen 1 --stdout "$(oc_start S; oc_bash S 'echo x' error 'x ASK-REFUSED y'; oc_finish S tool-calls)"
+play qwen 1 --stdout "$(oc_start S m1; oc_shell S m1 'echo x' error 'x ASK-REFUSED y'; oc_finish S m1 tool-calls)"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$(st '.attempts[0].verdict')" empty "oc-ask-refused: verdict"
 assert_eq "$(st '.attempts[0].rule')" 12 "oc-ask-refused: rule 12, not rule 10"
@@ -2085,14 +2085,14 @@ assert_eq "$(st '.denied | length')" 1 "oc-ask-refused: the refused call is reco
 
 new_case oc-ask-refused-no-text
 conf_set "OC_ASK_REJECT_TEXT=''"
-play qwen 1 --stdout "$(oc_start S; oc_bash S 'echo x' error 'x ASK-REFUSED y'; oc_finish S tool-calls)"
+play qwen 1 --stdout "$(oc_start S m1; oc_shell S m1 'echo x' error 'x ASK-REFUSED y'; oc_finish S m1 tool-calls)"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$(st .outcome)" cli_failure "oc-ask-refused-no-text: outcome"
 assert_eq "$(st '.attempts[0].rule')" 10 "oc-ask-refused-no-text: rule"
 assert_eq "$(st '.denied | length')" 0 "oc-ask-refused-no-text: nothing denied"
 
 new_case oc-rule-denied-last
-play qwen 1 --stdout "$(oc_start S; oc_bash S 'cat /w' error "$RULE_TEXT"; oc_finish S tool-calls)"
+play qwen 1 --stdout "$(oc_start S m1; oc_shell S m1 'cat /w' error "$RULE_TEXT"; oc_finish S m1 tool-calls)"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$(st .outcome)" cli_failure "oc-rule-denied-last: outcome"
 assert_eq "$(st '.attempts[0].rule')" 10 "oc-rule-denied-last: the rule's text does not widen rule 10"
@@ -2100,12 +2100,12 @@ assert_eq "$(st '.denied | length')" 1 "oc-rule-denied-last: the denied call is 
 
 new_case oc-tokens
 play qwen 1 --stdout "$(
-    oc_start S
-    oc_bash S ls
-    oc_finish S tool-calls 10 4 3 2 1 0.5
-    oc_start S
-    oc_text S A
-    oc_finish S stop 25 11 7 5 2 0.25
+    oc_start S m1
+    oc_shell S m1 ls
+    oc_finish S m1 tool-calls 4 3 2 1 0 0.5
+    oc_start S m2
+    oc_text S m2 A
+    oc_finish S m2 stop 11 7 5 2 0 0.25
 )"
 ext run --cli qwen --run-dir "$RUN"
 x='{"cached":3,"cost":0.75,"input":15,"output":10,"reasoning":7,"steps":2,"total":35}'
@@ -2438,7 +2438,7 @@ assert_eq "$(ncalls codex)" 2 "resume-usage-limit: two calls"
 
 new_case resume-unreadable
 play qwen 1 --stdout "$(t_oc_empty_final S)"
-play qwen 2 --stdout "$(oc_start S; oc_text S X)"
+play qwen 2 --stdout "$(oc_start S m1; oc_text S m1 X)"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 15 "resume-unreadable: rc"
 assert_eq "$(st .phase)" resume "resume-unreadable: phase"
@@ -2907,7 +2907,7 @@ new_case resume-temp-file-fails
 big="$(printf 'x%.0s' {1..70000})"
 mkdir -m 700 "$CASE/tmp"
 EXT_VARS=("TMPDIR=$CASE/tmp")
-play qwen 1 --stdout "$(oc_start ''; oc_bash '' "$big" error "$RULE_TEXT"; oc_finish '' stop)"
+play qwen 1 --stdout "$(oc_start '' m1; oc_shell '' m1 "$big" error "$RULE_TEXT"; oc_finish '' m1 stop)"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 16 "resume-temp-file-fails: a usable TMPDIR: rc"
 assert_eq "$(st .phase)" resume "resume-temp-file-fails: a usable TMPDIR: the resume was due"
@@ -2917,7 +2917,7 @@ if nosearch_ok resume-temp-file-fails; then
     EXT_VARS=("TMPDIR=$CASE/nosearch")
     RUN="$CASE/run2"
     make_run "$RUN"
-    play qwen 2 --stdout "$(oc_start ''; oc_bash '' "$big" error "$RULE_TEXT"; oc_finish '' stop)"
+    play qwen 2 --stdout "$(oc_start '' m1; oc_shell '' m1 "$big" error "$RULE_TEXT"; oc_finish '' m1 stop)"
     ext run --cli qwen --run-dir "$RUN"
     l='resume-temp-file-fails'
     assert_eq "$rc" 21 "$l: rc"
@@ -3030,7 +3030,7 @@ for row in rule2 rule4 rule10 handles; do
             assert_eq "$(st '.denied | length')" 40 "$l: every denied action is in denied"
             ;;
         rule10)
-            play qwen 1 --stdout "$(oc_start S; oc_text S CUT; oc_finish S "R$long")"
+            play qwen 1 --stdout "$(oc_start S m1; oc_text S m1 CUT; oc_finish S m1 "R$long")"
             ext run --cli qwen --run-dir "$RUN"
             t="R$long"
             assert_eq "$(st '.attempts[0].rule')" 10 "$l: rule"
@@ -3130,20 +3130,20 @@ assert_eq "$(stj .tokens)" '{"cached":3,"cost":1.5,"input":12,"output":9,"reason
 
 new_case oc-denied-empty
 play qwen 1 --stdout "$(
-    oc_start S
-    oc_read S /x error "$RULE_TEXT"
-    oc_read S /y error "$RULE_TEXT"
-    oc_finish S tool-calls
-    oc_start S
-    oc_finish S stop
+    oc_start S m1
+    oc_read S m1 /x error "$RULE_TEXT"
+    oc_read S m1 /y error "$RULE_TEXT"
+    oc_finish S m1 tool-calls
+    oc_start S m2
+    oc_finish S m2 stop
 )"
 play qwen 2 --stdout "$(
-    oc_start S
-    oc_read S /z error "$RULE_TEXT"
-    oc_finish S tool-calls
-    oc_start S
-    oc_text S A
-    oc_finish S stop
+    oc_start S m1
+    oc_read S m1 /z error "$RULE_TEXT"
+    oc_finish S m1 tool-calls
+    oc_start S m2
+    oc_text S m2 A
+    oc_finish S m2 stop
 )"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 0 "oc-denied-empty: rc"
@@ -3151,7 +3151,7 @@ assert_eq "$(st '.denied | length')" 3 "oc-denied-empty: the denials of both att
 assert_eq "$(st '.denied[2].attempt')" resume1 "oc-denied-empty: the resume's denial"
 
 new_case oc-ask-refused-resume
-play qwen 1 --stdout "$(oc_start S; oc_bash S 'echo x' error 'x ASK-REFUSED y'; oc_finish S tool-calls)"
+play qwen 1 --stdout "$(oc_start S m1; oc_shell S m1 'echo x' error 'x ASK-REFUSED y'; oc_finish S m1 tool-calls)"
 play qwen 2 --stdout "$(t_oc_only S)"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 0 "oc-ask-refused-resume: rc"
@@ -5671,7 +5671,7 @@ for row in empty:11 failure:14 limit:10; do
     case "$row" in
         empty:*) play qwen $((k + 2)) --stdout "$(t_oc_empty_final S)" ;;
         failure:*) play qwen $((k + 2)) --stdout "$(t_oc_only S)" --exit 3 ;;
-        limit:*) play qwen $((k + 2)) --stdout-early "$(oc_start S)" --sleep 20 ;;
+        limit:*) play qwen $((k + 2)) --stdout-early "$(oc_start S m1)" --sleep 20 ;;
     esac
     n="$(ncalls export)"
     ext run --cli qwen --run-dir "$RUN" --resume-limit 1s
@@ -7869,7 +7869,7 @@ assert_eq "$rc" 0 "running-status-agy: rc"
 assert_eq "$(cat "$RUN/agy.out" 2>/dev/null)" A "running-status-agy: the answer"
 
 new_case running-status-oc
-play qwen 1 --stdout-early "$(oc_start S)" --hold --stdout "$(oc_text S A; oc_finish S stop)"
+play qwen 1 --stdout-early "$(oc_start S m1)" --hold --stdout "$(oc_text S m1 A; oc_finish S m1 stop)"
 ext_bg run --cli qwen --run-dir "$RUN"
 wait_st .handle S 50
 assert_eq "$(st .outcome)" running "running-status-oc: outcome while held"
