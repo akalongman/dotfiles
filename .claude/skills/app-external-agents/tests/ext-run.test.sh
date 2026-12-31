@@ -8921,9 +8921,27 @@ assert_eq "$(grep -c -F "OpenCode's reviewers have no shell" "$SKILL/SKILL.md")"
 # The command SKILL.md gives for listing the files with secrets under a
 # directory is run as it stands there: it prints their paths, the ones git
 # ignores included, and nothing they hold. An example file and what lies in
-# node_modules or vendor are left out, unless the directory itself has such a
-# name: an empty answer would read as "no secrets here".
+# .git, node_modules or vendor are left out, unless the directory itself has
+# such a name: an empty answer would read as "no secrets here".
 new_case skill-secrets-listing
+# The names it must print. Each pattern of the command has a name here that no
+# other pattern matches, so a pattern that is lost or mistyped fails the case;
+# a new pattern brings such a name.
+secret=(
+    .env .env.local .env-prod .env_local .env~ .envrc .ENV prod.env config/prod.env.bak app/local.env env.local .envs/production/django
+    terraform.tfstate terraform.tfstate.backup prod.tfvars prod.auto.tfvars.json tfplan.json
+    key.pem server.key server.key.old app.keystore AuthKey.p8 client.p12 client.pfx putty.ppk release.jks android/key.properties
+    id_rsa id_dsa id_ecdsa id_ed25519 deploy_rsa office.ovpn wg0.conf
+    secret.yml client_secret_123.json .git-credentials credentials.json service-account.json serviceAccountKey.json shop-adminsdk-1a2b.json
+    .vault-token token.json token.txt .pgpass .vault_pass vault_pass .htpasswd htpasswd passwords.txt kubeconfig prod.kubeconfig
+    auth.json .netrc .npmrc .yarnrc.yml .pypirc .my.cnf .dockercfg wp-config.php .vscode/sftp.json
+    secrets/db .secrets/db credentials/db .ssh/config .gnupg/ring .aws/config .docker/config.json .kube/config .config/gh/hosts.yml
+)
+# The names it must not print.
+plain=(
+    .env.example config/prod.env.example main.c README.txt config.php package.json src/environment.ts src/tokenizer.py src/keyboard.js .eslintrc
+    .docker/Dockerfile external-secrets/main.go .git/.env .git/key.pem node_modules/p/.env vendor/q/key.pem src/vendor/r/.env
+)
 mapfile -t found < <(fenced_lines "$SKILL/SKILL.md" | grep -E '^find .*\.env')
 assert_eq "${#found[@]}" 1 "skill-secrets-listing: SKILL.md shows one command that looks for .env files"
 listed() { # dir: what the command prints for it, sorted, its standard error included
@@ -8934,21 +8952,58 @@ if [ "${#found[@]}" = 1 ]; then
     assert_contains "${found[0]}" ' <dir> ' "skill-secrets-listing: the command takes a directory"
     d="$CASE/proj"
     fixture_repo "$d"
-    mkdir -p "$d/app" "$d/node_modules/p" "$d/vendor/q" "$CASE/node_modules" "$CASE/vendor" "$CASE/elsewhere"
+    mkdir -p "$d/app" "$CASE/node_modules" "$CASE/vendor" "$CASE/elsewhere"
     printf 'local.env\n' > "$d/app/.gitignore"
-    for f in "$d/.env" "$d/.env.local" "$d/.env.example" "$d/key.pem" "$d/app/local.env" "$d/app/main.c" \
-        "$d/node_modules/p/.env" "$d/vendor/q/key.pem" "$CASE/node_modules/.env" "$CASE/vendor/.env" "$CASE/elsewhere/real"; do
+    for f in "${secret[@]/#/"$d/"}" "${plain[@]/#/"$d/"}" "$CASE/node_modules/.env" "$CASE/vendor/.env" "$CASE/elsewhere/real"; do
+        mkdir -p "${f%/*}"
         printf 'CONTENT\n' > "$f"
     done
     ln -s "$CASE/elsewhere/real" "$d/app/.env"
     assert_eq "$(git -C "$d" check-ignore app/local.env)" app/local.env "skill-secrets-listing: git ignores one of the files"
     x="$(listed "$d")"
-    assert_eq "$x" "$(printf '%s\n' "$d/.env" "$d/.env.local" "$d/app/.env" "$d/app/local.env" "$d/key.pem")" \
-        "skill-secrets-listing: the .env files, a link with such a name, the ignored one and the key, by path alone"
+    want="$(printf '%s\n' "${secret[@]/#/"$d/"}" "$d/app/.env")"   # the last is a link with such a name
+    assert_eq "$(grep -vxF -e "$x" <<< "$want")" "" "skill-secrets-listing: no such file is passed over"
+    assert_eq "$(grep -vxF -e "$want" <<< "$x")" "" "skill-secrets-listing: nothing else is printed, by path alone"
     assert_lacks "$x" CONTENT "skill-secrets-listing: no content"
     for n in node_modules vendor; do
         assert_eq "$(listed "$CASE/$n")" "$CASE/$n/.env" "skill-secrets-listing: a directory that is itself named $n"
     done
+fi
+
+# The command SKILL.md gives for git's own configuration is run as it stands
+# there too: it prints the path of each file that holds a login and nothing of
+# the login. A submodule's file is looked at, and one under vendor.
+new_case skill-git-login
+mapfile -t found < <(fenced_lines "$SKILL/SKILL.md" | grep -E '^find .*-exec grep ')
+assert_eq "${#found[@]}" 1 "skill-git-login: SKILL.md shows one command that looks into git's configuration"
+if [ "${#found[@]}" = 1 ]; then
+    assert_contains "${found[0]}" ' <dir> ' "skill-git-login: the command takes a directory"
+    d="$CASE/all"
+    for n in url name-only header per-worktree plain ssh scp super module vendor/pkg; do fixture_repo "$d/$n"; done
+    git -C "$d/url" remote add origin https://oauth2:DUMMY@host.invalid/x.git
+    git -C "$d/name-only" remote add origin HTTP://DUMMY@host.invalid/x.git
+    git -C "$d/header" remote add origin https://host.invalid/x.git
+    git -C "$d/header" config http.https://host.invalid/.extraHeader 'AUTHORIZATION: basic DUMMY'
+    git -C "$d/plain" remote add origin https://host.invalid/@scope/x.git
+    git -C "$d/ssh" remote add origin ssh://git@host.invalid/x.git
+    git -C "$d/scp" remote add origin git@host.invalid:x.git
+    git -C "$d/vendor/pkg" remote add origin https://DUMMY@host.invalid/x.git
+    git -C "$d/super" -c protocol.file.allow=always submodule --quiet add "$d/module" libs/sub 2> /dev/null
+    git -C "$d/super/libs/sub" remote set-url origin https://oauth2:DUMMY@host.invalid/x.git
+    mkdir -p "$d/tracked" "$d/home" "$d/shared"
+    printf '[submodule "x"]\n\tpath = x\n\turl = https://DUMMY@host.invalid/x.git\n' > "$d/tracked/.gitmodules"
+    printf '[url "https://DUMMY@host.invalid/"]\n\tinsteadOf = https://host.invalid/\n' > "$d/shared/settings"
+    ln -s ../shared/settings "$d/home/.gitconfig"
+    ln -s ../shared "$d/home/config"
+    printf '[http]\n\textraheader = DUMMY\n' > "$d/per-worktree/.git/config.worktree"
+    x="$(bash -c "${found[0]//<dir>/\"\$1\"}" login "$d" 2>&1)"
+    assert_eq "$?" 0 "skill-git-login: status"
+    assert_eq "$(LC_ALL=C sort <<< "$x")" "$(printf '%s\n' "$d/header/.git/config" "$d/home/.gitconfig" "$d/name-only/.git/config" \
+        "$d/per-worktree/.git/config.worktree" "$d/super/.git/modules/libs/sub/config" "$d/tracked/.gitmodules" "$d/url/.git/config" "$d/vendor/pkg/.git/config")" \
+        "skill-git-login: the files with a login by path alone, not those of a plain https or an ssh remote"
+    assert_lacks "$x" DUMMY "skill-git-login: nothing of a login"
+    x="$(bash -c "${found[0]//<dir>/\"\$1\"}" login "$d/ssh" 2>&1)"
+    assert_eq "$?/$x" 0/ "skill-git-login: no login, no output, status 0"
 fi
 
 # ---------------------------------------------------------------------------

@@ -362,13 +362,14 @@ Use one when the material lives in the dotfiles work tree (its top is the
 home directory, so an OpenCode run started anywhere in it is refused) or
 inside a protected directory (see step 6), when one file is needed from a
 directory that must not be opened as a whole, for OpenCode when the
-project or an outside directory holds a file with real secrets, or a
-symbolic link that leads into a protected directory (both below), and for
-agy when a path falls outside its file-reading rules. Worked example: a
-review of this skill. Its directory lies in the dotfiles work tree, so
-the session copies `SKILL.md`, `scripts/`, `prompts/`, the design and the
-rule file it is checked against into `<run>/bundle`, runs `git init`
-there, and starts every reviewer from `<run>/bundle`.
+project or an outside directory holds a file with real secrets, a git
+configuration file with a login among them, or a symbolic link that leads
+into a protected directory (both below), and for agy when a path falls
+outside its file-reading rules. Worked example: a review of this skill.
+Its directory lies in the dotfiles work tree, so the session copies
+`SKILL.md`, `scripts/`, `prompts/`, the design and the rule file it is
+checked against into `<run>/bundle`, runs `git init` there, and starts
+every reviewer from `<run>/bundle`.
 
 Links into a protected directory. The runner checks the project boundary
 and each outside directory by their own paths (step 6), not the links
@@ -419,28 +420,59 @@ Files with secrets. What a model reads goes to the provider that hosts
 it, and an OpenCode reviewer's `grep` shows even a `.env` file (see
 "Levels"). So a project or an outside directory that holds a file with
 real secrets is given to an OpenCode reviewer only as a bundle that
-leaves the file out. Before an OpenCode run the session lists the usual
-names of such files under the project boundary (the top of the git work
-tree, see step 6), under each outside directory, and under each directory
-outside them that the links listed above lead to. This prints names,
-never contents, and the files that git ignores too:
+leaves the file out. Before an OpenCode run the session looks for such
+files with two commands, each run on the project boundary (the top of the
+git work tree, see step 6), on each outside directory, and on each
+directory outside them that the links listed above lead to. The first
+goes by the usual names of such files. It prints names, never contents,
+and the files that git ignores too:
 
 ```
 find -H <dir> -mindepth 1 \( -name .git -o -name node_modules -o -name vendor \) -prune -o \
-  ! -type d ! -name '*.env.example' \( -name '*.env' -o -name '*.env.*' -o -name .envrc \
-  -o -name '*.pem' -o -name '*.key' -o -name '*.p12' -o -name '*.pfx' -o -name '*.jks' -o -name '*.keystore' \
-  -o -name 'id_rsa*' -o -name 'id_ecdsa*' -o -name 'id_ed25519*' \
-  -o -iname '*credentials*' -o -iname 'secrets.*' -o -name auth.json -o -name .netrc -o -name .npmrc \
-  -o -name .pypirc -o -name .pgpass -o -name '*.tfvars' -o -name '*.tfstate' \) -print
+  ! -type d ! -name '*.env.example' \( -iname '*.env*' -o -iname 'env.*' -o -ipath '*/.envs/*' \
+  -o -iname '*.tfstate*' -o -iname '*.tfvars*' -o -iname '*tfplan*' \
+  -o -iname '*.pem*' -o -iname '*.key*' -o -iname '*.p8' -o -iname '*.p12' -o -iname '*.pfx' -o -iname '*.ppk' -o -iname '*.jks' \
+  -o -iname '*_rsa*' -o -iname '*_dsa*' -o -iname '*_ecdsa*' -o -iname '*_ed25519*' -o -iname '*.ovpn' -o -iname 'wg*.conf' \
+  -o -iname '*secret*' -o -iname '*credential*' -o -iname '*service*account*.json' -o -iname '*adminsdk*' -o -iname '*kubeconfig*' \
+  -o -iname '*token' -o -iname '*token.json' -o -iname '*token.txt' \
+  -o -iname '.*pass*' -o -iname '*passwd*' -o -iname '*passw*.txt' -o -iname '*vault*pass*' \
+  -o -iname auth.json -o -iname .npmrc -o -iname .yarnrc.yml -o -iname .pypirc -o -iname '*netrc' -o -iname '.*cfg' \
+  -o -iname '.my*.cnf' -o -iname 'key*.properties' -o -iname 'wp-config*' -o -iname '*sftp*.json' \
+  -o -ipath '*/secrets/*' -o -ipath '*/.secrets/*' -o -ipath '*/credentials/*' -o -ipath '*/.ssh/*' -o -ipath '*/.gnupg/*' \
+  -o -ipath '*/.aws/*' -o -ipath '*/.docker/config.json' -o -ipath '*/.kube/*' -o -ipath '*/.config/gh/*' \) -print
 ```
 
 It does not look into `.git`, `node_modules` and `vendor` below `<dir>`,
-and leaves `.env.example` out. A directory it could not open is named on
-standard error, and the list is then not complete. A listed file counts
-as real unless its name and place make it plainly an example
-(`.env.sample`, a key under `tests/fixtures`) or the owner says otherwise;
+and leaves `.env.example` out. A listed file counts as real unless its
+name and place make it plainly an example (`.env.sample`, a key under
+`tests/fixtures`) or source code that only deals with secrets
+(`CredentialsController.php`, `env.d.ts`), or the owner says otherwise;
 it is never opened to find out. The list goes by name, so a password in
-`config.php` is not on it: leave out what else you know to hold one.
+`config.php` or `database.yml` is not on it: leave out what else you know
+to hold one.
+
+What the first command skips stays open to the reviewer: the file-reading
+tool opens a file in `.git`, `node_modules` or `vendor` like any other,
+and `grep` searches one that its `path` names (read). Git's configuration
+can hold a login, in the URL of a remote or in an `extraheader` line. The
+second command prints the path of each git configuration file under
+`<dir>` that holds one, a submodule's included, and never a line of it:
+
+```
+find -H <dir> -xtype f \( -name config -o -name config.worktree -o -name .gitmodules -o -name '.gitconfig*' \) \
+  -exec grep -qiE 'https?://[^/[:space:]]+@|extraheader' {} \; -print
+```
+
+A file it prints calls for a bundle, like a listed one; a bundle holds no
+`.git` of the project. A user name alone in an http or https URL counts,
+because a token can stand in its place; the `git@` of an ssh remote does
+not. `find` starts `grep` itself, since in an agent's shell `grep` can be
+a function that skips what git ignores. The command looks at
+configuration only: a URL with a login that was typed after `git pull`
+stays in the reflog, under `.git/logs`, and is not found.
+
+What either command could not open is named on standard error, and its
+list is then not complete.
 
 A diff can show what is no longer on disk: the diff of a range that
 deletes a committed `config/prod.env` holds its lines. So look first at
@@ -456,10 +488,13 @@ of the work tree and one `:(top,exclude)` for each file:
 
 Worked example: another project, `/home/me/bills`, has a `.env` that git
 ignores, and all four reviewers are asked about its last three commits.
-The listing prints `/home/me/bills/.env`, so the session copies the files
-under review and what they are checked against into `<run>/bundle`,
+The first command prints `/home/me/bills/.env`, so the session copies the
+files under review and what they are checked against into `<run>/bundle`,
 without that file, writes `log.txt` and `diff.txt` there, and starts the
-runs from the bundle.
+runs from the bundle. The second prints nothing, because the remote is
+`git@example.com:me/bills.git`; were it
+`https://me:<token>@example.com/me/bills.git`, the command would print
+`/home/me/bills/.git/config`, and that alone would call for the bundle.
 
 Rules for building a bundle:
 
@@ -474,9 +509,9 @@ Rules for building a bundle:
   out by copying that directory, without it, in place of the link that
   leads there;
 - never copy a file with real secrets, and never a whole protected
-  directory; run the listing of such files on the finished bundle too,
+  directory; run both commands for such files on the finished bundle too,
   since a copy that followed a link can have brought one along, and take
-  out each real one it prints;
+  out each real one they print;
 - never copy a `.git` directory or file, which would lead back to the
   original repository. A review of a git range or of uncommitted changes
   gets the log and the diff written into the bundle as files, by the
@@ -626,8 +661,9 @@ show each on its own.
 Outside directories. They must be absolute directories: a single file
 cannot be granted, so name the directory that holds it, or copy the file
 into a bundle. OpenCode is granted them for reading, so before an
-OpenCode run list the files with secrets under each (step 3): what the
-task needs of a directory that holds one goes into a bundle.
+OpenCode run look for files with secrets under each, with both commands
+of step 3: what the task needs of a directory that holds one goes into a
+bundle.
 For OpenCode the runner also refuses the root and every directory
 directly under it (`/tmp`, `/etc`, `/home`), `/var/tmp`, the home
 directory or an ancestor of it, a canonical name that holds `*`, `?`,
