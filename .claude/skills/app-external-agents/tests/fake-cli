@@ -18,7 +18,9 @@
 # OPENCODE_CONFIG_CONTENT: each agent's rules in the config's order, with a rule
 # that allows everything before them and two denies of the browser after them.
 # $SCN/opencode.agents.{hold,release,ignore-term,exit} do what the version's
-# do, and $SCN/opencode.agents.stderr is printed on standard error.
+# do, and $SCN/opencode.agents.stderr is printed on standard error. With a
+# number of seconds in $SCN/opencode.agents.server the call starts a server
+# (below), and it lives the seconds in $SCN/opencode.agents.sleep after that.
 #
 # opencode session export <id> is recorded the same way, under the key export.
 # Its n-th call prints the file $SCN/opencode.export.<n>, or else the session of
@@ -32,8 +34,8 @@
 # agent ext-read and an idle item. When no invocation made the session, or
 # $SCN/opencode.export.missing exists, it prints "Session not found: <id>" on
 # standard error and ends with status 1. The files
-# $SCN/opencode.export.{hold,release,ignore-term,exit,stderr} do what those of
-# the agents do.
+# $SCN/opencode.export.{hold,release,ignore-term,exit,stderr,server,sleep} do
+# what those of the agents do.
 #
 # opencode run refuses --pure, --variant and a text, its last argument, that
 # begins with "-", as OpenCode 2 does, before it is an invocation. After a "--"
@@ -44,8 +46,9 @@
 # 1 to 50 for which mkdir "$CALLS/<key>.<k>" succeeds and the pid file in it
 # is created exclusively (uutils mkdir alone is not atomic). It records
 # argv.json, cwd, stdin, env.json, config_dir (unset, or whether the folder
-# OPENCODE_CONFIG_DIR names is missing, empty or filled), pid, pgid, parent
-# and prior_alive (the earlier invocations of its key whose child or worker is
+# OPENCODE_CONFIG_DIR names is missing, empty or filled), pid, pgid, parent,
+# prior_alive (the earlier invocations of its key whose child or worker is
+# still alive) and servers_alive (the servers of all earlier calls that are
 # still alive) there, then plays the scenario the suite's play helper wrote to
 # $SCN/<key>.<k>/. A text given to play is printed followed by a newline
 # (nothing at all when empty); a file given to play is printed byte for byte.
@@ -53,6 +56,10 @@
 # invocation's session, as Codex's node_repl and codex-code-mode were seen on
 # 2026-11-16; its pid, group and session go to worker, worker.pgid and
 # worker.sid.
+# A server is a sleep started as a child that leads a session of its own, as
+# opencode starts its private server; its pid goes to server. With the file
+# server-ignore-term it ignores TERM, and with server-ends it ends with the
+# invocation, as the real one does.
 #
 # Exit statuses of its own: 96 trouble with the record, 98 a wait that was
 # never released (30 s), 99 no scenario. Trouble also goes to $TROUBLE_LOG.
@@ -223,6 +230,22 @@ while [ "$j" -lt "$k" ]; do
     j=$((j + 1))
 done
 printf '%s\n' "$n" > "$rec/prior_alive"
+n=0
+for f in "$CALLS"/*/server; do
+    if [ -f "$f" ] && alive "$(< "$f")"; then n=$((n + 1)); fi
+done
+printf '%s\n' "$n" > "$rec/servers_alive"
+
+start_server() { # prefix: with a file <prefix>server, a sleep of the seconds in it as this invocation's child, in a session of its own
+    [ -f "$1server" ] || return 0
+    # The child leads no process group, so setsid makes the session without
+    # forking and the pid stays the child's.
+    (
+        if [ -e "$1server-ignore-term" ]; then trap '' TERM; fi
+        exec setsid sleep "$(< "$1server")"
+    ) &
+    printf '%s\n' "$!" > "$rec/server"
+}
 
 resolved_agents() { # the default answer of opencode debug agents
     jq -n --argjson c "${OPENCODE_CONFIG_CONTENT:-null}" '
@@ -268,7 +291,9 @@ if [ "$key" = agents ] || [ "$key" = export ]; then
     base="$SCN/opencode.$key" answer="$SCN/opencode.agents"
     if [ "$key" = export ]; then answer="$base.$k"; fi
     if [ -e "$base.ignore-term" ]; then trap '' TERM; fi
+    start_server "$base."
     : > "$rec/started"
+    if [ -f "$base.sleep" ]; then sleep "$(< "$base.sleep")"; fi
     if [ -e "$base.hold" ]; then wait_file "$base.release" "$key.$k"; fi
     if [ -f "$base.stderr" ]; then cat "$base.stderr" >&2; fi
     if [ -f "$answer" ]; then
@@ -292,6 +317,8 @@ if [ ! -d "$scn" ]; then
     exit 99
 fi
 if [ -e "$scn/ignore-term" ]; then trap '' TERM; fi
+# The server first: the real one is there before opencode names the session.
+start_server "$scn/"
 if [ ! -e "$scn/stderr-held" ] && [ -f "$scn/stderr" ]; then cat "$scn/stderr" >&2; fi
 if [ -f "$scn/stdout-early" ]; then cat "$scn/stdout-early"; fi
 if [ -f "$scn/child" ]; then
@@ -320,4 +347,8 @@ if [ -f "$scn/sleep" ]; then sleep "$(< "$scn/sleep")"; fi
 if [ -e "$scn/hold" ]; then wait_file "$scn/release" "$key.$k"; fi
 if [ -f "$scn/stdout" ]; then cat "$scn/stdout"; fi
 if [ -f "$scn/then-version" ]; then cat "$scn/then-version" > "$SCN/opencode.version"; fi
+if [ -e "$scn/server-ends" ]; then
+    # bash reports a job that a signal ended; the report is no part of the play.
+    { kill -TERM "$(< "$rec/server")" && wait; } 2>/dev/null
+fi
 exit "$(exit_code "$scn/exit")"

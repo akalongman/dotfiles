@@ -69,7 +69,7 @@ teardown() { # the suite's one EXIT trap; runs whatever failed
         if group_ours "$g" "$age" "$own"; then kill -KILL -- "-$g" 2>/dev/null; fi
     done
     for f in "$ROOT"/cases/*/calls/*/pid "$ROOT"/cases/*/calls/*/child "$ROOT"/cases/*/calls/*/worker \
-        "$ROOT"/cases/*/calls/sandbox.pid "$ROOT"/cases/*/calls/version.pid; do
+        "$ROOT"/cases/*/calls/*/server "$ROOT"/cases/*/calls/sandbox.pid "$ROOT"/cases/*/calls/version.pid; do
         [ -f "$f" ] || continue
         p="$(< "$f")"
         p="${p//[[:space:]]/}"
@@ -370,7 +370,7 @@ play() { # key k [options]: writes the scenario $SCN/<key>.<k>/ that fake-cli pl
     while [ $# -gt 0 ]; do
         opt="$1"
         case "$opt" in
-            --stdout | --stdout-file | --stdout-early | --stderr | --stderr-file | --exit | --sleep | --child | --worker | --then-version)
+            --stdout | --stdout-file | --stdout-early | --stderr | --stderr-file | --exit | --sleep | --child | --worker | --server | --then-version)
                 if [ $# -lt 2 ]; then
                     _fail "play: $opt needs a value"
                     return 1
@@ -387,16 +387,19 @@ play() { # key k [options]: writes the scenario $SCN/<key>.<k>/ that fake-cli pl
             --sleep) printf '%s\n' "$2" > "$d/sleep" ;;
             --child) printf '%s\n' "$2" > "$d/child" ;;
             --worker) printf '%s\n' "$2" > "$d/worker" ;;
+            --server) printf '%s\n' "$2" > "$d/server" ;;
             --then-version) printf '%s\n' "$2" > "$d/then-version" ;;
             --stderr-held) : > "$d/stderr-held" ;;
             --hold) : > "$d/hold" ;;
             --ignore-term) : > "$d/ignore-term" ;;
+            --server-ignore-term) : > "$d/server-ignore-term" ;;
+            --server-ends) : > "$d/server-ends" ;;
             *)
                 _fail "play: unknown option $opt"
                 return 1
                 ;;
         esac
-        case "$opt" in --stderr-held | --hold | --ignore-term) shift ;; *) shift 2 ;; esac
+        case "$opt" in --stderr-held | --hold | --ignore-term | --server-ignore-term | --server-ends) shift ;; *) shift 2 ;; esac
     done
 }
 
@@ -761,7 +764,7 @@ mk_tool() { # path: an executable bash script whose body is standard input
 
 # The arguments of the listing step 2 asks ps for; a ps stand-in that fails
 # elsewhere lets this one through to the real ps.
-PS_PROBE='-A -o pid=,pgid=,sid=,stat='
+PS_PROBE='-A -o pid=,ppid=,pgid=,sid=,stat='
 
 mk_ghost_ps() { # dir: a ps there that also shows, with -A, a live process in every group a lock's gid file of the case's run names
     mk_tool "$1/ps" <<'EOF'
@@ -7550,7 +7553,7 @@ for label in oc-config oc-folder oc-listing oc-compare gid-file start; do
                 msg='cannot compare the rules OpenCode resolves for ext-read with the injected ones'
                 ;;
             gid-file)
-                prog=rm glob="-f -- $RUN/codex.lock/gid $RUN/codex.lock/gid.go" n=2 phase=first
+                prog=rm glob="-f -- $RUN/codex.lock/gid $RUN/codex.lock/gid.go $RUN/codex.lock/server" n=2 phase=first
                 msg="cannot clear $RUN/codex.lock/gid before starting codex exec"
                 ;;
             start)
@@ -8454,6 +8457,344 @@ for a in "${five[@]}"; do
 done
 for a in deepseek qwen a-b; do assert_file "$RUN/$a.first1.config.json" "five-at-once: $a.first1.config.json"; done
 assert_eq "$(no_locks)" none "five-at-once: no lock is left"
+
+# ---------------------------------------------------------------------------
+# OpenCode's private server. opencode run, debug agents and session export
+# each start one as a child in a session of its own, which the stop of the
+# command's group and session does not reach. While such a command runs the
+# runner records it in <p>.lock/server, and stops it once the command has
+# ended.
+
+# The listing a look for the server asks ps for.
+SERVER_PS='-A -o pid=,ppid=,sid='
+
+wait_server() { # waits at most 10 s until the runner's lock directory holds the record of a server
+    local n=0
+    until [ -s "$RUN/$PREFIX.lock/server" ]; do
+        if [ "$n" -ge 100 ]; then
+            _fail "$CASE_NAME: no server was recorded in $PREFIX.lock/server"
+            return 1
+        fi
+        sleep 0.1
+        n=$((n + 1))
+    done
+}
+
+ext_served() { # k: a qwen run whose k-th attempt, which holds, ends once its server is recorded; sets what ext sets
+    ext_bg run --cli qwen --run-dir "$RUN"
+    wait_server
+    release qwen "$1"
+    ext_wait
+}
+
+server_ticks() { # pid of a sleep: its start time, field 22 of its stat file (the name in field 2 holds no blank)
+    awk '{ print $22 }' "/proc/$1/stat" 2>/dev/null
+}
+
+server_gone() { # key k label: that invocation started a server, which is gone
+    local p
+    p="$(callf "$1" "$2" server)"
+    assert_ne "$p" "" "$3: a server was started"
+    assert_eq "$(alive_yn "$p")" no "$3: the server is gone"
+}
+
+server_kept() { # key k label: that invocation's server still runs; the case stops it here
+    local p
+    p="$(callf "$1" "$2" server)"
+    assert_eq "$(alive_yn "$p")" yes "$3: the server still runs"
+    if alive "$p"; then kill -KILL "$p"; fi
+}
+
+mk_look_ps() { # a ps in $CASE/lookps that runs the body on standard input before a look for the server, and then the real ps
+    {
+        printf 'if [ "$*" = %q ]; then\n' "$SERVER_PS"
+        cat
+        # shellcheck disable=SC2016  # the stand-in's own text, expanded when it runs
+        printf '%s\n' 'fi' 'exec "$BIN_ROOT/utils/ps" "$@"'
+    } | mk_tool "$CASE/lookps/ps"
+    EXT_PATH="$CASE/lookps:$CASE/bin:$BIN_ROOT/utils"
+}
+
+# The server ends with the CLI, as the real one does: the runner has nothing
+# to stop and does not wait. One that leaves a while after the CLI is waited
+# for and not signalled: the run lasts at least as long as the server.
+new_case server-ends
+EXT_VARS=(EXT_RUN_GRACE=20s)
+play qwen 1 --server 60 --server-ends --hold --stdout "$(t_oc_only S)"
+ext_bg run --cli qwen --run-dir "$RUN"
+wait_server
+p="$(callf qwen 1 server)"
+assert_eq "$(cat "$RUN/qwen.lock/server" 2>/dev/null)" "$p $(server_ticks "$p")" "server-ends: its pid and start time are recorded, and nothing else"
+t0="$EPOCHREALTIME"
+release qwen 1
+ext_wait
+took_under "$t0" 10 "server-ends: the runner did not wait"
+assert_eq "$rc" 0 "server-ends: rc"
+assert_eq "$OUT" "qwen: answered; status: $RUN/qwen.status" "server-ends: summary"
+server_gone qwen 1 server-ends
+assert_nofile "$RUN/qwen.lock" "server-ends: no lock"
+RUN="$CASE/run2"
+make_run "$RUN" || exit 2
+play qwen 2 --server 3 --hold --stdout "$(t_oc_only S)"
+t0="$EPOCHREALTIME"
+ext_served 2
+t1="$EPOCHREALTIME"
+took_under "$t0" 15 "server-ends later: the runner waited no longer than for the server"
+assert_eq "$([ $((${t1//[!0-9]/} - ${t0//[!0-9]/})) -ge 3000000 ] && echo yes || echo no)" yes "server-ends later: the server left on its own"
+assert_eq "$OUT" "qwen: answered; status: $RUN/qwen.status" "server-ends later: summary"
+
+new_case server-outlives-answer
+play qwen 1 --server 30 --hold --stdout "$(t_oc_only S)"
+ext_served 1
+assert_eq "$rc" 0 "server-outlives-answer: rc"
+assert_eq "$OUT" "qwen: answered; status: $RUN/qwen.status" "server-outlives-answer: summary"
+server_gone qwen 1 server-outlives-answer
+
+new_case server-ignores-term
+play qwen 1 --server 30 --server-ignore-term --hold --stdout "$(t_oc_only S)"
+ext_served 1
+assert_eq "$rc" 0 "server-ignores-term: rc"
+assert_eq "$OUT" "qwen: answered; status: $RUN/qwen.status" "server-ignores-term: summary"
+server_gone qwen 1 server-ignores-term
+
+# A stop the runner makes itself gives the server no time to leave first: with
+# a grace period of 20 s the run is over long before it has passed.
+new_case server-outlives-term
+EXT_VARS=(EXT_RUN_GRACE=20s)
+play qwen 1 --server 60 --hold --stdout "$(t_oc_only S)"
+ext_bg run --cli qwen --run-dir "$RUN"
+wait_server
+t0="$EPOCHREALTIME"
+kill -TERM "$BG"
+ext_wait
+took_under "$t0" 10 "server-outlives-term: from the signal to the end"
+assert_eq "$rc" 20 "server-outlives-term: rc"
+assert_eq "$(stj '[.outcome, (.attempts[] | [.verdict, .signalled])]')" '["cancelled",["cancelled",true]]' "server-outlives-term: the status"
+server_gone qwen 1 server-outlives-term
+assert_nofile "$RUN/qwen.lock" "server-outlives-term: no lock"
+
+# The signal goes to the runner's whole process group while the first look
+# that could see the server runs, and stops its ps: the server is found by
+# the look the runner takes before it stops the CLI.
+new_case server-signal-in-look
+mk_look_ps <<'EOF'
+    if [ -d "$CALLS/qwen.1" ] && [ ! -e "$CASE/look-entered" ]; then
+        until [ -e "$CALLS/qwen.1/started" ]; do sleep 0.1; done
+        : > "$CASE/look-entered"
+        exec sleep 10
+    fi
+EOF
+play qwen 1 --server 60 --hold --stdout "$(t_oc_only S)"
+ext_bg_group run --cli qwen --run-dir "$RUN" --limit 20s
+if wait_for "$CASE/look-entered"; then signal_own_group TERM; fi
+ext_wait
+assert_eq "$rc" 20 "server-signal-in-look: rc"
+assert_eq "$(st .outcome)" cancelled "server-signal-in-look: outcome"
+server_gone qwen 1 server-signal-in-look
+
+# The time limit: the server is stopped before the resume starts.
+new_case server-limit
+play qwen 1 --server 60 --stdout-early "$(oc_start S m1)" --hold
+play qwen 2 --stdout "$(t_oc_only S)"
+ext run --cli qwen --run-dir "$RUN" --limit 2s --resume-limit 20s
+assert_eq "$rc" 0 "server-limit: rc"
+assert_eq "$(st .outcome)" answered_after_resume "server-limit: outcome"
+assert_eq "$(st '.attempts[0].deadline_expired')" true "server-limit: the deadline expired"
+server_gone qwen 1 server-limit
+assert_eq "$(callf qwen 2 servers_alive)" 0 "server-limit: the server was gone before the resume started"
+
+# ps fails from the end of the attempt on: the group and the session cannot be
+# shown gone, so the run ends without the resume the empty answer would have
+# had. The server is stopped all the same, and the message does not name it.
+new_case server-unconfirmed
+mk_tool "$CASE/badps/ps" <<EOF
+if [ -e "\$CASE/ps-fails" ] && [ "\$*" != '$PS_PROBE' ]; then exit 1; fi
+exec "\$BIN_ROOT/utils/ps" "\$@"
+EOF
+EXT_PATH="$CASE/badps:$CASE/bin:$BIN_ROOT/utils"
+play qwen 1 --server 60 --hold --stdout "$(t_oc_empty_final S)"
+play qwen 2 --stdout "$(t_oc_only S LATE)"
+ext_bg run --cli qwen --run-dir "$RUN"
+wait_server
+: > "$CASE/ps-fails"
+release qwen 1
+ext_wait
+g="$(callf qwen 1 pgid)"
+assert_eq "$rc" 21 "server-unconfirmed: rc"
+assert_eq "$OUT" "qwen: runner_failure (could not stop process group $g and session $g of opencode run: ps could not list the processes); status: $RUN/qwen.status" \
+    "server-unconfirmed: summary"
+assert_eq "$(stj '[.resume_used, (.attempts[] | [.phase, .verdict, .rule])]')" '[false,["first",null,null]]' \
+    "server-unconfirmed: the attempt recorded, not classified, the resume unused"
+assert_eq "$(ncalls qwen)" 1 "server-unconfirmed: no resume call"
+server_gone qwen 1 server-unconfirmed
+
+# A server that outlives the kill ends the run as a process of the group does.
+# The file bash reads as it starts (BASH_ENV) defines a kill that drops the
+# signals to the server and notes them: TERM, then KILL.
+new_case server-outlives-kill
+cat > "$CASE/bash-env" <<'EOF' || exit 2
+    kill() {
+        if [ "${!#}" = "$(cat "$CALLS/qwen.1/server" 2>/dev/null)" ]; then
+            printf '%s\n' "$1" >> "$CASE/kills"
+            return 0
+        fi
+        builtin kill "$@"
+    }
+EOF
+EXT_VARS=("BASH_ENV=$CASE/bash-env")
+play qwen 1 --server 60 --hold --stdout "$(t_oc_empty_final S)"
+play qwen 2 --stdout "$(t_oc_only S LATE)"
+ext_served 1
+assert_eq "$rc" 21 "server-outlives-kill: rc"
+assert_eq "$OUT" "qwen: runner_failure (could not stop private server $(callf qwen 1 server) of opencode run: a process outlived the kill); status: $RUN/qwen.status" \
+    "server-outlives-kill: summary"
+assert_eq "$(stj '[.resume_used, (.attempts[] | [.phase, .verdict, .rule])]')" '[false,["first",null,null]]' \
+    "server-outlives-kill: the attempt recorded, not classified, the resume unused"
+assert_eq "$(ncalls qwen)" 1 "server-outlives-kill: no resume call"
+assert_eq "$(cat "$CASE/kills" 2>/dev/null)" $'-TERM\n-KILL' "server-outlives-kill: TERM before KILL, each once"
+server_kept qwen 1 server-outlives-kill
+
+# The pid of a recorded server has passed to another process: the start time
+# tells the two apart, and the process is neither signalled nor waited for.
+# The case writes another start time into the record, once the looks have
+# begun to fail, so that none adds the process again.
+new_case server-pid-reused
+mk_look_ps <<'EOF'
+    if [ -e "$CASE/look-fails" ]; then
+        : > "$CASE/look-failed"
+        exit 1
+    fi
+EOF
+EXT_VARS=(EXT_RUN_GRACE=20s)
+play qwen 1 --server 60 --hold --stdout "$(t_oc_only S)"
+ext_bg run --cli qwen --run-dir "$RUN"
+if wait_server; then
+    : > "$CASE/look-fails"
+    wait_for "$CASE/look-failed"
+    p="$(callf qwen 1 server)"
+    printf '%s %s\n' "$p" $(($(server_ticks "$p") + 1)) > "$RUN/qwen.lock/server"
+fi
+t0="$EPOCHREALTIME"
+release qwen 1
+ext_wait
+took_under "$t0" 10 "server-pid-reused: the runner did not wait for it"
+assert_eq "$rc" 0 "server-pid-reused: rc"
+assert_eq "$OUT" "qwen: answered; status: $RUN/qwen.status" "server-pid-reused: summary"
+server_kept qwen 1 server-pid-reused
+
+# A look whose ps fails ends nothing, and a later one finds the server.
+new_case server-look-fails
+mk_look_ps <<'EOF'
+    if [ -e "$CALLS/qwen.1/server" ] && [ ! -e "$CASE/look-failed" ]; then
+        : > "$CASE/look-failed"
+        exit 1
+    fi
+EOF
+play qwen 1 --server 60 --hold --stdout "$(t_oc_only S)"
+ext_served 1
+assert_file "$CASE/look-failed" "server-look-fails: a look failed"
+assert_eq "$OUT" "qwen: answered; status: $RUN/qwen.status" "server-look-fails: summary"
+assert_eq "$ERR" "" "server-look-fails: nothing on standard error"
+server_gone qwen 1 server-look-fails
+
+# Codex and agy start no such server, and nothing is looked for: a child of
+# theirs in a session of its own is not recorded and not stopped. Nor is one
+# looked for while opencode --version runs, which starts none.
+new_case server-agy-untouched
+mk_look_ps <<'EOF'
+    : > "$CASE/looked"
+EOF
+play agy 1 --server 60 --hold --stdout "$(t_agy_answer C)"
+play codex 1 --server 60 --hold --stdout A --stderr "$(codex_err U1)"
+for cli in agy codex; do
+    l="server-agy-untouched $cli"
+    ext_bg run --cli "$cli" --run-dir "$RUN"
+    wait_for "$CALLS/$cli.1/started"
+    sleep 0.5
+    assert_nofile "$RUN/$cli.lock/server" "$l: no record"
+    release "$cli" 1
+    ext_wait
+    assert_eq "$rc" 0 "$l: rc"
+    server_kept "$cli" 1 "$l"
+done
+echo 'opencode v9.9.9' > "$SCN/opencode.version"
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 19 "server-agy-untouched version: rc"
+assert_nofile "$CASE/looked" "server-agy-untouched: no look for a server"
+rm "$SCN/opencode.version"
+RUN="$CASE/run2"
+make_run "$RUN" || exit 2
+answering qwen 1
+ext run --cli qwen --run-dir "$RUN"
+assert_file "$CASE/looked" "server-agy-untouched then: an OpenCode run looks"
+
+# The runner looks every 0.1 s until it has recorded a server, and from then
+# on at its usual poll, here 3 s.
+new_case server-looks
+mk_look_ps <<'EOF'
+    printf 'x\n' >> "$CASE/looks"
+EOF
+EXT_VARS=(EXT_RUN_POLL=3)
+play qwen 1 --server 60 --hold --stdout "$(t_oc_only S)"
+ext_bg run --cli qwen --run-dir "$RUN"
+wait_server
+n="$(grep -c x "$CASE/looks")"
+sleep 1.5
+n=$(($(grep -c x "$CASE/looks") - n))
+assert_eq "$([ "$n" -le 1 ] && echo yes || echo "$n looks")" yes "server-looks: at most one look in the 1.5 s after the record"
+release qwen 1
+ext_wait
+assert_eq "$rc" 0 "server-looks: rc"
+server_gone qwen 1 server-looks
+
+# The two helper commands start a server too and end within the first second,
+# before the second look of a poll of one second. Each one's server is
+# stopped before the attempt that follows it, as that attempt saw at its own
+# start, and the record of one command does not stand in for the next one's.
+new_case server-outlives-helper
+EXT_VARS=(EXT_RUN_POLL=1)
+for x in agents export; do
+    echo 60 > "$SCN/opencode.$x.server"
+    echo 0.6 > "$SCN/opencode.$x.sleep"
+done
+play qwen 1 --stdout "$(t_oc_empty_final S)"
+play qwen 2 --stdout "$(t_oc_only S)"
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$OUT" "qwen: answered_after_resume; status: $RUN/qwen.status" "server-outlives-helper: summary"
+assert_eq "$(ncalls agents)/$(ncalls export)" 2/2 "server-outlives-helper: two commands of each kind"
+for k in 1 2; do
+    server_gone agents "$k" "server-outlives-helper agents $k"
+    server_gone export "$k" "server-outlives-helper export $k"
+    assert_eq "$(callf qwen "$k" servers_alive)" 0 "server-outlives-helper: attempt $k started with no server left"
+done
+
+# The runner ends inside a poll of the attempt, on a file it cannot write: the
+# status, which the poll's hook writes once the trace names the session, or
+# the record itself. The finalizer stops the server, also one that is in no
+# record. The ps stand-in holds the attempt's look until the server runs and
+# the session is named, then puts a directory in the file's place.
+for row in status record; do
+    new_case "server-outlives-fault-$row"
+    case "$row" in
+        status) f="$RUN/qwen.status.tmp" what="cannot write the status file $RUN/qwen.status); status: none" ;;
+        record) f="$RUN/qwen.lock/server" what="cannot write $RUN/qwen.lock/server); status: $RUN/qwen.status" ;;
+    esac
+    mk_look_ps <<EOF
+    if [ -d "\$CALLS/qwen.1" ]; then
+        until [ -e "\$CALLS/qwen.1/started" ]; do sleep 0.1; done
+        mkdir -p "$f"
+    fi
+EOF
+    play qwen 1 --server 60 --stdout-early "$(oc_start S m1)" --hold
+    ext run --cli qwen --run-dir "$RUN" --limit 10s
+    if [ "$row" = status ]; then rmdir "$f"; fi
+    assert_eq "$rc" 21 "$CASE_NAME: rc"
+    assert_eq "$OUT" "qwen: runner_failure ($what" "$CASE_NAME: summary"
+    assert_lacks "$ERR" "Is a directory" "$CASE_NAME: no unprefixed error line"
+    assert_eq "$(alive_yn "$(callf qwen 1 pid)")" no "$CASE_NAME: the CLI is gone"
+    server_gone qwen 1 "$CASE_NAME"
+    assert_nofile "$RUN/qwen.lock" "$CASE_NAME: no lock"
+done
 
 # ---------------------------------------------------------------------------
 # The skill text pinned to the runner: SKILL.md's outcome table, every command

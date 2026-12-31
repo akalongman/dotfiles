@@ -77,12 +77,12 @@ HAS_ANSWER=0 ANSWER_TEXT=''
 }
 
 # Test knobs, with their defaults.
-EXT_RUN_GRACE="${EXT_RUN_GRACE:-10s}"                   # timeout's kill grace; the stop's wait after TERM, for the group and then the session
-EXT_RUN_KILL_WAIT="${EXT_RUN_KILL_WAIT:-5s}"            # the stop's wait after KILL, for the group and then the session
+EXT_RUN_GRACE="${EXT_RUN_GRACE:-10s}"                   # timeout's kill grace; the stop's wait after TERM, for the group, then the session, then OpenCode's private server; also the time that server has to leave on its own
+EXT_RUN_KILL_WAIT="${EXT_RUN_KILL_WAIT:-5s}"            # the stop's wait after KILL, for the group, then the session, then the server
 EXT_RUN_PREFLIGHT_LIMIT="${EXT_RUN_PREFLIGHT_LIMIT:-1m}" # limit of a preflight command
 EXT_RUN_POLL="${EXT_RUN_POLL:-1}"                       # seconds between looks at a running command
 EXT_RUN_START_WAIT="${EXT_RUN_START_WAIT:-5}"           # seconds for a started command to record its group
-GRACE_US=0 KILL_WAIT_US=0 START_WAIT_US=0               # the three waits in microseconds
+GRACE_US=0 KILL_WAIT_US=0 START_WAIT_US=0 POLL_US=0     # the three waits and the poll in microseconds
 
 # The shell every CLI command is started through (the plan's "How a CLI
 # command is started"). It records its own pid, the leader of its new group,
@@ -111,10 +111,13 @@ T_ERROR_SEEN=false T_ERROR='' T_ASK_REFUSED=false # OpenCode: an error event and
 GID=''                        # the group read from the gid file
 CANCEL_SIG=''                 # the signal that set CANCEL: TERM, HUP or INT
 C_EXIT='' C_WALL='' C_WALL_US=0 C_END_US=0 C_PGID='' C_SIGNALLED=false # the last command run_cmd ran; C_END_US is when it ended
-C_STUCK=false C_STUCK_MSG=''  # a process of its group or session outlived the kill, and the message that says so
+C_STUCK=false C_STUCK_MSG=''  # a process of its group or session, or its private server, outlived the kill, and the message that says so
 STOP_WHAT='' SESSION_PIDS=()  # where stop_cmd found a survivor; the live processes session_alive found
 STOP_WHY='' PS_FAILED=0       # why that stop failed; 1 when the last look at the process table failed: ps could not list the processes, or its table could not be read
 STOP_FAILED=''                # the finalizer's first step: the message of a stop that failed
+SERVERS=() UNRECORDED=''      # OpenCode's private server, "<pid> <start time>" per process: those a stop still has to see gone, and the one that could not be written to <p>.lock/server
+P_SID='' P_START=''           # the session and the start time proc_stat read
+PAUSE=''                      # the seconds run_cmd sleeps before its next look at the command
 A_BASE='' A_CREATES=0         # the running attempt's file base; 1 when it creates the session (first1, or a continue that starts afresh)
 LIVE_HANDLE=''                # the handle the running attempt's files showed; only a running status carries it
 A_EXIT='' A_WALL='' A_PGID='' A_SIGNALLED=false A_DEADLINE=false A_END_US=0 # the last attempt
@@ -562,8 +565,120 @@ stop_session() { # sid [term]: its live processes, as stop_group does a group: T
     return 1
 }
 
-stop_cmd() { # pgid [term]: a started command's group, then the session it leads; 1 when a process outlived the kill or ps could not show it gone, with STOP_WHAT naming where and STOP_WHY why
-    local seen=0
+# OpenCode's private server. `opencode run` starts one, `opencode serve
+# --stdio`, as its child in a session of its own, and so does each helper
+# command but --version; the stop of the command's group and session does not
+# reach it. It ends by itself once the command has gone, as a rule within a
+# second. While the command runs the runner records it in <p>.lock/server, by
+# its place in the process tree and never by a name, and once the command has
+# ended it waits for the recorded process, or stops it.
+
+proc_stat() { # pid: sets P_SID and P_START, the process's session and its start time in ticks since boot, which no change of the clock moves; 1 when it is gone or a zombie
+    local - IFS=$' \t\n' s='' f=()
+    P_SID='' P_START=''
+    # One read, so what it sets belongs to one process; a file that vanishes
+    # before or during it leaves the text empty.
+    { IFS= read -r -d '' s < "/proc/$1/stat"; } 2>/dev/null
+    # Field 2 is the command's name in parentheses, which can hold blanks and
+    # parentheses itself, so the fields are counted from the last ")": the
+    # state is field 3, the session field 6, the start time field 22. The
+    # shell splits them itself, as in one_line.
+    set -f
+    # shellcheck disable=SC2206  # the split is the point
+    f=(${s##*)})
+    case "${f[0]:-}" in '' | Z | X) return 1 ;; esac
+    P_SID="${f[3]:-}" P_START="${f[19]:-}"
+    [ -n "$P_START" ]
+}
+
+server_look() { # pgid: records every process whose parent is the CLI, the child of the timeout that leads the group, and whose session is not the CLI's; a ps that fails, or a table that cannot be read, records nothing, and the next look tries again
+    local out p pp s c
+    local -A parent=() session=()
+    # As in the stops: under pid 0 or 1 the rule would fit the services of
+    # the whole machine.
+    case "$1" in '' | *[!0-9]* | 0 | 1) return 0 ;; esac
+    out="$(ps -A -o pid=,ppid=,sid= 2>/dev/null)" || return 0
+    # The redirection can fail as in group_alive; nothing is recorded then.
+    while read -r p pp s; do
+        if [ -n "$s" ]; then parent[$p]="$pp" session[$p]="$s"; fi
+    done 2>/dev/null <<< "$out"
+    for p in "${!parent[@]}"; do
+        c="${parent[$p]}"
+        if [ "${parent[$c]:-}" = "$1" ] && [ "${session[$p]}" != "${session[$c]}" ]; then
+            record_server "$p" "${session[$p]}"
+        fi
+    done
+}
+
+record_server() { # pid sid: adds the process to <p>.lock/server, one line "<pid> <start time>", unless it is there; a record that cannot be written ends the run as runner_failure, and the finalizer stops this process too
+    local l line
+    # The pid can have passed to another process since ps listed it. The
+    # session narrows that window: a process that took the pid over is in
+    # another one, unless it has just made a session of its own.
+    proc_stat "$1" && [ "$P_SID" = "$2" ] || return 0
+    line="$1 $P_START"
+    read_servers
+    for l in "${SERVERS[@]}"; do
+        if [ "$l" = "$line" ]; then return 0; fi
+    done
+    if { printf '%s\n' "$line" >> "$LOCK/server"; } 2>/dev/null; then return 0; fi
+    UNRECORDED="$line"
+    end_as runner_failure "cannot write $LOCK/server"
+}
+
+read_servers() { # sets SERVERS to the processes <p>.lock/server names, and the one that could not be written there
+    local l
+    SERVERS=()
+    if [ -f "$LOCK/server" ]; then
+        while read -r l; do
+            if [[ $l =~ ^[1-9][0-9]*\ [0-9]+$ ]]; then SERVERS+=("$l"); fi
+        done < "$LOCK/server"
+    fi 2>/dev/null
+    if [ -n "$UNRECORDED" ]; then SERVERS+=("$UNRECORDED"); fi
+}
+
+server_runs() { # "<pid> <start time>": the recorded process still runs, by /proc alone, so a ps that fails does not keep the runner from stopping it; a pid that passed to another process shows another start time
+    proc_stat "${1% *}" && [ "$P_START" = "${1#* }" ]
+}
+
+signal_servers() { # TERM|KILL: to every process of SERVERS that still runs; the look right before each signal narrows the window in which the pid could pass to another process
+    local l
+    for l in "${SERVERS[@]}"; do
+        if server_runs "$l"; then kill -"$1" "${l% *}" 2>/dev/null; fi
+    done
+}
+
+servers_gone_within() { # microseconds: true once no process of SERVERS runs, false when the time ran out; SERVERS keeps those that run
+    local end l left
+    now_us
+    end=$((NOW + $1))
+    while :; do
+        left=()
+        for l in "${SERVERS[@]}"; do
+            if server_runs "$l"; then left+=("$l"); fi
+        done
+        SERVERS=("${left[@]}")
+        [ "${#SERVERS[@]}" -gt 0 ] || return 0
+        now_us
+        [ "$NOW" -lt "$end" ] || return 1
+        sleep 0.1
+    done
+}
+
+stop_servers() { # [term]: the recorded servers: without term first the grace period to leave on their own, then TERM, the grace period, KILL, the wait after it; 1 when one outlived it, SERVERS then naming it
+    read_servers
+    if [ "${1:-}" != term ]; then servers_gone_within "$GRACE_US" && return 0; fi
+    # TERM comes before KILL in every case: on TERM OpenCode ends the shell
+    # commands of the model, which run in sessions of their own under the
+    # server.
+    signal_servers TERM
+    servers_gone_within "$GRACE_US" && return 0
+    signal_servers KILL
+    servers_gone_within "$KILL_WAIT_US"
+}
+
+stop_cmd() { # pgid [term]: a started command's group, then the session it leads, then its recorded private server; 1 when a process outlived the kill or ps could not show it gone, with STOP_WHAT naming where and STOP_WHY why
+    local seen=0 l
     STOP_WHAT='' PS_FAILED=0
     # A stop that failed ended on a look at the table that counted the group
     # or the session alive: one that showed a live process names a survivor,
@@ -576,6 +691,10 @@ stop_cmd() { # pgid [term]: a started command's group, then the session it leads
     if ! stop_session "$@"; then
         STOP_WHAT="${STOP_WHAT:+$STOP_WHAT and }session $1"
         if [ "$PS_FAILED" = 0 ]; then seen=1; fi
+    fi
+    if ! stop_servers "${2:-}"; then
+        for l in "${SERVERS[@]}"; do STOP_WHAT="${STOP_WHAT:+$STOP_WHAT and }private server ${l% *}"; done
+        seen=1
     fi
     STOP_WHY='a process outlived the kill'
     if [ -n "$STOP_WHAT" ] && [ "$seen" = 0 ]; then STOP_WHY='ps could not list the processes'; fi
@@ -599,7 +718,7 @@ read_gid() { # sets GID from <p>.lock/gid when it is a regular file that is not 
     GID="$v"
 }
 
-stop_active() { # the finalizer's first step: the job, and the group and session the gid file names; sets STOP_FAILED when that stop failed
+stop_active() { # the finalizer's first step: the job, the group and session the gid file names, and the recorded private server; sets STOP_FAILED when that stop failed
     if job_running "$ACTIVE_JOB"; then kill -KILL "$ACTIVE_JOB" 2>/dev/null; fi
     if read_gid && ! stop_cmd "$GID" term; then
         STOP_FAILED="could not stop $STOP_WHAT: $STOP_WHY"
@@ -609,17 +728,34 @@ stop_active() { # the finalizer's first step: the job, and the group and session
     ACTIVE_JOB=''
 }
 
+server_pause() { # start: sets PAUSE to the seconds until the next look at a command that starts a private server and was let go at that time
+    local p
+    # The usual polls come at the multiples of EXT_RUN_POLL after the start, so
+    # the end of the command is seen no later than without the watch. Until a
+    # server is recorded, and for the first ten seconds at most, a look comes
+    # every 0.1 s between them: a helper command ends within its first second,
+    # and its server is there from about 0.1 s on. That narrows the window in
+    # which a server goes unrecorded and does not close it.
+    now_us
+    p=$((POLL_US - (NOW - $1) % POLL_US))
+    if [ "$p" -gt 100000 ] && [ $((NOW - $1)) -lt 10000000 ] && [ ! -s "$LOCK/server" ]; then p=100000; fi
+    printf -v PAUSE '%d.%06d' $((p / 1000000)) $((p % 1000000))
+}
+
 run_cmd() { # limit stdout stderr stdin program argv...: the one way the runner starts a CLI command; sets the C_ variables
     local limit="$1" out="$2" err="$3" in="$4" gidf="$LOCK/gid" what g t0 t1 end stuck=0 late='' ended=0 st why
+    local f watch=0 begun
     shift 4
     what="${1##*/}${2:+ $2}"
-    C_EXIT='' C_WALL='' C_WALL_US=0 C_END_US=0 C_PGID='' C_SIGNALLED=false C_STUCK=false C_STUCK_MSG=''
+    C_EXIT='' C_WALL='' C_WALL_US=0 C_END_US=0 C_PGID='' C_SIGNALLED=false C_STUCK=false C_STUCK_MSG='' UNRECORDED=''
+    # Every OpenCode command but --version starts a private server.
+    if [ "$KIND" = opencode ] && [ "${2:-}" != --version ]; then watch=1; fi
     # Nothing starts once a signal has arrived.
     end_if_cancelled "before $what started"
-    rm -f -- "$gidf" "$gidf.go" 2>/dev/null
-    if [ -e "$gidf" ] || [ -L "$gidf" ] || [ -e "$gidf.go" ] || [ -L "$gidf.go" ]; then
-        end_helper_failure runner_failure "cannot clear $gidf before starting $what"
-    fi
+    rm -f -- "$gidf" "$gidf.go" "$LOCK/server" 2>/dev/null
+    for f in "$gidf" "$gidf.go" "$LOCK/server"; do
+        if [ -e "$f" ] || [ -L "$f" ]; then end_helper_failure runner_failure "cannot clear $f before starting $what"; fi
+    done
     # The command's output files are made here, so that one that cannot be
     # written is named as such; the job's own redirection would fail before
     # the start and look like a start that recorded no group.
@@ -680,16 +816,28 @@ run_cmd() { # limit stdout stderr stdin program argv...: the one way the runner 
     # stopped below.
     if [ "$CANCEL" = 0 ]; then
         { : > "$gidf.go"; } 2>/dev/null || end_as runner_failure "cannot write $gidf.go"
+        now_us
+        begun="$NOW"
         # The loop is left at the next poll after a signal; the hook may end
-        # the run, and the finalizer then stops the command.
+        # the run, and the finalizer then stops the command. The look for a
+        # server therefore comes before the hook.
         while job_running "$ACTIVE_JOB"; do
             [ "$CANCEL" = 1 ] && break
+            if [ "$watch" = 1 ]; then server_look "$g"; fi
             if [ -n "$POLL_HOOK" ]; then "$POLL_HOOK"; fi
-            sleep "$EXT_RUN_POLL"
+            PAUSE="$EXT_RUN_POLL"
+            if [ "$watch" = 1 ]; then server_pause "$begun"; fi
+            sleep "$PAUSE"
         done
     fi
     if [ "$CANCEL" = 1 ]; then
         C_SIGNALLED=true
+        # A signal to the runner's whole process group can have stopped the
+        # ps of the last look, and one between two looks leaves a server
+        # started since unseen; so one more, while the CLI is there to
+        # know its children by. Once the job has ended, the group's id could
+        # be another process's.
+        if [ "$watch" = 1 ] && job_running "$ACTIVE_JOB"; then server_look "$g"; fi
         stop_cmd "$g" term || stuck=1
         if [ "$stuck" = 1 ] && job_running "$ACTIVE_JOB"; then kill -KILL "$ACTIVE_JOB" 2>/dev/null; fi
         wait "$ACTIVE_JOB"
@@ -701,9 +849,9 @@ run_cmd() { # limit stdout stderr stdin program argv...: the one way the runner 
         C_EXIT=$?
         now_us
         t1="$NOW"
-        # Whatever the command left in its group or its session is stopped
-        # too; the job is reaped, so the finalizer would only stop them from
-        # here on.
+        # Whatever the command left in its group or its session, and its
+        # private server, is stopped too; the job is reaped, so the finalizer
+        # would only stop them from here on.
         stop_cmd "$g" || stuck=1
     fi
     ACTIVE_JOB=''
@@ -716,10 +864,10 @@ run_cmd() { # limit stdout stderr stdin program argv...: the one way the runner 
     fi
 }
 
-after_preflight_cmd() { # what: after a preflight command, a process of its group or session that outlived the kill ends the run as runner_failure, a signal as cancelled
+after_preflight_cmd() { # what: after a preflight command, a process of its group or session, or its private server, that outlived the kill ends the run as runner_failure, a signal as cancelled
     if [ "$C_STUCK" = true ]; then end_as runner_failure "$C_STUCK_MSG"; fi
     # Also a signal that arrived after the command's last poll, while it was
-    # reaped and its group and session stopped.
+    # reaped and its group, session and server stopped.
     end_if_cancelled "during $1"
 }
 
@@ -751,8 +899,8 @@ finalize() {
     trap - EXIT
     FINALIZING=1
     progress_clear
-    # A command still running: the job, and the group and session the gid
-    # file names.
+    # A command still running: the job, the group and session the gid file
+    # names, and the recorded private server.
     if [ -n "$ACTIVE_JOB" ]; then stop_active; fi
     if [ -z "$OUTCOME" ]; then
         # The trap's status is the last one bash saw: an exit's own after a
@@ -904,19 +1052,20 @@ check_ground() {
         end_helper_failure prerequisite_failed "jq 1.7 or later is needed: $(type -P jq) does not take --raw-output0"
     fi
     # Every stop of a started command reads the process table, and one that
-    # cannot be read counts as a process still alive. One look here, with
-    # the columns the stops read, so that such a ps stops every invocation
-    # before anything starts and not after the first command it started.
-    ps_lists || end_helper_failure prerequisite_failed "a ps that lists the processes is needed: $(type -P ps) -A -o pid=,pgid=,sid=,stat= does not show the runner's own process"
+    # cannot be read counts as a process still alive; the look for OpenCode's
+    # private server reads it too. One look here, with the columns they read,
+    # so that such a ps stops every invocation before anything starts and not
+    # after the first command it started.
+    ps_lists || end_helper_failure prerequisite_failed "a ps that lists the processes is needed: $(type -P ps) -A -o pid=,ppid=,pgid=,sid=,stat= does not show the runner's own process"
     check_knobs
     # After the knobs, whose check finds an awk that does not work.
     followup_read
 }
 
-ps_lists() { # step 2: ps lists the processes, the runner's own among them, with every column the stops read
+ps_lists() { # step 2: ps lists the processes, the runner's own among them, with every column the stops and the look for a server read
     local out p st
-    out="$(ps -A -o pid=,pgid=,sid=,stat= 2>/dev/null)" || return 1
-    while read -r p _ _ st; do
+    out="$(ps -A -o pid=,ppid=,pgid=,sid=,stat= 2>/dev/null)" || return 1
+    while read -r p _ _ _ st; do
         if [ "$p" = "$$" ] && [ -n "$st" ]; then return 0; fi
     done <<< "$out"
     return 1
@@ -940,6 +1089,9 @@ check_knobs() { # the test knobs: three durations and two plain numbers of secon
     KILL_WAIT_US="$US"
     to_us "$EXT_RUN_START_WAIT" || end_as prerequisite_failed "cannot convert EXT_RUN_START_WAIT"
     START_WAIT_US="$US"
+    to_us "$EXT_RUN_POLL" || end_as prerequisite_failed "cannot convert EXT_RUN_POLL"
+    # At least one, since server_pause divides by it.
+    POLL_US=$((US > 0 ? US : 1))
 }
 
 # ---------------------------------------------------------------------------
@@ -2196,9 +2348,9 @@ run_attempt() { # phase n limit: one attempt with PROGRAM, ARGV and STDIN_FILE; 
             if [ "$C_WALL_US" -ge "$US" ]; then A_DEADLINE=true; fi
             ;;
     esac
-    # A process of the group or the session outlived the kill and may still
-    # write to the attempt's files: the attempt is recorded as measured, not
-    # classified, and no answer is taken from it.
+    # A process of the group or the session, or the private server, outlived
+    # the kill and may still write to the attempt's files: the attempt is
+    # recorded as measured, not classified, and no answer is taken from it.
     if [ "$C_STUCK" = true ]; then
         record_unclassified "$1" "$2"
         end_as runner_failure "$C_STUCK_MSG"
@@ -2647,9 +2799,9 @@ do_run() {
     classify first 1
     record_attempt first 1
     take_session first 1
-    # run_cmd has stopped the attempt's group and session; had a process
-    # outlived the kill, run_attempt would have ended the run and no resume
-    # would start.
+    # run_cmd has stopped the attempt's group, session and private server; had
+    # a process outlived the kill, run_attempt would have ended the run and no
+    # resume would start.
     if resume_due; then do_resume "$VERDICT"; fi
     end_with_verdict
 }
