@@ -16,7 +16,8 @@ TIDY="${TMUX_TIDY_UNDER_TEST:-$HERE/../tmux-tidy}"
 # shim first on PATH pins the socket and skips ~/.tmux.conf. For the cases
 # about a tmux that fails it can also answer and then fail (SHIM_FAIL names
 # the command), not carry it out at all (SHIM_REFUSE), never answer
-# (SHIM_HANG), let a session join the group
+# (SHIM_HANG), carry it out and not say so in time (SHIM_LATE), let a session
+# join the group
 # right after a listing of the sessions (SHIM_JOIN, and SHIM_NAME for its
 # name), or after the command rename the session acme (SHIM_RENAME) or end the
 # session acme_9 (SHIM_END). For the kill it can keep the answer about one
@@ -40,6 +41,7 @@ case " \$* " in
     *" \${SHIM_FAIL:-no command} "*) real "\$@"; exit 1 ;;
     *" \${SHIM_REFUSE:-no command} "*) exit 1 ;;
     *" \${SHIM_HANG:-no command} "*) exec sleep 30 ;;
+    *" \${SHIM_LATE:-no command} "*) real "\$@"; exec sleep 5 ;;
     *" \${SHIM_JOIN:-no command} "*) real "\$@" && real new-session -d -t =acme -s "\${SHIM_NAME:-other}"; exit ;;
     *" \${SHIM_RENAME:-no command} "*) real "\$@" && real rename-session -t =acme other; exit ;;
     *" \${SHIM_END:-no command} "*) real "\$@" && real kill-session -t =acme_9; exit ;;
@@ -51,7 +53,7 @@ EOF
 chmod +x "$T/bin/tmux"
 export PATH="$T/bin:$PATH" SHELL=/bin/sh XDG_RUNTIME_DIR="$T" LC_ALL=C.UTF-8 TMUX_TIDY_QUIET=2
 unset TMUX TMUX_PANE TMUX_TIDY_MARK TMUX_TIDY_MAX TMUX_TIDY_TEST_HOOK
-unset SHIM_LOG SHIM_FAIL SHIM_REFUSE SHIM_HANG SHIM_JOIN SHIM_NAME SHIM_RENAME SHIM_END SHIM_SWALLOW SHIM_LIE
+unset SHIM_LOG SHIM_FAIL SHIM_REFUSE SHIM_HANG SHIM_LATE SHIM_JOIN SHIM_NAME SHIM_RENAME SHIM_END SHIM_SWALLOW SHIM_LIE
 if [ ! -x "$T/bin/tmux" ] || [ "$(command -v tmux)" != "$T/bin/tmux" ]; then
     echo "tmux-tidy.test.sh: the tmux shim is not in place; refusing to run against the live tmux server" >&2
     exit 1
@@ -1045,7 +1047,7 @@ lay_out() { # key columns shown-number number...
     note_panes "$1"
     open_client "${1}_1" "$T/$1.drawn" "$2"
 }
-KEYED=(acme acme-two acme-runs acme-one acme-moved acme-twice)
+KEYED=(acme acme-two acme-runs acme-one acme-late acme-moved acme-twice)
 tmux new-session -d -s bravo -x 80 -y 23 "${IDLE[@]}"
 note_panes bravo
 given HOME "$T/key_home"
@@ -1057,6 +1059,7 @@ lay_out acme 62 80 $(seq 1 2 79)
 lay_out acme-two 80 3 1 5 8
 lay_out acme-runs 80 12 1 2 3 8 10 11
 lay_out acme-one 80 1 8
+lay_out acme-late 80 1 2
 lay_out acme-moved 80 4 1 2 3
 lay_out acme-twice 80 4 1 2 3
 tmux set-option -g base-index 1
@@ -1121,13 +1124,37 @@ assert_eq "$(bottom acme-two | grep -c -F close)" "0" "a second press: the quest
 strike y
 assert_ok "a second press: a y after it is typed into the pane" within typed_in '❯ Xy'
 strike C-u
-exec 8>"$T/tmux-attach-acme-two.lock"
-flock -n 8
+# The lock is taken once the question stands, so the answer's run waits for it.
+busy='tmux-tidy: the project is busy, nothing closed'
+lock_file=$T/tmux-attach-acme-two.lock
+lock_waited_for() { grep -q -e "-> FLOCK .*:$(stat -c %i "$lock_file") " /proc/locks; }
 strike C-b X
-shows "$two" "the key, with the lock held: it asks"
+shows "$two" "the key: it asks, and the lock is free"
+assert_ok "the key: while the question stands nothing holds the lock" flock -n "$lock_file" true
+exec 8>"$lock_file"
+flock -n 8
 strike y
-shows 'tmux-tidy: the project is busy, nothing closed' "the key, y with the lock held"
+shows "$busy" "the key, y with the lock held"
 exec 8>&-
+# A press while the answer's run is at work: that run's message would hide a
+# second question, and a key would still answer it. So there is none.
+strike C-b X
+shows "$two" "a press during a closing run: the question of the first"
+exec 8>"$lock_file"
+flock -n 8
+asked=$(grep -c ' confirm-before ' "$T/calls") said_before=$(messages | wc -l)
+strike y
+assert_ok "precondition: the closing run waits for the lock" within lock_waited_for
+strike C-b X
+both_said() { [ "$(messages | wc -l)" = $((said_before + 2)) ]; }
+assert_ok "a press during a closing run: each of the two runs says something" within both_said
+shows "$busy" "a press during a closing run: the client is told"
+assert_eq "$(messages | head -n 2 | sort -u)" "$busy" "a press during a closing run: both say that the project is busy"
+assert_eq "$(grep -c ' confirm-before ' "$T/calls")" "$asked" "a press during a closing run: no second question"
+exec 8>&-
+strike y
+assert_ok "a press during a closing run: a y after it is typed into the pane" within typed_in '❯ y'
+strike C-u
 given SHIM_FAIL list-windows
 strike C-b X
 shows 'tmux-tidy: cannot read tmux, nothing closed' "the key: tmux fails at list-windows"
@@ -1193,6 +1220,21 @@ printf 'under the message\r\n' > "$(tmux display-message -p -t "${SHOWN[acme-one
 sleep 2
 assert_ok "a message: what the pane writes is drawn while it stands" drew 'under the message'
 shows "$nothing" "a message: it still stands after two seconds"
+
+# tmux takes the question and does not say so in time. That is no refusal: a
+# message would hide the question, and a key would still answer it.
+at acme-late
+late='close 1 idle shell of acme-late (2)? (y/n)'
+given SHIM_LATE confirm-before
+strike C-b X
+shows "$late" "tmux takes the question and does not answer in time: it stands"
+sleep 2
+shows "$late" "tmux takes the question and does not answer in time: nothing is put over it"
+assert_eq "$(messages)" "" "tmux takes the question and does not answer in time: nothing is said"
+given SHIM_LATE
+strike y
+shows 'closed 1, kept 0' "tmux takes the question and does not answer in time: a y answers it"
+assert_eq "$(numbered)" "1:${SHOWN[acme-late]}" "tmux takes the question and does not answer in time: the window is closed"
 
 # Between the question and the answer: a window goes, so that the others have
 # other numbers. Then one gets another shell, just as idle and quiet.
@@ -1271,6 +1313,8 @@ ask "$gen" "${client[@]}" "$(tmux display-message -p -t =bravo: '#{session_id}')
 assert_eq "$(outcome) $told" "0 [] 0 tmux-tidy: no idle shells to close in bravo (1.group)" "ask: a project without a group"
 SHIM_FAIL=display-message ask "$gen" "${client[@]}" "$sid" "$shown"
 assert_eq "$(outcome) $told" "0 [] 0 tmux-tidy: no idle shells to close in acme-one (1.unread)" "ask: the members of the group cannot be read"
+XDG_RUNTIME_DIR="$T/nosuch" ask "$gen" "${client[@]}" "$moved_sid" "$shown"
+assert_eq "$(outcome) $told" "0 [] 0 tmux-tidy: the lock cannot be opened, nothing closed" "ask: the lock cannot be opened"
 ask "$gen" "${client[@]}" acme-one "$shown"
 assert_eq "$(outcome) $told" "0 [] 0 tmux-tidy: bad arguments for --ask, nothing closed" "ask: a bad argument"
 wrong_ask() { # prints what did not end in silence; each argument in turn is a bad one

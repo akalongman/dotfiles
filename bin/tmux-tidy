@@ -415,8 +415,9 @@ tidy_client() {
 
 # tidy_tell name pid created text: the text on that client's status line, as
 # long as it is still that client. It is the only trace of a run, so it stands
-# for four seconds and not for tmux's 0.75; a key typed meanwhile ends it and
-# still reaches the pane. -C has the pane drawn under it, which would
+# for four seconds and not for tmux's 0.75. A key typed meanwhile ends it and
+# still reaches the pane, unless a question stands: the message hides that, and
+# the key answers it. -C has the pane drawn under the message, which would
 # otherwise stand still for as long.
 tidy_tell() {
     tidy_client "$1" "$2" "$3" >/dev/null || return 0
@@ -472,6 +473,20 @@ tidy_close() {
     return "$status"
 }
 
+# tidy_lock key seconds: takes the lock of that project, the file tmux-attach
+# and tmux-reap lock, on descriptor 9, and waits for it that long at most (0:
+# not at all). The caller closes the descriptor. Prints why it was not taken,
+# with status 1.
+tidy_lock() {
+    if ! { exec 9>"${XDG_RUNTIME_DIR:-/tmp}/tmux-attach-$1.lock"; } 2>/dev/null; then
+        echo 'the lock cannot be opened, nothing closed'
+        return 1
+    elif ! flock -w "$2" 9; then
+        echo 'the project is busy, nothing closed'
+        return 1
+    fi
+}
+
 # tidy_close_windows gen client client-pid client-created session-id tuple...:
 # checks the arguments, takes the project's lock and has the windows closed.
 # Prints the outcome in one line, and leaves descriptor 9, which the lock is
@@ -510,15 +525,8 @@ tidy_close_windows() {
         return 3
     fi
 
-    # The file tmux-attach and tmux-reap lock for this project.
     key=${name%%_*}
-    if ! { exec 9>"${XDG_RUNTIME_DIR:-/tmp}/tmux-attach-$key.lock"; } 2>/dev/null; then
-        echo 'the lock cannot be opened, nothing closed'
-        return 3
-    elif ! flock -w 2 9; then
-        echo 'the project is busy, nothing closed'
-        return 3
-    fi
+    tidy_lock "$key" 2 || return 3
     tidy_close_locked
 }
 tidy_unread() { echo 'tmux or the processes could not be read, nothing closed'; }
@@ -705,10 +713,21 @@ tidy_question() {
 
     printf -v words " '%s'" "$gen" "${client[@]}" "$sid" "${tuples[@]}"
     tidy_hook asked "$pressed"
+    # What a closing run has to say would be drawn over the question and hide
+    # it, while a key would still answer it. So none is put while the project's
+    # lock is held. That narrows the window and does not close it: a closing run
+    # lets the lock go before its report is shown.
+    tidy_lock "$TIDY_KEY" 0 || return
+    exec 9>&-
     # tmux reads a % in a question as part of a time, unless it is doubled.
     tidy_tmux confirm-before -b -t "${client[0]}" -p "${question//\%/%%}" \
-        "run-shell -b \"exec >/dev/null 2>&1; ~/bin/tmux-tidy --close --key$words; exit 0\"" >/dev/null \
-        || echo 'tmux did not take the question, nothing closed'
+        "run-shell -b \"exec >/dev/null 2>&1; ~/bin/tmux-tidy --close --key$words; exit 0\"" >/dev/null
+    case $? in
+        # No answer in time is no refusal. tmux takes the question later, and it
+        # then shows by itself.
+        0|124) ;;
+        *) echo 'tmux did not take the question, nothing closed' ;;
+    esac
 }
 
 # tidy_ranges number...: the numbers, which are in rising order, with runs of
