@@ -224,6 +224,11 @@ branch, branch first" behavior.
   go-ahead in their words, then rerun the same checked command; hand over a
   `! bash <path>` script only if it is blocked again (2026-10-10, v0.3.0;
   2026-10-13, a staging merge).
+- Almost every project releases by a merge into a `staging` or a
+  `production` branch, and the pipeline on that branch deploys to that
+  environment. Before proposing how a project is released, read a sibling
+  project's pipeline file and lead with that shape; name any departure and
+  its reason (2026-12-31).
 
 ## Encrypted paths (git-crypt)
 
