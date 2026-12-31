@@ -668,9 +668,10 @@ servers_gone_within() { # microseconds: true once no process of SERVERS runs, fa
 stop_servers() { # [term]: the recorded servers: without term first the grace period to leave on their own, then TERM, the grace period, KILL, the wait after it; 1 when one outlived it, SERVERS then naming it
     read_servers
     if [ "${1:-}" != term ]; then servers_gone_within "$GRACE_US" && return 0; fi
-    # TERM comes before KILL in every case: on TERM OpenCode ends the shell
-    # commands of the model, which run in sessions of their own under the
-    # server.
+    # TERM comes before KILL in every case: on TERM OpenCode ends what the
+    # server started, a search of the model's for example, each in a session
+    # of its own. A KILL leaves that to end by itself, and the runner looks
+    # for nothing below the server.
     signal_servers TERM
     servers_gone_within "$GRACE_US" && return 0
     signal_servers KILL

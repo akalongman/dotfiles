@@ -4610,7 +4610,7 @@ oc_grants() { # key k: the read agent's external_directory in that invocation's 
 
 # The read agent's rules by key, in the order OpenCode applies them: a deny of
 # everything, then what is opened again.
-OC_RULE_KEYS='["*","read","glob","grep","bash","external_directory"]'
+OC_RULE_KEYS='["*","read","glob","grep","external_directory"]'
 
 oc_rule_keys() { # key k: the keys of the read agent's permission object in that invocation's config, in order
     oc_config "$1" "$2" | jq -c '.agent["ext-read"].permission | keys_unsorted' 2>/dev/null
@@ -4658,6 +4658,10 @@ answering codex 1
 ext run --cli codex --run-dir "$RUN"
 assert_eq "$(callf codex 1 env.json | jq -r .OPENCODE_CONFIG)" "$CASE/caller/oc.json" "oc-env: Codex is started with the caller's variable as it was"
 
+# What the read agent is told: its three tools, that it has no shell, and that
+# git's part of a task is in files.
+OC_READ_PROMPT='You answer from the files you are pointed at, with three tools: read, glob and grep. You have no shell, and no tool that changes a file, reaches the web or starts another agent. What the task needs of git (a log, a diff, a blame) is in a file it names. When something you need is not in the files, or a command would have settled a question, say what is missing or which command, and what you expected, instead of guessing. Do not modify any files and do not run experiments.'
+
 new_case oc-shipped-agents
 assert_eq "$(ls -A "$SKILL/opencode")" read-agent.json "oc-shipped-agents: the read agent alone"
 assert_nofile "$SKILL/opencode/edit-agent.json" "oc-shipped-agents: no edit agent"
@@ -4668,8 +4672,10 @@ assert_eq "$(jq -c .read <<< "$x")" '{"*":"allow","*.env":"deny","*.env.*":"deny
     "oc-shipped-agents: file reads, without the .env files"
 assert_eq "$(jq -c '[.glob, .grep, .external_directory]' <<< "$x")" '["allow","allow","deny"]' \
     "oc-shipped-agents: the two search tools, and no outside directory"
-assert_eq "$(jq -c '.bash | to_entries[0] | [.key, .value]' <<< "$x")" '["*","deny"]' \
-    "oc-shipped-agents: the shell list begins with a deny of everything"
+assert_eq "$(jq -c '[has("bash"), has("shell")]' <<< "$x")" '[false,false]' "oc-shipped-agents: no rule opens a shell"
+assert_eq "$(jq -c '[to_entries[] | select(.value | type == "object") | .key]' <<< "$x")" '["read"]' \
+    "oc-shipped-agents: file reads alone have patterns, so no value holds a shell command's"
+assert_eq "$(jq -r '.agent["ext-read"].prompt' "$SKILL/opencode/read-agent.json")" "$OC_READ_PROMPT" "oc-shipped-agents: the prompt"
 
 # OpenCode has no edit level: an alias and a full model id are refused before
 # anything is written or started.
@@ -5613,8 +5619,12 @@ assert_eq "$(ncalls agents)" 3 "resolved-ok: with a resume: two more looks"
 
 # Each row is one way in which the listing differs, with what the message says
 # of it. Rule 1 is the deny of everything, rules 2 to 5 are the read rules, 6
-# and 7 glob and grep, and 8 begins the shell list.
+# and 7 glob and grep, and 8 is the deny of every outside directory. The deny
+# of everything is all that closes the shell, so an allow of it is refused at
+# each place behind that rule: right after it, between the runner's rules, and
+# after them.
 for row in missing-agent twice no-permissions no-deny-all deny-all-before rule-changed rule-order rule-missing rule-odd \
+    shell-allow-first shell-allow-between shell-allow-after \
     allow-after ask-after odd-after null-after long-after control-after system-differs system-missing; do
     new_case "resolved-$row"
     case "$row" in
@@ -5626,7 +5636,10 @@ for row in missing-agent twice no-permissions no-deny-all deny-all-before rule-c
             # A user's own deny of everything: the first one counts.
             f='ext(.permissions |= [rule("*"; "*"; "deny")] + .)' what='rule 2 is * * allow, expected read * allow'
             ;;
-        rule-changed) f='ext(.permissions[8].effect = "allow")' what='rule 8 is shell * allow, expected shell * deny' ;;
+        rule-changed)
+            f='ext(.permissions[8].effect = "allow")'
+            what='rule 8 is external_directory * allow, expected external_directory * deny'
+            ;;
         rule-order)
             f='ext(.permissions |= .[:3] + [.[4], .[3]] + .[5:])'
             what='rule 3 is read *.env.* deny, expected read *.env deny'
@@ -5635,6 +5648,19 @@ for row in missing-agent twice no-permissions no-deny-all deny-all-before rule-c
         rule-odd)
             f='ext(.permissions[6].when = "x")'
             what='rule 6 is {"action":"glob","resource":"*","effect":"allow","when":"x"}, expected glob * allow'
+            ;;
+        shell-allow-first)
+            f='ext(.permissions |= .[:2] + [rule("shell"; "*"; "allow")] + .[2:])'
+            what='rule 2 is shell * allow, expected read * allow'
+            ;;
+        shell-allow-between)
+            f='ext(.permissions |= .[:8] + [rule("shell"; "*"; "allow")] + .[8:])'
+            what='rule 8 is shell * allow, expected external_directory * deny'
+            ;;
+        shell-allow-after)
+            # Right after the runner's rules, with OpenCode's two denies behind it.
+            f='ext(.permissions |= .[:-2] + [rule("shell"; "*"; "allow")] + .[-2:])'
+            what="a rule after the runner's is shell * allow"
             ;;
         allow-after) f='ext(.permissions += [rule("edit"; "*"; "allow")])' what="a rule after the runner's is edit * allow" ;;
         ask-after)
