@@ -22,7 +22,7 @@
 # than one run takes. With --key it says so on the client's status line.
 #
 # tmux-tidy --ask <server> <client> <client pid> <client created> <session id>
-# <window id> is what the key runs (prefix X, in ~/.tmux.conf), with the window
+# <window id> is what the key runs (prefix T, in ~/.tmux.conf), with the window
 # it was pressed in: the dry run's reading, and then a question to that client
 # which names the windows that could be closed. A y runs the closing form for
 # exactly those.

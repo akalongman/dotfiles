@@ -60,9 +60,9 @@ if [ ! -x "$T/bin/tmux" ] || [ "$(command -v tmux)" != "$T/bin/tmux" ]; then
 fi
 # The key's tests press what the owner's own configuration binds: that one line
 # of it is loaded and nothing else of it.
-mapfile -t BINDING < <(grep -E '^bind(-key)? ([^ ]+ )*X ' "$HOME/.tmux.conf")
+mapfile -t BINDING < <(grep -E '^bind(-key)? ([^ ]+ )*T ' "$HOME/.tmux.conf")
 if [ "${#BINDING[@]}" -ne 1 ] || [[ ${BINDING[0]} != *'tmux-tidy --ask '* ]]; then
-    echo "tmux-tidy.test.sh: ~/.tmux.conf does not bind prefix X to tmux-tidy --ask in exactly one line" >&2
+    echo "tmux-tidy.test.sh: ~/.tmux.conf does not bind prefix T to tmux-tidy --ask in exactly one line" >&2
     exit 1
 fi
 # script(1) types the EOF character when its stdin ends; a FIFO opened
@@ -1108,27 +1108,27 @@ two_windows=$(numbered)
 two='close 2 idle shells of acme-two (1 8)? (y/n)'
 given TMUX_TIDY_TEST_HOOK "$T/note"
 : > "$T/points"
-strike C-b X
+strike C-b T
 shows "$two" "the key: the question names the count and the numbers"
 given TMUX_TIDY_TEST_HOOK
 assert_eq "$(grep -v '^scan ' "$T/points")" "asked ${SHOWN[acme-two]}" "the key: the named point before the question, with the window the key was pressed in"
 assert_eq "$(grep -c ' confirm-before ' "$T/calls")" "1" "the key: the script it ran used the shim"
 strike n
 assert_ok "the key, n: the question goes" within drew acme-two
-strike C-b X
+strike C-b T
 shows "$two" "the key, after an n: it asks again"
 # A second press does not ask again: tmux takes the prefix for an answer.
-strike C-b X
-assert_ok "a second press: the X is typed into the pane" within typed_in '❯ X'
+strike C-b T
+assert_ok "a second press: the T is typed into the pane" within typed_in '❯ T'
 assert_eq "$(bottom acme-two | grep -c -F close)" "0" "a second press: the question is gone"
 strike y
-assert_ok "a second press: a y after it is typed into the pane" within typed_in '❯ Xy'
+assert_ok "a second press: a y after it is typed into the pane" within typed_in '❯ Ty'
 strike C-u
 # The lock is taken once the question stands, so the answer's run waits for it.
 busy='tmux-tidy: the project is busy, nothing closed'
 lock_file=$T/tmux-attach-acme-two.lock
 lock_waited_for() { grep -q -e "-> FLOCK .*:$(stat -c %i "$lock_file") " /proc/locks; }
-strike C-b X
+strike C-b T
 shows "$two" "the key: it asks, and the lock is free"
 assert_ok "the key: while the question stands nothing holds the lock" flock -n "$lock_file" true
 exec 8>"$lock_file"
@@ -1138,14 +1138,14 @@ shows "$busy" "the key, y with the lock held"
 exec 8>&-
 # A press while the answer's run is at work: that run's message would hide a
 # second question, and a key would still answer it. So there is none.
-strike C-b X
+strike C-b T
 shows "$two" "a press during a closing run: the question of the first"
 exec 8>"$lock_file"
 flock -n 8
 asked=$(grep -c ' confirm-before ' "$T/calls") said_before=$(messages | wc -l)
 strike y
 assert_ok "precondition: the closing run waits for the lock" within lock_waited_for
-strike C-b X
+strike C-b T
 both_said() { [ "$(messages | wc -l)" = $((said_before + 2)) ]; }
 assert_ok "a press during a closing run: each of the two runs says something" within both_said
 shows "$busy" "a press during a closing run: the client is told"
@@ -1156,15 +1156,15 @@ strike y
 assert_ok "a press during a closing run: a y after it is typed into the pane" within typed_in '❯ y'
 strike C-u
 given SHIM_FAIL list-windows
-strike C-b X
+strike C-b T
 shows 'tmux-tidy: cannot read tmux, nothing closed' "the key: tmux fails at list-windows"
 given SHIM_FAIL
 given SHIM_REFUSE confirm-before
-strike C-b X
+strike C-b T
 shows 'tmux-tidy: tmux did not take the question, nothing closed' "the key: tmux refuses the question"
 given SHIM_REFUSE
 assert_eq "$(numbered)" "$two_windows" "the key: an n, a second press, a busy lock and a failure close nothing"
-strike C-b X
+strike C-b T
 shows "$two" "the key: it asks once more"
 strike y
 shows 'closed 2, kept 0' "the key, y: both are closed, and the client is told"
@@ -1174,7 +1174,7 @@ assert_eq "$(numbered)" "1:${SHOWN[acme-two]} 2:$(tmux list-windows -t =acme-two
 # the first question is there.
 at acme-runs
 given TMUX_TIDY_MAX 3
-strike C-b X
+strike C-b T
 shows 'close 6 idle shells of acme-runs (1-3 8 10-11)? (y/n)' "the key: runs of numbers are ranges"
 strike y
 shows 'closed 3, kept 3 (3 of 6)' "the key: more windows than one run takes"
@@ -1189,11 +1189,11 @@ EOF
 chmod +x "$T/gate"
 at_gate() { [ -e "$T/gates" ] && [ "$(wc -l < "$T/gates")" = "$1" ]; }
 given TMUX_TIDY_TEST_HOOK "$T/gate"
-strike C-b X
+strike C-b T
 assert_ok "two presses: the first question is ready" within at_gate 1
 last=$(window_at 3)
 tmux rename-window -t "$last" logs
-strike C-b X
+strike C-b T
 assert_ok "two presses: the second question is ready" within at_gate 2
 : > "$T/gate-1"
 shows 'close 3 idle shells of acme-runs (1-3)? (y/n)' "two presses: the first question"
@@ -1209,11 +1209,11 @@ assert_eq "$(numbered)" "1:$last 2:${SHOWN[acme-runs]}" "two presses: what the s
 # One window, and then nothing to close. The message stands for some seconds,
 # and the pane under it is drawn meanwhile: an agent may be at work in it.
 at acme-one
-strike C-b X
+strike C-b T
 shows 'close 1 idle shell of acme-one (8)? (y/n)' "the key: a single window"
 strike y
 shows 'closed 1, kept 0' "the key: a single window is closed"
-strike C-b X
+strike C-b T
 nothing='tmux-tidy: no idle shells to close in acme-one'
 shows "$nothing" "the key: nothing to close, and nothing is asked"
 printf 'under the message\r\n' > "$(tmux display-message -p -t "${SHOWN[acme-one]}" '#{pane_tty}')"
@@ -1226,7 +1226,7 @@ shows "$nothing" "a message: it still stands after two seconds"
 at acme-late
 late='close 1 idle shell of acme-late (2)? (y/n)'
 given SHIM_LATE confirm-before
-strike C-b X
+strike C-b T
 shows "$late" "tmux takes the question and does not answer in time: it stands"
 sleep 2
 shows "$late" "tmux takes the question and does not answer in time: nothing is put over it"
@@ -1240,13 +1240,13 @@ assert_eq "$(numbered)" "1:${SHOWN[acme-late]}" "tmux takes the question and doe
 # other numbers. Then one gets another shell, just as idle and quiet.
 at acme-moved
 moved=("$(window_at 2)" "$(window_at 3)")
-strike C-b X
+strike C-b T
 shows 'close 3 idle shells of acme-moved (1-3)? (y/n)' "the windows change: the question"
 tmux kill-window -t "=acme-moved:1"
 strike y
 shows 'tmux-tidy: the windows changed, press the key again' "the windows change: the answer closes nothing"
 assert_eq "$(numbered)" "1:${moved[0]} 2:${moved[1]} 3:${SHOWN[acme-moved]}" "the windows change: they are all still there"
-strike C-b X
+strike C-b T
 shows 'close 2 idle shells of acme-moved (1-2)? (y/n)' "another shell in a window: the question"
 tmux respawn-pane -k -t "${moved[1]}" "${IDLE[@]}"
 known respawned "${moved[1]}"
@@ -1263,13 +1263,13 @@ assert_eq "$(numbered)" "1:${moved[1]} 2:${SHOWN[acme-moved]}" "another shell in
 at acme-twice
 twice=$(window_at 1)
 assert_eq "$(window_at 20) $(tmux display-message -p -t "$twice" '#{window_linked_sessions}')" "$twice 1" "precondition: a window is linked twice into its project"
-strike C-b X
+strike C-b T
 shows 'close 2 idle shells of acme-twice (2-3)? (y/n)' "a window linked twice: the question leaves it out"
 strike y
 shows 'closed 2, kept 0' "a window linked twice: the others are closed"
 assert_eq "$(windows acme-twice | sort -u | grep -c -x -e "$twice" -e "${SHOWN[acme-twice]}")" "2" "a window linked twice: it is still there"
 tmux kill-session -t =acme-twice
-strike C-b X
+strike C-b T
 shows 'tmux-tidy: no idle shells to close in acme-twice (1.holder)' "the key: the holder was killed"
 
 # The numbers do not fit: the count alone, and where that does not fit either
@@ -1280,15 +1280,15 @@ resize() { # columns; tmux gives them to the window the client shows and to no o
     stty -F "${client[0]}" cols "$1"
     assert_ok "precondition: the client is $1 cells wide" within cells "$1"
 }
-strike C-b X
+strike C-b T
 shows 'close 40 idle shells of acme? run tmux-tidy to list them (y/n)' "62 cells: the count and the hint, whose last cell is the client's"
 strike n
 resize 61
-strike C-b X
+strike C-b T
 shows 'tmux-tidy: this terminal is too narrow to ask' "61 cells: no question"
 resize 12
 asked=$(grep -c ' confirm-before ' "$T/calls")
-strike C-b X
+strike C-b T
 shows 'tmux-tidy: t' "12 cells: no question, and what fits of the message"
 assert_eq "$(messages | head -n 1) $(grep -c ' confirm-before ' "$T/calls")" "tmux-tidy: this terminal is too narrow to ask $asked" "12 cells: the message, and tmux was not asked"
 
