@@ -4586,7 +4586,7 @@ assert_eq "$(st .boundary)" "$WORK" "boundary-own-repo: inherited repository var
 # does it get the caller's OPENCODE_CONFIG, which would add a config file. A
 # stand-in in front of the fake writes only whether each variable reached it,
 # never a value, and then becomes the fake; a run and a continue each start
-# the version command and an attempt through it.
+# the version command, the look at the resolved rules and an attempt through it.
 new_case oc-git-vars
 git -C "$HOME" init -q --template="$ROOT/tpl"
 WORK="$RUN/bundle"
@@ -4607,20 +4607,20 @@ EOF
     printf 'ext-run.test: cannot put the stand-in in front of the fake opencode\n' >&2
     exit 2
 fi
-none=$'--version GIT_DIR absent GIT_WORK_TREE absent OPENCODE_CONFIG absent\nrun GIT_DIR absent GIT_WORK_TREE absent OPENCODE_CONFIG absent'
+none=$'--version GIT_DIR absent GIT_WORK_TREE absent OPENCODE_CONFIG absent\ndebug GIT_DIR absent GIT_WORK_TREE absent OPENCODE_CONFIG absent\nrun GIT_DIR absent GIT_WORK_TREE absent OPENCODE_CONFIG absent'
 answering qwen 1
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 0 "oc-git-vars: rc"
 assert_eq "$(st .boundary)" "$WORK" "oc-git-vars: the boundary is the bundle"
 assert_eq "$(LC_ALL=C sort -u "$CASE/git-vars")" "$none" \
-    "oc-git-vars: no variable of the three reached the version command or the first attempt"
+    "oc-git-vars: no variable of the three reached the version command, the look at the rules or the first attempt"
 mv "$CASE/git-vars" "$CASE/git-vars.run"
 fake_ul qwen
 play qwen 2 --stdout "$(t_oc_only S)"
 ext continue --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 0 "oc-git-vars continue: rc"
 assert_eq "$(LC_ALL=C sort -u "$CASE/git-vars")" "$none" \
-    "oc-git-vars continue: no variable of the three reached the version command or the continue attempt"
+    "oc-git-vars continue: no variable of the three reached the version command, the look at the rules or the continue attempt"
 
 new_case boundary-git-hangs
 mk_tool "$CASE/slowgit/git" <<< 'sleep 30'
@@ -5171,6 +5171,7 @@ assert_eq "$(st .message)" \
     "OpenCode 2.7.0 is not an accepted version (accepted: 2.6.7); see \"Accepted versions\" in the skill's Prerequisite" \
     "version-not-accepted: message"
 assert_eq "$(ncalls qwen)" 0 "version-not-accepted: no call"
+assert_eq "$(ncalls agents)" 0 "version-not-accepted: OpenCode was not asked for its rules"
 assert_eq "$(st .versions.preflight)" 2.7.0 "version-not-accepted: the version recorded"
 assert_eq "$(st .version_untested)" false "version-not-accepted: version_untested"
 
@@ -5266,8 +5267,277 @@ assert_eq "$rc" 19 "version-changes: rc"
 assert_eq "$(st .outcome)" unsupported_version "version-changes: outcome"
 assert_eq "$(st .phase)" resume "version-changes: phase"
 assert_eq "$(ncalls qwen)" 1 "version-changes: no resume call"
+assert_eq "$(ncalls agents)" 1 "version-changes: OpenCode was not asked for its rules again"
 assert_eq "$(stj .versions.later)" '["2.7.0"]' "version-changes: the later version recorded"
 assert_eq "$(st .versions.preflight)" 2.6.7 "version-changes: the preflight version recorded"
+
+# ---------------------------------------------------------------------------
+# The resolved rules: before every attempt OpenCode is asked how it resolves
+# the read agent, and the attempt starts only when the rules from the deny of
+# everything on are the injected ones in their order, only denies follow them,
+# and the system text is the injected one.
+
+listing() { # filter: $SCN/opencode.agents becomes what the stand-in answers by default for the case's agent file, changed by the jq filter, in which ext(f) changes the read agent, rule(a; r; e) is a rule, and .permissions[k] is the runner's rule k, since one rule comes before them
+    rm -f "$SCN/opencode.agents"
+    if ! { mkdir -p "$CASE/listing" &&
+        CALLS="$CASE/listing" OPENCODE_CONFIG_CONTENT="$(cat "$CASE/skill/opencode/read-agent.json")" \
+            "$CASE/bin/opencode" debug agents < /dev/null > "$CASE/listing/default" &&
+        jq 'def rule($a; $r; $e): {action: $a, resource: $r, effect: $e};
+            def ext(f): map(if .id == "ext-read" then f else . end); '"$1" "$CASE/listing/default" > "$SCN/opencode.agents.new" &&
+        mv "$SCN/opencode.agents.new" "$SCN/opencode.agents"; }; then
+        _fail "listing: cannot build it with $1"
+    fi
+}
+
+DIFFERS='OpenCode resolves ext-read differently from the injected rules: '
+
+refused_unresolved() { # message: a qwen run that would answer ends on the check of the resolved rules, before its first attempt is written as running
+    answering qwen 1
+    ext run --cli qwen --run-dir "$RUN"
+    assert_eq "$rc" 18 "$CASE_NAME: rc"
+    assert_eq "$OUT" "qwen: prerequisite_failed ($1); status: $RUN/qwen.status" "$CASE_NAME: summary"
+    assert_eq "$(stj '[.outcome, .phase, (.attempts | length)]')" '["prerequisite_failed","preflight",0]' "$CASE_NAME: the status"
+    assert_eq "$(ncalls qwen)" 0 "$CASE_NAME: no attempt"
+    assert_nofile "$RUN/qwen.first1.config.json" "$CASE_NAME: no attempt file"
+    assert_nofile "$RUN/qwen.lock" "$CASE_NAME: no lock"
+}
+
+new_case resolved-ok
+answering qwen 1
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 0 "resolved-ok: rc"
+assert_eq "$(ncalls agents)" 1 "resolved-ok: one attempt, one look"
+assert_eq "$(argv agents 1)" '["debug","agents","--standalone"]' "resolved-ok: the command"
+RUN="$CASE/run2"
+make_run "$RUN" || exit 2
+play qwen 2 --stdout "$(t_oc_empty_final S)"
+play qwen 3 --stdout "$(t_oc_only S)"
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$(st .outcome)" answered_after_resume "resolved-ok: with a resume: outcome"
+assert_eq "$(ncalls agents)" 3 "resolved-ok: with a resume: two more looks"
+
+# Each row is one way in which the listing differs, with what the message says
+# of it. Rule 1 is the deny of everything, rules 2 to 5 are the read rules, 6
+# and 7 glob and grep, and 8 begins the shell list.
+for row in missing-agent twice no-permissions no-deny-all deny-all-before rule-changed rule-order rule-missing rule-odd \
+    allow-after ask-after odd-after null-after long-after control-after system-differs system-missing; do
+    new_case "resolved-$row"
+    case "$row" in
+        missing-agent) f='map(select(.id != "ext-read"))' what='no such agent' ;;
+        twice) f='. + map(select(.id == "ext-read"))' what='the agent is listed 2 times' ;;
+        no-permissions) f='ext(del(.permissions))' what='no deny-all rule' ;;
+        no-deny-all) f='ext(del(.permissions[1]))' what='no deny-all rule' ;;
+        deny-all-before)
+            # A user's own deny of everything: the first one counts.
+            f='ext(.permissions |= [rule("*"; "*"; "deny")] + .)' what='rule 2 is * * allow, expected read * allow'
+            ;;
+        rule-changed) f='ext(.permissions[8].effect = "allow")' what='rule 8 is shell * allow, expected shell * deny' ;;
+        rule-order)
+            f='ext(.permissions |= .[:3] + [.[4], .[3]] + .[5:])'
+            what='rule 3 is read *.env.* deny, expected read *.env deny'
+            ;;
+        rule-missing) f='ext(.permissions |= .[:6])' what='rule 6 is missing, expected glob * allow' ;;
+        rule-odd)
+            f='ext(.permissions[6].when = "x")'
+            what='rule 6 is {"action":"glob","resource":"*","effect":"allow","when":"x"}, expected glob * allow'
+            ;;
+        allow-after) f='ext(.permissions += [rule("edit"; "*"; "allow")])' what="a rule after the runner's is edit * allow" ;;
+        ask-after)
+            # Right after the runner's rules, with OpenCode's two denies behind it.
+            f='ext(.permissions |= .[:-2] + [rule("edit"; "*"; "ask")] + .[-2:])'
+            what="a rule after the runner's is edit * ask"
+            ;;
+        odd-after) f='ext(.permissions += [{action: "edit", resource: "*"}])' what="a rule after the runner's is {\"action\":\"edit\",\"resource\":\"*\"}" ;;
+        null-after) f='ext(.permissions += [null])' what="a rule after the runner's is null" ;;
+        long-after)
+            printf -v x '%300s' ''
+            f='ext(.permissions += [rule("edit"; "x" * 5000; "allow")])' what="a rule after the runner's is edit ${x// /x} allow"
+            ;;
+        control-after)
+            f='ext(.permissions += [rule("edit"; "a\n\u001b[31mb\u007f\u0085c"; "allow")])'
+            what="a rule after the runner's is edit a  [31mb  c allow"
+            ;;
+        system-differs) f='ext(.system += "\n")' what='the system text differs' ;;
+        system-missing) f='ext(del(.system))' what='the system text differs' ;;
+    esac
+    listing "$f"
+    refused_unresolved "$DIFFERS$what"
+    assert_eq "$(ncalls agents)" 1 "$CASE_NAME: one look"
+done
+
+# Rules before the deny of everything do not count, since the last rule that
+# matches decides: here the one OpenCode 2 starts every agent with and three of
+# a user's own, an ask among them. The agent file and the listing are written
+# out, in the shape OpenCode 2.6.7 prints, so that the translation is held
+# against a text no program of the suite made.
+new_case resolved-rules-before
+cat > "$CASE/skill/opencode/read-agent.json" <<'EOF'
+{"agent": {"ext-read": {"mode": "primary", "prompt": "Read only.\n",
+  "permission": {"*": "deny", "read": {"*": "allow", "*.env": "deny"}, "glob": "allow",
+    "bash": {"*": "deny", "ls *": "allow"}, "external_directory": "deny"}}}}
+EOF
+cat > "$SCN/opencode.agents" <<'EOF'
+[
+  {"id": "plan", "name": "Plan", "mode": "primary", "permissions": [{"action": "*", "resource": "*", "effect": "allow"}]},
+  {
+    "id": "ext-read",
+    "name": "ext-read",
+    "request": {"settings": {}, "headers": {}, "body": {}},
+    "system": "Read only.\n",
+    "mode": "primary",
+    "hidden": false,
+    "permissions": [
+      {"action": "*", "resource": "*", "effect": "allow"},
+      {"action": "edit", "resource": "*", "effect": "allow"},
+      {"action": "shell", "resource": "*", "effect": "ask"},
+      {"action": "webfetch", "resource": "*", "effect": "allow"},
+      {"action": "*", "resource": "*", "effect": "deny"},
+      {"action": "read", "resource": "*", "effect": "allow"},
+      {"action": "read", "resource": "*.env", "effect": "deny"},
+      {"action": "glob", "resource": "*", "effect": "allow"},
+      {"action": "shell", "resource": "*", "effect": "deny"},
+      {"action": "shell", "resource": "ls *", "effect": "allow"},
+      {"action": "external_directory", "resource": "*", "effect": "deny"},
+      {"action": "browser", "resource": "*", "effect": "deny"},
+      {"action": "skill", "resource": "browser", "effect": "deny"}
+    ]
+  }
+]
+EOF
+answering qwen 1
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 0 "resolved-rules-before: rc"
+assert_eq "$OUT" "qwen: answered; status: $RUN/qwen.status" "resolved-rules-before: summary"
+assert_eq "$(ncalls agents)" 1 "resolved-rules-before: the listing was asked for"
+
+# A listing that cannot be had: the command's own status decides, whatever it
+# printed, and the last line of its standard error is the reason.
+new_case resolved-fails
+echo 1 > "$SCN/opencode.agents.exit"
+printf 'starting\n\033[91mError: \033[0mno server\n\n' > "$SCN/opencode.agents.stderr"
+refused_unresolved 'opencode debug agents failed with status 1:  [91mError:  [0mno server'
+
+new_case resolved-stderr-unreadable
+mk_fail_tail "$CASE/failtail" '*/qwen.lock/cmd.err'
+EXT_PATH="$CASE/failtail:$CASE/bin:$BIN_ROOT/utils"
+echo 1 > "$SCN/opencode.agents.exit"
+refused_unresolved "opencode debug agents failed with status 1; its standard error could not be read: $RUN/qwen.lock/cmd.err"
+
+# One that is not one JSON array: text, a second value after the array, an
+# object, and nothing at all with status 0.
+for row in text two object empty; do
+    new_case "resolved-garbage-$row"
+    case "$row" in
+        text) printf '\033[2mno agents\n\n  here\n' > "$SCN/opencode.agents" && shown=' [2mno agents here' ;;
+        two) printf '[]\n[]\n' > "$SCN/opencode.agents" && shown='[] []' ;;
+        object) printf '{"agents": []}\n' > "$SCN/opencode.agents" && shown='{"agents": []}' ;;
+        empty) : > "$SCN/opencode.agents" && shown='' ;;
+    esac
+    refused_unresolved "opencode debug agents printed '${shown# }', which is not one JSON array"
+done
+
+new_case resolved-hangs
+: > "$SCN/opencode.agents.hold"
+: > "$SCN/opencode.agents.ignore-term"
+PRE_LIMIT=1s
+t0="$EPOCHREALTIME"
+refused_unresolved 'opencode debug agents timed out after 1s (status 137)'
+took_under "$t0" 10 "resolved-hangs: the run ended within 10 s"
+assert_eq "$(alive "$(callf agents 1 pid)" && echo alive || echo gone)" gone "resolved-hangs: the command is gone"
+
+# The look is made as the attempt after it is started: in its directory, with
+# its environment, and with the config it is given. The caller names a config
+# file and a config folder of its own; the continue starts from another
+# directory than the recorded one.
+new_case resolved-env
+mkdir -p "$CASE/caller/dir" "$CASE/elsewhere"
+printf '{}\n' > "$CASE/caller/oc.json"
+EXT_VARS=("OPENCODE_CONFIG=$CASE/caller/oc.json" "OPENCODE_CONFIG_DIR=$CASE/caller/dir")
+play qwen 1 --stdout "$(t_oc_empty_final S)"
+play qwen 2 --stdout "$(t_oc_only S)"
+play qwen 3 --stdout "$(t_oc_only S)"
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 0 "resolved-env: rc"
+fake_ul qwen
+EXT_CWD="$CASE/elsewhere" ext continue --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 0 "resolved-env: the continue's rc"
+for k in 1:first1 2:resume1 3:continue1; do
+    a="${k#*:}" k="${k%%:*}"
+    assert_eq "$(callf agents "$k" env.json | jq -c "$OC_SWITCHES")" '["1","1","1"]' "resolved-env $a: the three switches"
+    assert_eq "$(callf agents "$k" env.json | jq -r .OPENCODE_CONFIG_DIR)" "$RUN/qwen.lock/oc-config" "resolved-env $a: the config folder is the runner's"
+    assert_eq "$(callf agents "$k" config_dir)" empty "resolved-env $a: the config folder was there and empty"
+    assert_eq "$(config_as_injected agents "$k" "qwen.$a.config.json")" true "resolved-env $a: the config is the attempt's"
+    assert_eq "$(callf agents "$k" env.json)" "$(callf qwen "$k" env.json)" "resolved-env $a: the variables are the attempt's"
+    assert_eq "$(callf agents "$k" cwd)" "$WORK" "resolved-env $a: the working directory"
+    assert_eq "$(callf qwen "$k" cwd)" "$WORK" "resolved-env $a: and the attempt's"
+done
+
+# The two rules of a granted directory are the runner's too: a listing without
+# them is refused, and one that has them, which the stand-in answers, passes.
+new_case resolved-allow-dir
+mkdir "$CASE/out dir"
+n="$(jq '[.agent["ext-read"].permission[] | if type == "object" then length else 1 end] | add' "$SKILL/opencode/read-agent.json")"
+listing .
+answering qwen 1
+ext run --cli qwen --run-dir "$RUN" --allow-dir "$CASE/out dir"
+assert_eq "$rc" 18 "resolved-allow-dir: without the two rules: rc"
+assert_eq "$(st .message)" "${DIFFERS}rule $((n + 1)) is browser * deny, expected external_directory $CASE/out dir allow" \
+    "resolved-allow-dir: without the two rules: message"
+assert_eq "$(ncalls qwen)" 0 "resolved-allow-dir: without the two rules: no attempt"
+rm "$SCN/opencode.agents"
+RUN="$CASE/run2"
+make_run "$RUN" || exit 2
+ext run --cli qwen --run-dir "$RUN" --allow-dir "$CASE/out dir"
+assert_eq "$rc" 0 "resolved-allow-dir: with them: rc"
+
+# Before the resume the rules are looked at again: a listing that changed while
+# the first attempt ran ends the run with the resume unused.
+new_case resolved-before-resume
+play qwen 1 --stdout "$(t_oc_empty_final S)" --hold
+play qwen 2 --stdout "$(t_oc_only S)"
+ext_bg run --cli qwen --run-dir "$RUN"
+wait_for "$CALLS/qwen.1/started"
+listing 'ext(.permissions += [rule("edit"; "*"; "allow")])'
+release qwen 1
+ext_wait
+assert_eq "$rc" 18 "resolved-before-resume: rc"
+assert_eq "$(st .message)" "${DIFFERS}a rule after the runner's is edit * allow" "resolved-before-resume: message"
+assert_eq "$(stj '[.outcome, .phase, [.attempts[].phase]]')" '["prerequisite_failed","resume",["first"]]' \
+    "resolved-before-resume: the first attempt recorded, and no other"
+assert_eq "$(stj '[.resume_used, .resume_reason]')" '[false,null]' "resolved-before-resume: the resume is not used"
+assert_eq "$(ncalls agents)/$(ncalls qwen)" 2/1 "resolved-before-resume: two looks, one attempt"
+assert_nofile "$RUN/qwen.resume1.config.json" "resolved-before-resume: no resume file"
+assert_nofile "$RUN/qwen.lock" "resolved-before-resume: no lock"
+
+# A continue looks before it touches the saved status, whichever attempt it
+# repeats: the session's first, one that starts afresh, or the resume. The
+# refused record stays byte for byte as it was and can be continued once the
+# rules are the runner's again.
+for row in first fresh resume; do
+    new_case "resolved-before-continue-$row"
+    answering qwen 1
+    ext run --cli qwen --run-dir "$RUN"
+    case "$row" in
+        first) f=. ;;
+        fresh) f='.fresh_start = true' ;;
+        resume) f='.cut_off_phase = "resume" | .resume_used = true | .resume_reason = "empty"' ;;
+    esac
+    fake_ul qwen "$f"
+    keep "$RUN/qwen.status"
+    listing 'ext(.permissions += [rule("edit"; "*"; "allow")])'
+    play qwen 2 --stdout "$(t_oc_only S)"
+    ext continue --cli qwen --run-dir "$RUN"
+    assert_eq "$rc" 18 "$CASE_NAME: rc"
+    assert_eq "$OUT" "qwen: prerequisite_failed (${DIFFERS}a rule after the runner's is edit * allow); status: none" "$CASE_NAME: summary"
+    unchanged "$RUN/qwen.status" "$CASE_NAME"
+    assert_eq "$(ncalls agents)/$(ncalls qwen)" 2/1 "$CASE_NAME: a second look, no second attempt"
+    assert_nofile "$RUN/qwen.continue1.config.json" "$CASE_NAME: no attempt file"
+    assert_nofile "$RUN/qwen.lock" "$CASE_NAME: no lock"
+    rm "$SCN/opencode.agents"
+    ext continue --cli qwen --run-dir "$RUN"
+    assert_eq "$rc" 0 "$CASE_NAME then: the record was still continuable"
+    assert_eq "$(ncalls agents)/$(ncalls qwen)" 3/2 "$CASE_NAME then: a look and the attempt"
+done
 
 # ---------------------------------------------------------------------------
 # agy's prompt copy and the before snapshot.
@@ -6509,7 +6779,8 @@ done
 assert_eq "$(ncalls codex)/$(ncalls agy)/$(ncalls qwen)" 0/0/0 "group-signal-validate: no call"
 
 # Step 7 and the start of the first attempt, where the run owns its status
-# file: the OpenCode config build, the config folder, the removal of the
+# file: the OpenCode config build, the config folder, the read of the
+# resolved rules and their comparison, the removal of the
 # previous command's gid file before the attempt starts (the sandbox probe
 # left one), and the shell the runner forks to start the probe, stopped
 # before it left the runner's process group. The status file records the
@@ -6517,7 +6788,7 @@ assert_eq "$(ncalls codex)/$(ncalls agy)/$(ncalls qwen)" 0/0/0 "group-signal-val
 new_case group-signal-preflight
 EXT_PATH="$CASE/hold:$CASE/bin:$BIN_ROOT/utils"
 k=0
-for label in oc-config oc-folder gid-file start; do
+for label in oc-config oc-folder oc-listing oc-compare gid-file start; do
     for sig in TERM HUP none; do
         k=$((k + 1))
         RUN="$CASE/run$k" l="group-signal-preflight $label $sig"
@@ -6529,6 +6800,11 @@ for label in oc-config oc-folder gid-file start; do
                 msg="cannot build the OpenCode config of ext-read from the agent files in $CASE/skill/scripts/../opencode"
                 ;;
             oc-folder) cli=qwen prog=mkdir glob="-p -- $RUN/qwen.lock/oc-config" msg="cannot make $RUN/qwen.lock/oc-config" ;;
+            oc-listing) cli=qwen prog=cat glob="-- $RUN/qwen.lock/agents.json" msg="cannot read $RUN/qwen.lock/agents.json" ;;
+            oc-compare)
+                cli=qwen prog=jq glob="* $RUN/qwen.lock/agents.json" outcome=prerequisite_failed rc0=18
+                msg='cannot compare the rules OpenCode resolves for ext-read with the injected ones'
+                ;;
             gid-file)
                 prog=rm glob="-f -- $RUN/codex.lock/gid $RUN/codex.lock/gid.go" n=2 phase=first
                 msg="cannot clear $RUN/codex.lock/gid before starting codex exec"
@@ -6854,6 +7130,21 @@ assert_eq "$(st .phase)" preflight "term-in-version: phase"
 assert_eq "$(ncalls qwen)" 0 "term-in-version: no call"
 assert_eq "$(alive_yn "$(cat "$CALLS/version.pid" 2>/dev/null)")" no "term-in-version: the version command is gone"
 assert_nofile "$RUN/qwen.lock" "term-in-version: no lock"
+
+new_case term-in-resolved
+: > "$SCN/opencode.agents.hold"
+answering qwen 1
+ext_bg run --cli qwen --run-dir "$RUN"
+wait_for "$CALLS/agents.1/started"
+kill -TERM "$BG"
+ext_wait
+assert_eq "$rc" 20 "term-in-resolved: rc, not 18"
+assert_eq "$(st .outcome)" cancelled "term-in-resolved: outcome"
+assert_eq "$(st .message)" "the runner received SIGTERM during opencode debug agents" "term-in-resolved: message"
+assert_eq "$(st .phase)" preflight "term-in-resolved: phase"
+assert_eq "$(ncalls qwen)" 0 "term-in-resolved: no attempt"
+assert_eq "$(alive_yn "$(callf agents 1 pid)")" no "term-in-resolved: the command is gone"
+assert_nofile "$RUN/qwen.lock" "term-in-resolved: no lock"
 
 # The signal arrives during the --local-env-vars call: the call ends at its
 # limit, and the signal decides.

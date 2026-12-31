@@ -12,6 +12,14 @@
 #                        records $CALLS/version.{pid,pgid,started}; prints
 #                        $SCN/opencode.version (default opencode v2.6.7)
 #
+# opencode debug agents is no model invocation either. It takes a number and
+# leaves a record as one does, under the key agents, then prints the file
+# $SCN/opencode.agents, or else how OpenCode 2 resolves the agents of its
+# OPENCODE_CONFIG_CONTENT: each agent's rules in the config's order, with a rule
+# that allows everything before them and two denies of the browser after them.
+# $SCN/opencode.agents.{hold,release,ignore-term,exit} do what the version's
+# do, and $SCN/opencode.agents.stderr is printed on standard error.
+#
 # opencode run refuses --pure, --variant and a text, its last argument, that
 # begins with "-", as OpenCode 2 does, before it is an invocation. After a "--"
 # every argument is text.
@@ -130,6 +138,7 @@ case "$me" in
             if [ "$prev" = --model ]; then model="${a%%#*}"; break; fi
             prev="$a"
         done
+        if [ "${1:-} ${2:-}" = 'debug agents' ]; then model=agents; fi
         case "$model" in
             alibaba-token-plan/deepseek-v4-pro-0813) key=deepseek ;;
             alibaba-token-plan/qwen3.8-max) key=qwen ;;
@@ -196,6 +205,34 @@ while [ "$j" -lt "$k" ]; do
     j=$((j + 1))
 done
 printf '%s\n' "$n" > "$rec/prior_alive"
+
+resolved_agents() { # the default answer of opencode debug agents
+    jq -n --argjson c "${OPENCODE_CONFIG_CONTENT:-null}" '
+        def rule($action; $resource; $effect): {action: $action, resource: $resource, effect: $effect};
+        [{id: "build", name: "Build", mode: "primary", permissions: [rule("*"; "*"; "allow")]}]
+        + [$c.agent | to_entries[] | {id: .key, name: .key, mode: .value.mode, system: .value.prompt,
+            permissions: ([rule("*"; "*"; "allow")]
+                + [.value.permission | to_entries[]
+                    | (if .key == "bash" then "shell" else .key end) as $action
+                    | if (.value | type) == "object" then .value | to_entries[] | rule($action; .key; .value)
+                      else rule($action; "*"; .value) end]
+                + [rule("browser"; "*"; "deny"), rule("skill"; "browser"; "deny")])}]'
+}
+
+if [ "$key" = agents ]; then
+    base="$SCN/opencode.agents"
+    if [ -e "$base.ignore-term" ]; then trap '' TERM; fi
+    : > "$rec/started"
+    if [ -e "$base.hold" ]; then wait_file "$base.release" "$key.$k"; fi
+    if [ -f "$base.stderr" ]; then cat "$base.stderr" >&2; fi
+    if [ -f "$base" ]; then
+        cat "$base"
+    elif ! resolved_agents; then
+        trouble "cannot resolve the agents of OPENCODE_CONFIG_CONTENT"
+        exit 96
+    fi
+    exit "$(exit_code "$base.exit")"
+fi
 
 # The play.
 scn="$SCN/$key.$k"

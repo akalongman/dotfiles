@@ -100,8 +100,8 @@ shift; exec "$@"'
 
 # Commands and attempts.
 ARGV=() STDIN_FILE=/dev/null  # the next attempt's arguments and standard input
-ARGV_ENV=()                   # NAME=VALUE pairs for the next attempt's environment alone
-CMD_ENV=()                    # the same for the command run_cmd starts; run_attempt sets and clears it
+ARGV_ENV=()                   # NAME=VALUE pairs for the environment of the next attempt and of the check of the resolved rules before it, alone
+CMD_ENV=()                    # the same for the command run_cmd starts; run_attempt and oc_resolved_check set and clear it
 OC_AGENT=ext-read             # the agent of every OpenCode attempt, the one opencode/read-agent.json defines
 PROMPT_FILE=''                # the file the first attempt is given
 declare -A FOLLOWUP=()        # the four texts of prompts/followup.md by section, read once in step 2
@@ -1487,7 +1487,7 @@ agy_configured_model() { # step 7: configured_model, the default agy uses withou
 
 # ---------------------------------------------------------------------------
 # OpenCode: git queries, the project boundary, the outside directories, the
-# injected config and the version guard.
+# injected config, the version guard and the check of the resolved rules.
 
 git_local_vars() { # sets GIT_VARS to the variables git lists as local to a repository, read once per invocation under the bound of the queries
     local out v
@@ -1832,6 +1832,76 @@ oc_version_guard() { # preflight|later: reads OpenCode's version, records it, an
     printf -v list '%s, ' "${OC_ACCEPTED_VERSIONS[@]}"
     end_as unsupported_version \
         "OpenCode $v is not an accepted version (accepted: ${list%, }); see \"Accepted versions\" in the skill's Prerequisite"
+}
+
+# The comparison of oc_resolved_check, over the text opencode debug agents
+# printed, with the injected config as $c and the agent as $a. It prints
+# "same", "no array" when the text is not one JSON array, or else what differs.
+# OpenCode applies the last rule that matches, so what stands before the deny
+# of everything does not count, and what stands after the injected rules may
+# only deny. A rule of the listing is an object of three texts; one of any other
+# shape equals no injected rule, and is shown as JSON.
+# shellcheck disable=SC2016  # jq variables
+JQ_RESOLVED='
+def rule($action; $resource; $effect): {action: $action, resource: $resource, effect: $effect};
+def injected: [to_entries[]
+    | (if .key == "bash" then "shell" else .key end) as $action
+    | if (.value | type) == "object" then .value | to_entries[] | rule($action; .key; .value)
+      else rule($action; "*"; .value) end];
+def denies: type == "object" and .effect == "deny";
+def line: .[0:300] | gsub("[[:cntrl:]]"; " ");
+def shown: if type == "object" and keys == ["action", "effect", "resource"] and all(.[]; type == "string")
+    then [.action, .resource, .effect] | map(line) | join(" ") else tojson | line end;
+[fromjson?] as $text
+| $c.agent[$a] as $own
+| ($own.permission | injected) as $want
+| ($want | length) as $n
+| if ($text | length) != 1 or ($text[0] | type) != "array" then "no array"
+  else [$text[0][] | objects | select(.id == $a)] as $found
+  | ($found[0].permissions | if type == "array" then . else [] end) as $all
+  | ([range(0; $all | length) | select($all[.] | denies and .action == "*" and .resource == "*")] | first) as $i
+  | $all[$i // 0:] as $rules
+  | ([range(0; $n) | select($rules[.] != $want[.])] | first) as $k
+  | [$rules[$n:][] | select(denies | not)] as $open
+  | if ($found | length) == 0 then "no such agent"
+    elif ($found | length) > 1 then "the agent is listed \($found | length) times"
+    elif $i == null then "no deny-all rule"
+    elif $k != null and $k >= ($rules | length) then "rule \($k + 1) is missing, expected \($want[$k] | shown)"
+    elif $k != null then "rule \($k + 1) is \($rules[$k] | shown), expected \($want[$k] | shown)"
+    elif ($open | length) > 0 then "a rule after the runner\u0027s is \($open[0] | shown)"
+    elif $found[0].system != $own.prompt then "the system text differs"
+    else "same" end
+  end
+'
+
+oc_resolved_check() { # before every OpenCode attempt, once its config and environment are built (oc_env): asks OpenCode how it resolves the agent there, and ends the run unless the agent has the injected rules, only denies after them, and the injected system text
+    local out="$LOCK/agents.json" err="$LOCK/cmd.err" found
+    CMD_ENV=("${ARGV_ENV[@]}")
+    run_cmd "$EXT_RUN_PREFLIGHT_LIMIT" "$out" "$err" /dev/null "$PROGRAM" debug agents --standalone
+    CMD_ENV=()
+    after_preflight_cmd "opencode debug agents"
+    case "$C_EXIT" in
+        0) ;;
+        124 | 137) end_as prerequisite_failed "opencode debug agents timed out after $EXT_RUN_PREFLIGHT_LIMIT (status $C_EXIT)" ;;
+        *)
+            last_line "$err" ||
+                end_as prerequisite_failed "opencode debug agents failed with status $C_EXIT; its standard error could not be read: $err"
+            end_as prerequisite_failed "opencode debug agents failed with status $C_EXIT${LAST:+: $LAST}"
+            ;;
+    esac
+    read_text "$out" || end_read_failure "cannot read $out"
+    # Only the word "same" lets the attempt start: a comparison that failed or
+    # printed nothing ends the run too.
+    found="$(jq -R -r -s --argjson c "$OC_CONFIG" --arg a "$OC_AGENT" "$JQ_RESOLVED" "$out" 2>/dev/null)" && [ -n "$found" ] ||
+        end_helper_failure prerequisite_failed "cannot compare the rules OpenCode resolves for $OC_AGENT with the injected ones"
+    case "$found" in
+        same) ;;
+        'no array')
+            one_line "$TEXT"
+            end_as prerequisite_failed "opencode debug agents printed '${ONE_LINE:0:200}', which is not one JSON array"
+            ;;
+        *) end_as prerequisite_failed "OpenCode resolves $OC_AGENT differently from the injected rules: $found" ;;
+    esac
 }
 
 # ---------------------------------------------------------------------------
@@ -2354,12 +2424,14 @@ do_resume() { # limit|empty: the one resume of the session, always at the read l
     text="$(followup_text "$1" "${after[@]}")"
     # OpenCode: the directories the status records and the boundary may have
     # changed while the attempt ran, so they are judged again, then the
-    # version. A refusal ends the run with the resume unused.
+    # version, then the rules OpenCode resolves. A refusal ends the run with
+    # the resume unused.
     if [ "$KIND" = opencode ]; then
         recheck_context "${ALLOW_CANON[@]}"
         oc_version_guard later
     fi
     build_later_argv read "$text"
+    if [ "$KIND" = opencode ]; then oc_resolved_check; fi
     # shellcheck disable=SC2016  # a jq variable
     st_update '.resume_reason = $r | .resume_used = true' --arg r "$1"
     IN_RESUME=1
@@ -2453,6 +2525,7 @@ do_run() {
     # Step 8: the first attempt. A signal that arrived during step 7 ends the
     # run in the preflight phase, before the attempt is written as running.
     build_first_argv
+    if [ "$KIND" = opencode ]; then oc_resolved_check; fi
     end_if_cancelled "before the first attempt started"
     PHASE=first
     run_attempt first 1 "$LIMIT"
@@ -2634,6 +2707,7 @@ do_continue() {
             build_later_argv read "$text"
         fi
     fi
+    if [ "$KIND" = opencode ]; then oc_resolved_check; fi
     # Step 7: the status file is this invocation's from here on. The earlier
     # cut's reset time belongs to that usage limit; a new one records its own.
     # The snapshot's notes stay, none in a record written before they were
