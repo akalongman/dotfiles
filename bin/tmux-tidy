@@ -2,11 +2,20 @@
 # Close the idle shell windows of one tmux project (look, then a guarded
 # kill).
 #
-# So far this file holds the kill and one part of the look, the reading of
-# the screen. A window is killed by one tmux command behind a condition
-# that the tmux server evaluates itself at that moment, so whatever changed
-# since the look keeps the window. A test can source the file: that sets
-# the locale and the names below, and runs nothing.
+# tmux-tidy [session] is the dry run: one line for each window of the
+# session's project, "<number>  <window id>  close", or keep and every reason
+# that speaks against closing it. A reason is the number of the design's rule
+# and a word for the part of it that failed. Without a session it takes the
+# one of the terminal it runs in. It only reads.
+#
+# Status: 0 it ran, 2 a usage error, 4 tmux or the processes could not be
+# read.
+#
+# So far nothing here closes a window. The kill is ready for it: one tmux
+# command behind a condition that the tmux server evaluates itself at that
+# moment, so whatever changed since the look keeps the window. A test can
+# source the file: that sets the locale and the names below, and runs
+# nothing.
 #
 # Design: ~/.claude/docs/specs/2026-12-30-tmux-tidy-guarded-kill-design.md
 
@@ -18,6 +27,15 @@ export LC_ALL=C.UTF-8
 # The prompt's mark: an empty prompt is this and one space.
 TIDY_MARK=${TMUX_TIDY_MARK:-❯}
 
+# How many whole seconds a window has to have been quiet. tmux counts whole
+# seconds, so six behind the clock is more than five.
+TIDY_QUIET=${TMUX_TIDY_QUIET:-6}
+
+# The reasons, in the order they are printed in.
+TIDY_REASONS=(1.holder 1.group 1.linked 1.unread 2.shown 2.client 2.pressed 3.panes 3.dead 3.mode 3.pipe
+    4.named 5.exe 5.front 5.pgrp 5.changed 5.unread 6.state 7.fresh 8.group 8.child 8.tty 8.open 8.orphan
+    8.unread 9.mode 9.input 9.unread 10.line 10.col 10.below 10.unread)
+
 # What a name must look like to be carried inside a tmux format: white
 # space ends an entry of the member list, and the rest is format syntax.
 TIDY_NAME='[^[:space:],{}#]+'
@@ -28,10 +46,14 @@ TIDY_NAME='[^[:space:],{}#]+'
 # stay open long after the client was stopped. The output goes through a
 # pipe of this function's own for that reason, read under the same limit.
 # The call does not get descriptor 9, the one the key's lock is held on.
+# The status is that of tmux, or 124 when it was given up.
 tidy_tmux() {
-    local out=""
-    IFS= read -r -d '' -t 1 out < <(exec 9>&-; exec timeout 1 tmux -u "$@" 2>/dev/null) || :
+    local out="" status=0
+    IFS= read -r -d '' -t 1 out < <(exec 9>&-; exec timeout 1 tmux -u "$@" 2>/dev/null) || status=$?
     printf '%s' "$out"
+    # read ends with 1 at the end of the output and above 128 at its limit.
+    [ "$status" -le 128 ] || return 124
+    wait "$!"
 }
 
 # tidy_members group: the sessions of the group as the server lists them,
@@ -94,7 +116,7 @@ tidy_kill() {
     [[ $1 =~ ^\$[0-9]+$ && $2 =~ ^@[0-9]+$ && $3 == '#{&&:'* ]] || return 0
     tidy_tmux if-shell -F -t "$target" "$3" \
         "kill-window -t '$target' ; display-message -p CLOSED" \
-        'display-message -p SKIPPED'
+        'display-message -p SKIPPED' || :
 }
 
 # tidy_screen target: rule 10, the bare prompt. Prints what speaks against
@@ -125,9 +147,200 @@ tidy_screen() {
     printf '%s' "${reasons# }"
 }
 
+# tidy_look lines: the process side of the look, for lines of a window's id,
+# its pane's process and its terminal. Prints what tmux-tidy-look answers;
+# the status is not 0 when that failed or was not done in two seconds. The
+# look does not count the open files of the process that started it, so it is
+# started by this shell itself, with no timeout(1) between the two, and
+# stopped by its id. ~/bin comes last on PATH: a script run from a key has
+# the tmux server's PATH, which need not hold it.
+tidy_look() {
+    local out="" status=0
+    IFS= read -r -d '' -t 2 out < <(exec 9>&-; PATH="$PATH:$HOME/bin" exec tmux-tidy-look <<< "$1" 2>/dev/null) || status=$?
+    if [ "$status" -gt 128 ]; then
+        kill "$!" 2>/dev/null
+        return 124
+    fi
+    printf '%s' "$out"
+    wait "$!"
+}
+
+# tidy_same_process pid start-time executable: is the process still the one
+# of the look? Prints 5.changed when /proc shows another start time or
+# executable, 5.unread when it cannot be read. "-" is a value the look did
+# not know, and nothing is compared with it.
+tidy_same_process() {
+    local text="" fields exe
+    { IFS= read -r -d '' text < "/proc/$1/stat"; } 2>/dev/null
+    # The name before the fields can hold spaces and parentheses, so they are
+    # counted from its last one; the start time is the twentieth.
+    read -r -a fields <<< "${text##*) }"
+    exe=$(timeout 1 readlink "/proc/$1/exe" 2>/dev/null 9>&-)
+    # The look leaves this ending out too: an upgrade replaced the file.
+    exe=${exe% (deleted)}
+    if [ -z "${fields[19]:-}" ] || [ -z "$exe" ]; then
+        printf '5.unread'
+    elif [[ ( $2 != - && $2 != "${fields[19]}" ) || ( $3 != - && $3 != "$exe" ) ]]; then
+        printf '5.changed'
+    fi
+}
+
+# tidy_group_reason: what rule 1 says against the project as a whole, from
+# the names tidy_candidates sets. The members are judged on the very text
+# that a kill's condition will carry. A name no format can carry has to end
+# here, and so has a holder without a group, whose group name is empty.
+tidy_group_reason() {
+    local members member
+    [ -n "$TIDY_SID" ] || { printf '1.holder'; return; }
+    [[ $TIDY_KEY =~ ^$TIDY_NAME$ && $TIDY_GROUP =~ ^$TIDY_NAME$ ]] || { printf '1.group'; return; }
+    [ -n "$TIDY_MEMBERS" ] || { printf '1.unread'; return; }
+    # The holder can have gone since the sessions were listed.
+    [[ $TIDY_MEMBERS == *"$TIDY_SID=$TIDY_KEY "* ]] || { printf '1.holder'; return; }
+    read -r -a members <<< "$TIDY_MEMBERS"
+    for member in "${members[@]}"; do
+        [ "$member" != "$TIDY_SID=$TIDY_KEY" ] || continue
+        [[ $member =~ ^\$[0-9]+=(.*)_[0-9]+$ && ${BASH_REMATCH[1]} == "$TIDY_KEY" ]] || { printf '1.group'; return; }
+    done
+}
+
+# tidy_in_order reasons...: each of them once, in the order of TIDY_REASONS.
+# A word that is not in there comes last, so that it still keeps its window.
+tidy_in_order() {
+    local reason line=""
+    local -A found=()
+    for reason; do found[$reason]=1; done
+    for reason in "${TIDY_REASONS[@]}" "$@"; do
+        [ -z "${found[$reason]:-}" ] || line+=" $reason"
+        found[$reason]=""
+    done
+    printf '%s' "${line# }"
+}
+
+# tidy_candidates session pressed-window: the look at every window of the
+# project of a session, given by its name or its id; pressed-window is the
+# id of the window the key was pressed in, or "-". One line per window, in
+# the order of their numbers: "<number> <window id> <pane id> <pane pid>
+# <stamp> <reasons>", with "-" for a window that no rule keeps. It also sets
+# the facts a kill's condition is made of: TIDY_KEY, TIDY_GEN, TIDY_SID (the
+# holder, empty when there is none in the group), TIDY_GROUP and
+# TIDY_MEMBERS. Call it as lines=${ tidy_candidates "$session" "$window"; },
+# since $( ) would lose them. Status 2 when there is no such session, 4 when
+# tmux or the processes could not be read; no line is printed then.
+tidy_candidates() {
+    local pressed=$2 by=name asked="" shown=" " project now format sessions windows looked i
+    local gen sid attached claimed wid group name
+    local number pane pid tty stamp projects clients panes dead mode pipe automatic shell stateless
+    local start exe rest to_look_at="" lines=() ids=() pids=()
+    local -A reasons=() answer=()
+    TIDY_KEY="" TIDY_GEN="" TIDY_SID="" TIDY_GROUP="" TIDY_MEMBERS=""
+
+    # tmux keeps no colon in a session's name, so it can stand between the
+    # fields; every other field is a number, an id or the path of a terminal.
+    format='#{start_time}-#{pid}:#{session_id}:#{session_attached}:#{==:#{@view},1}'
+    format+=':#{window_id}:#{session_group}:#{session_name}'
+    sessions=${ tidy_tmux list-sessions -F "$format"; } || return 4
+    # Compared as text here: as a target tmux would take the start of a name,
+    # or a pattern.
+    [[ ! $1 =~ ^\$[0-9]+$ ]] || by=sid
+    while IFS=: read -r gen sid attached claimed wid group name; do
+        [ "${!by}" = "$1" ] || continue
+        # shellcheck disable=SC2034  # TIDY_GEN is for the caller
+        asked=$sid TIDY_GEN=$gen TIDY_GROUP=$group TIDY_KEY=${name%%_*}
+    done <<< "$sessions"
+    [ -n "$asked" ] || return 2
+    while IFS=: read -r gen sid attached claimed wid group name; do
+        [[ $sid == "$asked" || ( -n $group && $group == "$TIDY_GROUP" ) ]] || continue
+        [ "$name" != "$TIDY_KEY" ] || TIDY_SID=$sid
+        # Rule 2 as tmux-attach picks: a terminal is on the session, or one
+        # has claimed it and is about to be.
+        [ "$attached $claimed" = "0 0" ] || shown+="$wid "
+    done <<< "$sessions"
+
+    # The clock first: a window can only look younger for it.
+    now=$EPOCHSECONDS
+    format='#{window_index}:#{window_id}:#{pane_id}:#{pane_pid}:#{pane_tty}:#{window_activity}'
+    format+=':#{window_linked_sessions}:#{window_active_clients}'
+    format+=':#{window_panes}:#{pane_dead}:#{pane_in_mode}:#{pane_pipe}:#{automatic-rename}'
+    format+=':#{m/r:^(bash|zsh|sh|fish|dash)$,#{pane_current_command}}'
+    # d: tells an option that is not set from one set to nothing.
+    format+=':#{==:#{d:@claude_state},}'
+    windows=${ tidy_tmux list-windows -t "${TIDY_SID:-$asked}" -F "$format"; } || return 4
+    [ -z "$TIDY_SID" ] || TIDY_MEMBERS=${ tidy_members "$TIDY_GROUP"; } || TIDY_MEMBERS=""
+    project=${ tidy_group_reason; }
+
+    while IFS=: read -r number wid pane pid tty stamp projects clients panes dead mode pipe automatic shell stateless; do
+        [ -n "$wid" ] || continue
+        rest=$project
+        [ "$projects" = 1 ] || rest+=" 1.linked"
+        [[ $shown != *" $wid "* ]] || rest+=" 2.shown"
+        [ "$clients" = 0 ] || rest+=" 2.client"
+        [ "$wid" != "$pressed" ] || rest+=" 2.pressed"
+        [ "$panes" = 1 ] || rest+=" 3.panes"
+        [ "$dead" = 0 ] || rest+=" 3.dead"
+        [ "$mode" = 0 ] || rest+=" 3.mode"
+        [ "$pipe" = 0 ] || rest+=" 3.pipe"
+        [ "$automatic" = 1 ] || rest+=" 4.named"
+        [ "$stateless" = 1 ] || rest+=" 6.state"
+        [ "$((now - ${stamp:-now}))" -ge "$TIDY_QUIET" ] || rest+=" 7.fresh"
+        # One live pane: only then is there one process and one screen to
+        # look at.
+        if [ "$panes $dead" = "1 0" ]; then
+            [ "$shell" = 1 ] || rest+=" 5.front"
+            to_look_at+="$wid $pid $tty"$'\n'
+            pids[${#ids[@]}]=$pid
+        fi
+        reasons[$wid]=$rest
+        ids+=("$wid") lines+=("$number $wid $pane $pid $stamp")
+    done <<< "$windows"
+
+    # All of them in one pass over the machine's processes.
+    looked=${ tidy_look "${to_look_at%$'\n'}"; } || return 4
+    while read -r wid rest; do [ -z "$wid" ] || answer[$wid]=$rest; done <<< "$looked"
+    for i in "${!pids[@]}"; do
+        wid=${ids[i]}
+        read -r start exe rest <<< "${answer[$wid]:-- - 5.unread 8.unread 9.unread}"
+        reasons[$wid]+=" $rest ${ tidy_screen "$wid"; } ${ tidy_same_process "${pids[i]}" "$start" "$exe"; }"
+    done
+
+    for i in "${!ids[@]}"; do
+        # shellcheck disable=SC2086  # one word per reason
+        rest=${ tidy_in_order ${reasons[${ids[i]}]}; }
+        printf '%s %s\n' "${lines[i]}" "${rest:--}"
+    done
+}
+
 main() {
-    echo 'tmux-tidy: nothing to run yet, the file holds only the kill condition and the reading of the screen' >&2
-    return 2
+    local session="" pressed=- lines number wid reasons
+    if [[ $# -gt 1 || ( $# -eq 1 && ( -z $1 || $1 == -* ) ) ]]; then
+        echo 'usage: tmux-tidy [session]' >&2
+        return 2
+    fi
+    if [[ -n ${TMUX:-} && -n ${TMUX_PANE:-} ]]; then
+        # The window the script runs in is the pressing one.
+        IFS=' ' read -r session pressed <<< "${ tidy_tmux display-message -p -t "$TMUX_PANE" '#{session_id} #{window_id}'; }"
+        if [[ ! "$session $pressed" =~ ^\$[0-9]+\ @[0-9]+$ ]]; then
+            echo 'tmux-tidy: tmux does not say which window this is' >&2
+            return 4
+        fi
+    fi
+    session=${1:-$session}
+    if [ -z "$session" ]; then
+        echo 'tmux-tidy: outside tmux it needs the name of a session' >&2
+        return 2
+    fi
+    lines=${ tidy_candidates "$session" "$pressed"; }
+    case $? in
+        0) ;;
+        2) echo "tmux-tidy: there is no session $session" >&2; return 2 ;;
+        *) echo 'tmux-tidy: tmux or the processes could not be read' >&2; return 4 ;;
+    esac
+    while IFS=' ' read -r number wid _ _ _ reasons; do
+        case $reasons in
+            "") ;;
+            -) echo "$number  $wid  close" ;;
+            *) echo "$number  $wid  keep  $reasons" ;;
+        esac
+    done <<< "$lines"
 }
 
 # Only a sourced file may return here. The names do not tell: a shell can
