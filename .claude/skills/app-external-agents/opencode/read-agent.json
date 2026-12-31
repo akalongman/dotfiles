@@ -4,12 +4,15 @@
       "mode": "primary",
       "description": "Read-level agent injected by the app-external-agents skill",
       "permission": {
-        "edit": "deny",
-        "external_directory": "deny",
-        "webfetch": "deny",
-        "websearch": "deny",
-        "task": "deny",
-        "skill": "deny",
+        "*": "deny",
+        "read": {
+          "*": "allow",
+          "*.env": "deny",
+          "*.env.*": "deny",
+          "*.env.example": "allow"
+        },
+        "glob": "allow",
+        "grep": "allow",
         "bash": {
           "*": "deny",
           "git log *": "allow",
@@ -47,7 +50,8 @@
           "rg *--pre*": "deny",
           "rg *--hostname-bin*": "deny",
           "*>*": "deny"
-        }
+        },
+        "external_directory": "deny"
       },
       "prompt": "You answer from the files you are pointed at. You may run only these shell commands: git log, git show, git diff, git status, git branch, git blame, ls, cat, head, tail, find, grep, rg, wc, uname. Output redirection is denied too (any >, including 2>/dev/null and 2>&1), so run commands without it. Every other shell command, every file edit, every write outside the project directory and every web access is denied by rule. When a denied command would have settled a question, say which command and what you expected instead of running it. Do not modify any files and do not run experiments."
     }

@@ -90,8 +90,8 @@ teardown() { # the suite's one EXIT trap; runs whatever failed
 clean_env() { # drops what could point git or the runner at the owner's setup
     local v vars
     unset GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_TEMPLATE_DIR \
-        GIT_CEILING_DIRECTORIES XDG_CONFIG_HOME XDG_DATA_HOME CODEX_HOME GH_CONFIG_DIR CLAUDE_CONFIG_DIR GNUPGHOME OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT \
-        OPENCODE_CONFIG_DIR OPENCODE_CONFIG_PROJECT_DISABLE OPENCODE_DISABLE_CLAUDE_CODE_PROMPT OPENCODE_DISABLE_CLAUDE_CODE_SKILLS \
+        GIT_CEILING_DIRECTORIES XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME CODEX_HOME GH_CONFIG_DIR CLAUDE_CONFIG_DIR GNUPGHOME \
+        OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_CONFIG_DIR OPENCODE_DB OPENCODE_CONFIG_PROJECT_DISABLE OPENCODE_DISABLE_CLAUDE_CODE_PROMPT OPENCODE_DISABLE_CLAUDE_CODE_SKILLS \
         EXT_RUN_GRACE EXT_RUN_KILL_WAIT EXT_RUN_PREFLIGHT_LIMIT EXT_RUN_POLL EXT_RUN_START_WAIT \
         EXT_PATH EXT_CWD EXT_RUNNER PRE_LIMIT
     if ! vars="$(git rev-parse --local-env-vars)"; then
@@ -1167,8 +1167,8 @@ assert_nofile "$CALLS/version.started" "ps-cannot-list: no version command"
 
 # For OpenCode, step 2 also refuses a list of accepted versions in the
 # settings file that is empty or holds what is not a version, which does not
-# stop a Codex run, and a HOME that is not absolute, since the protected
-# directories are found from it.
+# stop a Codex run. For every CLI it refuses a HOME that is not absolute,
+# since the protected directories are found from it.
 new_case oc-accepted-empty
 conf="$CASE/skill/scripts/ext-run.conf"
 answering qwen 1
@@ -1191,14 +1191,16 @@ answering codex 1
 ext run --cli codex --run-dir "$RUN"
 assert_eq "$rc" 0 "oc-accepted-empty: codex runs"
 
-new_case oc-home-relative
+new_case home-relative
 EXT_VARS=("HOME=home")
-answering qwen 1
-ext run --cli qwen --run-dir "$RUN"
-assert_eq "$rc" 18 "oc-home-relative: rc"
-assert_contains "$ERR" "HOME is not an absolute path" "oc-home-relative: message"
-assert_eq "$(ncalls qwen)" 0 "oc-home-relative: no call"
-assert_nofile "$RUN/qwen.status" "oc-home-relative: no status"
+for cli in qwen codex agy; do
+    answering "$cli" 1
+    ext run --cli "$cli" --run-dir "$RUN"
+    assert_eq "$rc" 18 "home-relative $cli: rc"
+    assert_contains "$ERR" "HOME is not an absolute path" "home-relative $cli: message"
+    assert_eq "$(ncalls "$cli")" 0 "home-relative $cli: no call"
+    assert_nofile "$RUN/$cli.status" "home-relative $cli: no status"
+done
 
 # An awk that runs and prints nothing leaves the waits unconverted: the run
 # stops before it writes, instead of taking every wait as zero and every
@@ -4312,8 +4314,12 @@ oc_grants() { # key k: the read agent's external_directory in that invocation's 
             2>/dev/null
 }
 
-oc_skill_rule() { # key k: the read agent's rule for the skill tool in that invocation's config
-    oc_config "$1" "$2" | jq -r '.agent["ext-read"].permission.skill' 2>/dev/null
+# The read agent's rules by key, in the order OpenCode applies them: a deny of
+# everything, then what is opened again.
+OC_RULE_KEYS='["*","read","glob","grep","bash","external_directory"]'
+
+oc_rule_keys() { # key k: the keys of the read agent's permission object in that invocation's config, in order
+    oc_config "$1" "$2" | jq -c '.agent["ext-read"].permission | keys_unsorted' 2>/dev/null
 }
 
 config_as_injected() { # key k file: true when that file of the run directory holds exactly what the invocation was given
@@ -4349,7 +4355,7 @@ for k in 1 2; do
     assert_eq "$(callf qwen "$k" config_dir)" empty "oc-env $k: the config folder was there and empty"
     assert_eq "$(callf qwen "$k" env.json | jq -r .OPENCODE_CONFIG)" null "oc-env $k: the caller's OPENCODE_CONFIG did not reach the call"
     assert_eq "$(argv qwen "$k" | jq -r '.[1]')" --standalone "oc-env $k: --standalone at index 1"
-    assert_eq "$(oc_skill_rule qwen "$k")" deny "oc-env $k: the skill tool is denied"
+    assert_eq "$(oc_rule_keys qwen "$k")" "$OC_RULE_KEYS" "oc-env $k: the agent's rules in the file's order"
 done
 assert_nofile "$RUN/qwen.lock" "oc-env: the config folder went with the lock directory"
 assert_eq "$(config_as_injected qwen 1 qwen.first1.config.json)" true "oc-env: qwen.first1.config.json is what the first attempt got"
@@ -4360,8 +4366,16 @@ assert_eq "$(callf codex 1 env.json | jq -r .OPENCODE_CONFIG)" "$CASE/caller/oc.
 
 new_case oc-shipped-agents
 assert_eq "$(ls -A "$SKILL/opencode")" read-agent.json "oc-shipped-agents: the read agent alone"
-assert_eq "$(jq -r '.agent["ext-read"].permission.skill' "$SKILL/opencode/read-agent.json")" deny \
-    "oc-shipped-agents: the read agent denies the skill tool"
+assert_nofile "$SKILL/opencode/edit-agent.json" "oc-shipped-agents: no edit agent"
+x="$(jq -c '.agent["ext-read"].permission' "$SKILL/opencode/read-agent.json")"
+assert_eq "$(jq -c keys_unsorted <<< "$x")" "$OC_RULE_KEYS" "oc-shipped-agents: the rules in order"
+assert_eq "$(jq -r '.["*"]' <<< "$x")" deny "oc-shipped-agents: the first denies everything"
+assert_eq "$(jq -c .read <<< "$x")" '{"*":"allow","*.env":"deny","*.env.*":"deny","*.env.example":"allow"}' \
+    "oc-shipped-agents: file reads, without the .env files"
+assert_eq "$(jq -c '[.glob, .grep, .external_directory]' <<< "$x")" '["allow","allow","deny"]' \
+    "oc-shipped-agents: the two search tools, and no outside directory"
+assert_eq "$(jq -c '.bash | to_entries[0] | [.key, .value]' <<< "$x")" '["*","deny"]' \
+    "oc-shipped-agents: the shell list begins with a deny of everything"
 
 # OpenCode has no edit level: an alias and a full model id are refused before
 # anything is written or started.
@@ -4384,6 +4398,7 @@ assert_eq "$rc" 0 "oc-allow: rc"
 assert_eq "$(oc_grants qwen 1)" \
     "*=deny $CASE/out/a=allow $CASE/out/a/*=allow $CASE/out/b=allow $CASE/out/b/*=allow" \
     "oc-allow: deny everything, then each directory and everything under it"
+assert_eq "$(oc_rule_keys qwen 1)" "$OC_RULE_KEYS" "oc-allow: the grants keep the place of external_directory"
 assert_eq "$(st '.allow_dirs | length')" 2 "oc-allow: allow_dirs"
 
 new_case oc-allow-link
@@ -4397,6 +4412,35 @@ assert_eq "$(oc_config qwen 1 | jq -r '.agent["ext-read"].permission.external_di
     "$CASE/out/a $CASE/out/a/*" "oc-allow-link: the canonical path is granted"
 assert_eq "$(st '.allow_dirs[0]')" "$CASE/out/a" "oc-allow-link: allow_dirs holds the canonical path"
 
+# OpenCode reads "{env:X}" and "{file:X}" in the injected config as something
+# to fill in, and a backslash as a slash, so a name that holds one of the
+# three characters would grant another directory than the one checked. The
+# canonical path is judged: a link's own name does not count.
+new_case oc-allow-odd-name
+odd="its name holds '{', '}' or a backslash, which OpenCode would read as something else"
+answering qwen 1
+mkdir -p "$CASE/plain"
+for n in 'a{env:X}' 'a}b' 'a\b'; do
+    l="oc-allow-odd-name $n"
+    mkdir -p "$CASE/$n/sub"
+    for d in "$CASE/$n" "$CASE/$n/sub"; do
+        ext run --cli qwen --run-dir "$RUN" --allow-dir "$d"
+        assert_eq "$rc" 64 "$l: rc"
+        assert_eq "$OUT" "qwen: usage_error (the outside directory $d resolves to $d: $odd); status: none" "$l: summary"
+    done
+    ln -s "$CASE/$n" "$CASE/to-odd"
+    ext run --cli qwen --run-dir "$RUN" --allow-dir "$CASE/to-odd"
+    assert_eq "$OUT" "qwen: usage_error (the outside directory $CASE/to-odd resolves to $CASE/$n: $odd); status: none" \
+        "$l: a link to it"
+    rm "$CASE/to-odd"
+done
+assert_eq "$(ncalls qwen)" 0 "oc-allow-odd-name: no call"
+assert_eq "$(ls -A "$RUN")" prompt.md "oc-allow-odd-name: nothing written"
+ln -s "$CASE/plain" "$CASE/l{1}"
+ext run --cli qwen --run-dir "$RUN" --allow-dir "$CASE/l{1}"
+assert_eq "$rc" 0 "oc-allow-odd-name: a link with such a name to a plain directory passes"
+assert_eq "$(oc_grants qwen 1)" "*=deny $CASE/plain=allow $CASE/plain/*=allow" "oc-allow-odd-name: the plain path is granted"
+
 new_case oc-allow-resume
 mkdir "$CASE/out"
 play qwen 1 --stdout "$(t_oc_empty_final S)"
@@ -4405,6 +4449,57 @@ ext run --cli qwen --run-dir "$RUN" --allow-dir "$CASE/out"
 assert_eq "$rc" 0 "oc-allow-resume: rc"
 assert_eq "$(oc_grants qwen 2)" "*=deny $CASE/out=allow $CASE/out/*=allow" "oc-allow-resume: the resume has the same grants"
 assert_eq "$(oc_grants qwen 2)" "$(oc_grants qwen 1)" "oc-allow-resume: as the first attempt"
+
+# The directories, the boundary and the protected list are read again before a
+# resume. Each row changes the disk while the first attempt runs: the granted
+# directory is removed, or replaced by a link into a protected directory, or a
+# protected directory becomes a link to it.
+for row in gone link list; do
+    new_case "oc-resume-revalidated-$row"
+    l="$CASE_NAME" out="$CASE/out"
+    mkdir -p "$out" "$HOME/.ssh/sub"
+    play qwen 1 --stdout "$(t_oc_empty_final S)" --hold
+    play qwen 2 --stdout "$(t_oc_only S)"
+    ext_bg run --cli qwen --run-dir "$RUN" --allow-dir "$out"
+    wait_for "$CALLS/qwen.1/started"
+    case "$row" in
+        gone) rmdir "$out" && why="the outside directory $out does not exist" ;;
+        link)
+            rmdir "$out" && ln -s "$HOME/.ssh/sub" "$out"
+            why="the outside directory $out is protected: $HOME/.ssh/sub overlaps $HOME/.ssh, "
+            ;;
+        list) ln -s "$out" "$HOME/.codex" && why="the outside directory $out is protected: $out overlaps $out, " ;;
+    esac
+    rm "$CALLS/version.started"
+    release qwen 1
+    ext_wait
+    assert_eq "$rc" 64 "$l: rc"
+    assert_eq "$(st .outcome)" usage_error "$l: outcome"
+    assert_eq "$(st .phase)" resume "$l: phase"
+    assert_begins "$(st .message)" "$why" "$l: message"
+    assert_eq "$(ncalls qwen)" 1 "$l: no resume call"
+    assert_nofile "$CALLS/version.started" "$l: no version command"
+    assert_eq "$(stj '[.attempts[].phase]')" '["first"]' "$l: the first attempt recorded, and no other"
+    assert_eq "$(stj '[.resume_used, .resume_reason]')" '[false,null]' "$l: the resume is not used"
+    assert_eq "$(stj .allow_dirs)" "[\"$out\"]" "$l: allow_dirs as the first attempt had them"
+    assert_nofile "$RUN/qwen.resume1.stdout" "$l: no resume file"
+    assert_nofile "$RUN/qwen.lock" "$l: no lock"
+done
+
+# What the check finds is what the resume is given and the status records.
+new_case oc-resume-revalidated-moved
+mkdir "$CASE/out" "$CASE/new"
+play qwen 1 --stdout "$(t_oc_empty_final S)" --hold
+play qwen 2 --stdout "$(t_oc_only S)"
+ext_bg run --cli qwen --run-dir "$RUN" --allow-dir "$CASE/out"
+wait_for "$CALLS/qwen.1/started"
+rmdir "$CASE/out" && ln -s "$CASE/new" "$CASE/out"
+release qwen 1
+ext_wait
+assert_eq "$(st .outcome)" answered_after_resume "oc-resume-revalidated-moved: outcome"
+assert_eq "$(oc_grants qwen 2)" "*=deny $CASE/new=allow $CASE/new/*=allow" "oc-resume-revalidated-moved: the resume's grants"
+assert_eq "$(stj .allow_dirs)" "[\"$CASE/new\"]" "oc-resume-revalidated-moved: allow_dirs"
+assert_eq "$(st .boundary)" "$WORK" "oc-resume-revalidated-moved: boundary"
 
 new_case oc-continue-config
 play qwen 1 --stdout "$(t_oc_only S)"
@@ -4415,7 +4510,7 @@ play qwen 2 --stdout "$(t_oc_only S)"
 ext continue --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 0 "oc-continue-config: rc"
 assert_eq "$(oc_grants qwen 2)" "*=deny $CASE/out=allow $CASE/out/*=allow" "oc-continue-config: the recorded directory is granted"
-assert_eq "$(oc_skill_rule qwen 2)" deny "oc-continue-config: the skill tool is denied"
+assert_eq "$(oc_rule_keys qwen 2)" "$OC_RULE_KEYS" "oc-continue-config: the agent's rules in the file's order"
 assert_eq "$(config_as_injected qwen 2 qwen.continue1.config.json)" true \
     "oc-continue-config: qwen.continue1.config.json is what was injected"
 
@@ -4439,6 +4534,22 @@ assert_eq "$rc" 64 "continue-oc-bad-record: rc"
 assert_contains "$ERR" protected "continue-oc-bad-record: the reason"
 unchanged "$RUN/qwen.status" "continue-oc-bad-record"
 assert_eq "$(ncalls qwen)" 1 "continue-oc-bad-record: no call after the run"
+
+# A continue judges with the protected directories as they stand in the
+# recorded directory: a relative OPENCODE_CONFIG names another folder in the
+# caller's.
+new_case continue-oc-protected-list
+answering qwen 1
+ext run --cli qwen --run-dir "$RUN"
+mkdir -p "$CASE/conf" "$CASE/a/b"
+fake_ul qwen ".allow_dirs=[\"$CASE/conf\"]"
+keep "$RUN/qwen.status"
+EXT_VARS=("OPENCODE_CONFIG=../conf/oc.json")
+EXT_CWD="$CASE/a/b" ext continue --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 64 "continue-oc-protected-list: rc"
+assert_contains "$ERR" "$CASE/conf overlaps $CASE/conf, " "continue-oc-protected-list: the reason"
+unchanged "$RUN/qwen.status" "continue-oc-protected-list"
+assert_eq "$(ncalls qwen)" 1 "continue-oc-protected-list: no call after the run"
 
 # A record that asks for what a new run is refused, the edit level or an
 # effort that is not one word, is refused as that run is.
@@ -4763,7 +4874,7 @@ for b in / /tmp /home /var/tmp home parent-of-home; do
     refused 'too broad' "$b"
 done
 
-for p in .claude .claude/skills/x .claude2 .codex .gemini .config/opencode .local/share/opencode .opencode \
+for p in .claude .claude/skills/x .claude2 .codex .gemini .config/opencode .local/share/opencode .local/state/opencode .opencode \
     .ssh .gnupg .aws .secrets .config/gh .config; do
     q="${p#.}"
     new_case "refuse-protected-${q//\//-}"
@@ -4843,6 +4954,101 @@ mkdir -p "$HOME/.gnupg/sub"
 EXT_VARS=("GNUPGHOME=$CASE/gpg")
 refused protected "$HOME/.gnupg/sub"
 
+# OpenCode's state folder holds the password of its background service, and
+# its own variables name where its config and its database are. A variable that
+# names a file protects the folder that holds it and, for a link, the folder
+# that holds the link's target as well. A relative OPENCODE_CONFIG starts at
+# the working directory, a relative OPENCODE_DB at OpenCode's data folder.
+while read -r row var value dir; do
+    new_case "oc-state-protected-$row"
+    mkdir -p "$CASE/lnk" "$CASE/real" && : > "$CASE/real/f" && ln -s "$CASE/real/f" "$CASE/lnk/f"
+    eval "value=\"$value\" dir=\"$dir\""
+    mkdir -p "$dir"
+    EXT_VARS=("$var=$value")
+    if [ "$row" = db-relative-xdg ]; then EXT_VARS+=("XDG_DATA_HOME=$CASE/xdg"); fi
+    refused "$dir overlaps $dir, where settings, sessions or credentials live" "$dir"
+    assert_eq "$(ls -A "$RUN")" prompt.md "$CASE_NAME: nothing written"
+done <<'EOF'
+default XDG_STATE_HOME $CASE/xst $HOME/.local/state/opencode
+moved XDG_STATE_HOME $CASE/xst $CASE/xst/opencode
+config-dir OPENCODE_CONFIG_DIR $CASE/oc/conf $CASE/oc/conf
+config OPENCODE_CONFIG $CASE/oc/x.json $CASE/oc
+config-relative OPENCODE_CONFIG ../oc/x.json $CASE/oc
+config-link OPENCODE_CONFIG $CASE/lnk/f $CASE/lnk
+config-link-target OPENCODE_CONFIG $CASE/lnk/f $CASE/real
+db OPENCODE_DB $CASE/oc/x.db $CASE/oc
+db-relative OPENCODE_DB ../../oc/x.db $HOME/.local/oc
+db-relative-xdg OPENCODE_DB ../oc/x.db $CASE/xdg/oc
+db-link OPENCODE_DB $CASE/lnk/f $CASE/lnk
+db-link-target OPENCODE_DB $CASE/lnk/f $CASE/real
+EOF
+
+# A bare name lies in the working directory itself, and a file directly under
+# the root is held by the root.
+new_case oc-state-protected-bare
+answering qwen 1
+EXT_VARS=(OPENCODE_CONFIG=x.json)
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 64 "oc-state-protected-bare: rc"
+assert_contains "$OUT" "the project boundary $WORK is protected: it overlaps $WORK, " "oc-state-protected-bare: the working directory"
+EXT_VARS=(OPENCODE_DB=/x.db)
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 64 "oc-state-protected-bare: a file under the root: rc"
+assert_contains "$OUT" "$RUN overlaps /, " "oc-state-protected-bare: the root"
+assert_eq "$(ncalls qwen)" 0 "oc-state-protected-bare: no call"
+assert_eq "$(ls -A "$RUN")" prompt.md "oc-state-protected-bare: nothing written"
+
+# What lies beside those folders is granted, and ":memory:" names no file.
+new_case oc-state-protected-beside
+mkdir -p "$HOME/.local/state/other" "$CASE/oc/conf" "$CASE/oc-not"
+EXT_VARS=("XDG_STATE_HOME=$CASE/xst" "OPENCODE_CONFIG_DIR=$CASE/oc/conf" "OPENCODE_CONFIG=$CASE/oc/x.json" OPENCODE_DB=:memory:)
+answering qwen 1
+ext run --cli qwen --run-dir "$RUN" --allow-dir "$HOME/.local/state/other" --allow-dir "$CASE/oc-not"
+assert_eq "$rc" 0 "oc-state-protected-beside: rc"
+
+# A run directory that is, lies inside or contains a protected directory is
+# refused for every CLI before the claim: a live process holds the claim here,
+# and a refusal that came after it would name that claim.
+new_case run-dir-protected
+mkdir -p "$HOME/.ssh" "$HOME/.config"
+make_run "$HOME/.ssh/run" && make_run "$HOME/.ssh-not" && ln -s "$HOME/.ssh/run" "$CASE/lnk" || exit 2
+for cli in codex agy qwen; do
+    answering "$cli" 1
+    for row in "$HOME/.ssh/run $HOME/.ssh" "$HOME/.ssh $HOME/.ssh" "$HOME/.config $HOME/.config/opencode"; do
+        d="${row% *}" l="run-dir-protected $cli ${row% *}"
+        ext run --cli "$cli" --run-dir "$d"
+        assert_eq "$rc" 64 "$l: rc"
+        assert_eq "$OUT" "$cli: usage_error (the run directory $d is protected: $d overlaps ${row#* }, where settings, sessions or credentials live; use a run directory elsewhere); status: none" \
+            "$l: summary"
+    done
+    assert_eq "$(ls -A "$HOME/.ssh/run")" prompt.md "run-dir-protected $cli: nothing written"
+    ext run --cli "$cli" --run-dir "$CASE/lnk"
+    assert_contains "$OUT" "the run directory $CASE/lnk is protected: $HOME/.ssh/run overlaps $HOME/.ssh, " "run-dir-protected $cli: through a link"
+    mkdir "$HOME/.ssh/run/$cli.lock" && printf '%s\n' "$$" > "$HOME/.ssh/run/$cli.lock/pid"
+    ext run --cli "$cli" --run-dir "$HOME/.ssh/run"
+    assert_contains "$OUT" "is protected" "run-dir-protected $cli: before the claim"
+    rm -r "$HOME/.ssh/run/$cli.lock"
+    assert_eq "$(ncalls "$cli")" 0 "run-dir-protected $cli: no call"
+    RUN="$HOME/.ssh-not" ext run --cli "$cli" --run-dir "$HOME/.ssh-not"
+    assert_eq "$rc" 0 "run-dir-protected $cli: a directory whose name only begins so is taken"
+done
+
+# A continue makes the same check, and leaves the record as it was.
+new_case run-dir-protected-continue
+for cli in codex agy qwen; do
+    answering "$cli" 1
+    ext run --cli "$cli" --run-dir "$RUN"
+    fake_ul "$cli"
+    keep "$RUN/$cli.status"
+    EXT_VARS=("GNUPGHOME=$RUN/gpg")
+    ext continue --cli "$cli" --run-dir "$RUN"
+    EXT_VARS=()
+    assert_eq "$rc" 64 "run-dir-protected-continue $cli: rc"
+    assert_contains "$OUT" "the run directory $RUN is protected: $RUN overlaps $RUN/gpg, " "run-dir-protected-continue $cli: the reason"
+    unchanged "$RUN/$cli.status" "run-dir-protected-continue $cli"
+    assert_eq "$(ncalls "$cli")" 1 "run-dir-protected-continue $cli: no call after the run"
+done
+
 new_case refuse-edit-level
 mkdir "$CASE/out"
 refused 'read level only' "$CASE/out" --level edit
@@ -4883,6 +5089,39 @@ assert_eq "$rc" 64 "oc-inside-protected: rc"
 assert_contains "$ERR" protected "oc-inside-protected: the reason"
 assert_contains "$ERR" bundle "oc-inside-protected: the remedy"
 assert_eq "$(ncalls qwen)" 0 "oc-inside-protected: no call"
+
+# OpenCode takes the folder that holds the nearest .hg as the project when no
+# git work tree holds the working directory: above it that is more than the
+# runner checked, in it both take the same folder.
+new_case oc-hg
+mkdir -p "$CASE/hg/.hg" "$CASE/hg/a/b" "$CASE/hg/own/.hg" "$CASE/hg/tree/sub"
+git -C "$CASE/hg/tree" init -q --template="$ROOT/tpl"
+answering qwen 1
+for WORK in "$CASE/hg/a" "$CASE/hg/a/b"; do
+    ext run --cli qwen --run-dir "$RUN"
+    assert_eq "$rc" 64 "oc-hg ${WORK##*/}: rc"
+    assert_eq "$OUT" "qwen: usage_error (the working directory is in a Mercurial checkout without a git work tree; OpenCode would take the checkout as the project: use a bundle); status: none" \
+        "oc-hg ${WORK##*/}: summary"
+done
+assert_eq "$(ncalls qwen)" 0 "oc-hg: no call"
+assert_eq "$(ls -A "$RUN")" prompt.md "oc-hg: nothing written"
+n=0
+for row in "hg hg" "hg/own hg/own" "hg/tree/sub hg/tree"; do
+    n=$((n + 1))
+    WORK="$CASE/${row% *}" RUN="$CASE/run-$n"
+    make_run "$RUN" || exit 2
+    answering qwen "$n"
+    ext run --cli qwen --run-dir "$RUN"
+    assert_eq "$rc" 0 "oc-hg ${row% *}: rc"
+    assert_eq "$(st .boundary)" "$CASE/${row#* }" "oc-hg ${row% *}: boundary"
+done
+for cli in codex agy; do
+    RUN="$CASE/run-$cli" WORK="$CASE/hg/a"
+    make_run "$RUN" || exit 2
+    answering "$cli" 1
+    ext run --cli "$cli" --run-dir "$RUN"
+    assert_eq "$rc" 0 "oc-hg: $cli runs there"
+done
 
 new_case oc-bundle
 WORK="$RUN/bundle"

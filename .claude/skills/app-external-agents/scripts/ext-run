@@ -43,11 +43,12 @@ LEVEL=read LIMIT=90m RESUME_LIMIT=30m MODEL='' EFFORT='' RUN_ARG=''
 ALLOW_DIRS=()  # --allow-dir values as given
 ALLOW_CANON=() # what the CLI is given of them, the list the status records: OpenCode's grants, canonical (check_context); the ones agy's prompt copy names (agy_outside_dirs); none for Codex
 RUN_DIR='' CWD='' CANON=''
+PROTECTED=() PROTECTED_READ=0 # the protected directories, canonical, as load_protected last listed them; 0 makes its next call list them again
+PROTECTED_DIR=''              # the one in_protected found
 # OpenCode: what check_context found, and what the git queries left.
 BOUNDARY=''                   # the project boundary, canonical
-ABOVE=''                      # the .git that git_above found on the way up
+ABOVE=''                      # the .git or .hg that find_above found on the way up
 REASON=''                     # why check_allow_dir refused a directory
-PROTECTED=() PROTECTED_READ=0 # the protected directories, canonical, listed once per invocation
 HOME_CANON='' VAR_TMP_CANON=''
 GIT_VARS=() GIT_VARS_READ=0   # the variables git lists as local to a repository, read once per invocation; unset for every git query and OpenCode command
 GIT_OUT='' GIT_RC=0           # what the last git query printed, and its status
@@ -873,12 +874,13 @@ check_ground() {
             valid_version "$v" ||
                 end_as prerequisite_failed "OC_ACCEPTED_VERSIONS in $conf holds what is not a version: '${v//[[:cntrl:]]/ }'"
         done
-        # The protected directories are found from it.
-        case "${HOME:-}" in
-            /*) ;;
-            *) end_as prerequisite_failed "HOME is not an absolute path; an OpenCode run needs it to find the protected directories" ;;
-        esac
     fi
+    # The protected directories are found from it, and every run directory is
+    # compared with them.
+    case "${HOME:-}" in
+        /*) ;;
+        *) end_as prerequisite_failed "HOME is not an absolute path; the runner needs it to find the protected directories" ;;
+    esac
     for h in jq timeout setsid realpath ps sha256sum awk; do
         type -P "$h" > /dev/null || missing+=("$h")
     done
@@ -936,10 +938,14 @@ check_knobs() { # the test knobs: three durations and two plain numbers of secon
 # ---------------------------------------------------------------------------
 # run: steps 3 to 7.
 
-take_run_dir() { # the run directory is a directory; RUN_DIR becomes its canonical absolute path
+take_run_dir() { # the run directory is a directory and overlaps no protected one; RUN_DIR becomes its canonical absolute path
     [ -d "$RUN_ARG" ] || end_as usage_error "the run directory is not a directory: $RUN_ARG"
     canonical "$RUN_ARG" || end_helper_failure usage_error "cannot resolve the run directory: $RUN_ARG"
     RUN_DIR="$CANON"
+    # Every CLI's run writes there, so the check is not OpenCode's alone.
+    if in_protected "$RUN_DIR"; then
+        end_as usage_error "the run directory $RUN_ARG is protected: $RUN_DIR overlaps $PROTECTED_DIR, where settings, sessions or credentials live; use a run directory elsewhere"
+    fi
 }
 
 byte_size() { # file: sets SIZE to its size in bytes; 1 when it cannot be read
@@ -1096,9 +1102,10 @@ take_snapshot() { # step 7 of a run, at the edit level and for agy: before.txt a
     # only when no .git lies on the way up; with one there, git failed on a
     # repository (a .git file it cannot read, one it refuses to trust), the
     # snapshot cannot be taken, and the run stops before the CLI starts. This
-    # step owns the status file, where no usage error is ever written.
+    # step owns the status file, where only the check before a resume
+    # (recheck_context) writes a usage error.
     if ! own_git "$CWD" rev-parse --is-inside-work-tree; then
-        if git_above "$CWD"; then
+        if find_above .git "$CWD"; then
             end_as prerequisite_failed "git rev-parse --is-inside-work-tree failed with status $GIT_RC in $CWD${GIT_ERR:+ ($GIT_ERR)}, and $ABOVE exists, so no before snapshot was taken"
         fi
         note "not a git repository: no before snapshot"
@@ -1503,8 +1510,9 @@ git_local_vars() { # sets GIT_VARS to the variables git lists as local to a repo
     # A git that did not answer, cannot be run, or answers with what is not a
     # list of names, or with a list that does not name GIT_DIR, is a missing
     # prerequisite. Any other failure is a usage error (the plan's Contract,
-    # run step 3), except once this invocation owns a status file, where no
-    # usage error is ever written.
+    # run step 3), except once this invocation owns a status file: the one
+    # check that writes a usage error there, recheck_context's before a
+    # resume, comes after the list was read.
     case "$GIT_RC" in
         0) ;;
         124 | 137) end_as prerequisite_failed "git did not answer within $EXT_RUN_PREFLIGHT_LIMIT (git rev-parse --local-env-vars)" ;;
@@ -1574,11 +1582,11 @@ own_git() { # [-o file] dir args...: one git query about dir, bounded, with the 
     return "$GIT_RC"
 }
 
-git_above() { # canonical dir: sets ABOVE to the first .git on the way up from dir, dir's own included; 1 when there is none
-    local d="$1"
+find_above() { # name canonical-dir: sets ABOVE to the first entry of that name (.git or .hg) on the way up from dir, dir's own included; 1 when there is none
+    local d="$2"
     while :; do
-        if [ -e "$d/.git" ] || [ -L "$d/.git" ]; then
-            ABOVE="${d%/}/.git"
+        if [ -e "$d/$1" ] || [ -L "$d/$1" ]; then
+            ABOVE="${d%/}/$1"
             return 0
         fi
         [ "$d" != / ] || return 1
@@ -1598,15 +1606,16 @@ project_boundary() { # dir: sets BOUNDARY to the top of the git work tree that h
     BOUNDARY="$CANON"
     # git found no work tree, or failed. That is the answer only when no .git
     # lies on the way up; otherwise the boundary is unknown and the run stops.
-    if git_above "$CANON"; then
+    if find_above .git "$CANON"; then
         end_as usage_error "cannot tell the project boundary of $1: git rev-parse --show-toplevel exited with status $GIT_RC there${GIT_ERR:+ ($GIT_ERR)}, and $ABOVE exists"
     fi
     return 1
 }
 
 protected_dirs() { # prints the protected directories, each made canonical and ended by a NUL
-    local p list=()
-    list=("$HOME/.codex" "$HOME/.gemini" "$HOME/.config/opencode" "$HOME/.local/share/opencode" "$HOME/.opencode" "$HOME/.claude")
+    local p list=() files=()
+    list=("$HOME/.codex" "$HOME/.gemini" "$HOME/.config/opencode" "$HOME/.local/share/opencode" "$HOME/.local/state/opencode"
+        "$HOME/.opencode" "$HOME/.claude")
     # This agent's numbered copies, those that exist.
     for p in "$HOME"/.claude[0-9]*; do
         if [ -e "$p" ] || [ -L "$p" ]; then list+=("$p"); fi
@@ -1617,9 +1626,28 @@ protected_dirs() { # prints the protected directories, each made canonical and e
     if [ -n "${CODEX_HOME:-}" ]; then list+=("$CODEX_HOME"); fi
     if [ -n "${XDG_CONFIG_HOME:-}" ]; then list+=("$XDG_CONFIG_HOME/opencode" "$XDG_CONFIG_HOME/gh"); fi
     if [ -n "${XDG_DATA_HOME:-}" ]; then list+=("$XDG_DATA_HOME/opencode"); fi
+    if [ -n "${XDG_STATE_HOME:-}" ]; then list+=("$XDG_STATE_HOME/opencode"); fi
     if [ -n "${GH_CONFIG_DIR:-}" ]; then list+=("$GH_CONFIG_DIR"); fi
     if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then list+=("$CLAUDE_CONFIG_DIR"); fi
     if [ -n "${GNUPGHOME:-}" ]; then list+=("$GNUPGHOME"); fi
+    # OpenCode's own variables name a folder and two files. OpenCode takes a
+    # relative OPENCODE_DB from its data folder, and ":memory:" is no file.
+    if [ -n "${OPENCODE_CONFIG_DIR:-}" ]; then list+=("$OPENCODE_CONFIG_DIR"); fi
+    if [ -n "${OPENCODE_CONFIG:-}" ]; then files+=("$OPENCODE_CONFIG"); fi
+    case "${OPENCODE_DB:-}" in
+        '' | :memory:) ;;
+        /*) files+=("$OPENCODE_DB") ;;
+        *) files+=("${XDG_DATA_HOME:-$HOME/.local/share}/opencode/$OPENCODE_DB") ;;
+    esac
+    # A file is protected with the folder that holds it and, when it is a
+    # symbolic link, with the one that holds its target. The "./" gives a bare
+    # name a folder, and the slash at the end leaves the root for a file
+    # directly under it.
+    for p in "${files[@]}"; do
+        case "$p" in /*) ;; *) p="./$p" ;; esac
+        canonical_any "$p" || return 1
+        list+=("${p%/*}/" "${CANON%/*}/")
+    done
     for p in "${list[@]}"; do
         # The part of the path that exists is resolved, so a symbolic link
         # above a directory that does not exist yet cannot hide it.
@@ -1628,7 +1656,7 @@ protected_dirs() { # prints the protected directories, each made canonical and e
     done
 }
 
-load_protected() { # sets PROTECTED, HOME_CANON and VAR_TMP_CANON, once per invocation; the first call also changes CANON (canonical_any), so a caller takes what it needs of CANON before calling it, or restores it after
+load_protected() { # sets PROTECTED, HOME_CANON and VAR_TMP_CANON, unless they are read already (PROTECTED_READ); a call that reads them also changes CANON (canonical_any), so a caller takes what it needs of CANON before calling it, or restores it after
     [ "$PROTECTED_READ" = 0 ] || return 0
     mapfile -d '' -t PROTECTED < <(protected_dirs)
     wait "$!" || end_read_failure "cannot list the protected directories"
@@ -1647,8 +1675,20 @@ overlaps() { # a b: on canonical paths, a is b, an ancestor of it or a descendan
     within "$1" "$2" || within "$2" "$1"
 }
 
+in_protected() { # canonical dir: sets PROTECTED_DIR to the first protected directory it is, lies inside or contains; 1 when there is none; changes CANON as load_protected does
+    local p
+    load_protected
+    for p in "${PROTECTED[@]}"; do
+        if overlaps "$1" "$p"; then
+            PROTECTED_DIR="$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
 check_allow_dir() { # dir: sets CANON to its canonical path when it may be granted; sets REASON and returns 1 when not; one that cannot be resolved ends the run as usage_error (cancelled once a signal has arrived)
-    local c p
+    local c
     REASON=''
     case "$1" in
         /*) ;;
@@ -1675,23 +1715,27 @@ check_allow_dir() { # dir: sets CANON to its canonical path when it may be grant
             REASON="the outside directory $1 resolves to $c, which holds a pattern character (* or ?) of OpenCode's rules"
             return 1
             ;;
+        *[{}\\]*)
+            # OpenCode fills in {env:...} and {file:...} in the injected config
+            # and turns a backslash into a slash.
+            REASON="the outside directory $1 resolves to $c: its name holds '{', '}' or a backslash, which OpenCode would read as something else"
+            return 1
+            ;;
     esac
     load_protected
     if [[ $c =~ ^/[^/]*$ ]] || [ "$c" = "$VAR_TMP_CANON" ] || within "$HOME_CANON" "$c"; then
         REASON="the outside directory $1 is too broad: $c is the root, a directory directly under it, /var/tmp, the home directory or an ancestor of it"
         return 1
     fi
-    for p in "${PROTECTED[@]}"; do
-        if overlaps "$c" "$p"; then
-            REASON="the outside directory $1 is protected: $c overlaps $p, where settings, sessions or credentials live; copy what the task needs into a bundle directory"
-            return 1
-        fi
-    done
+    if in_protected "$c"; then
+        REASON="the outside directory $1 is protected: $c overlaps $PROTECTED_DIR, where settings, sessions or credentials live; copy what the task needs into a bundle directory"
+        return 1
+    fi
     CANON="$c"
 }
 
 check_context() { # level cwd [dirs...]: the OpenCode validation; sets ALLOW_CANON and BOUNDARY, or ends the run
-    local level="$1" cwd="$2" d p
+    local level="$1" cwd="$2" d
     shift 2
     ALLOW_CANON=()
     if [ "$level" != read ]; then
@@ -1704,16 +1748,29 @@ check_context() { # level cwd [dirs...]: the OpenCode validation; sets ALLOW_CAN
     # Every OpenCode invocation passes here before its first command, a run in
     # step 3 and a continue in step 5, so the list run_cmd unsets for OpenCode
     # is read by then: project_boundary's query, through own_git, reads it.
-    project_boundary "$cwd"
+    # Without a git work tree OpenCode takes the folder that holds the nearest
+    # .hg as the project. In the working directory itself that is the boundary
+    # too; above it, it is more than the checks below judge.
+    if ! project_boundary "$cwd" && find_above .hg "$BOUNDARY" && [ "$ABOVE" != "${BOUNDARY%/}/.hg" ]; then
+        end_as usage_error "the working directory is in a Mercurial checkout without a git work tree; OpenCode would take the checkout as the project: use a bundle"
+    fi
     load_protected
     if within "$HOME_CANON" "$BOUNDARY"; then
         end_as usage_error "the project boundary $BOUNDARY is too broad: it is the home directory or an ancestor of it, so OpenCode would count the credential directories as part of the project; copy the material into a bundle directory and start the run there"
     fi
-    for p in "${PROTECTED[@]}"; do
-        if overlaps "$BOUNDARY" "$p"; then
-            end_as usage_error "the project boundary $BOUNDARY is protected: it overlaps $p, where settings, sessions or credentials live; copy the material into a bundle directory and start the run there"
-        fi
-    done
+    if in_protected "$BOUNDARY"; then
+        end_as usage_error "the project boundary $BOUNDARY is protected: it overlaps $PROTECTED_DIR, where settings, sessions or credentials live; copy the material into a bundle directory and start the run there"
+    fi
+}
+
+recheck_context() { # [dirs...]: check_context again for a continue and before a resume, the protected directories read again too; the boundary and the directories it found go into the status in memory
+    local dirs
+    PROTECTED_READ=0
+    check_context "$LEVEL" "$CWD" "$@"
+    dirs="$(jq -cn '$ARGS.positional' --args -- "${ALLOW_CANON[@]}")" ||
+        end_read_failure "cannot list the outside directories"
+    # shellcheck disable=SC2016  # jq variables
+    st_update '.boundary = $b | .allow_dirs = $d' --arg b "$BOUNDARY" --argjson d "$dirs"
 }
 
 opencode_config() { # [dirs...]: prints the config to inject: the read agent's file with external_directory a deny of everything, then each directory and everything under it allowed
@@ -2295,8 +2352,13 @@ do_resume() { # limit|empty: the one resume of the session, always at the read l
     require_handle
     if [ "$LEVEL" = edit ]; then after=(after-edit); fi
     text="$(followup_text "$1" "${after[@]}")"
-    # The version again, before a later attempt.
-    if [ "$KIND" = opencode ]; then oc_version_guard later; fi
+    # OpenCode: the directories the status records and the boundary may have
+    # changed while the attempt ran, so they are judged again, then the
+    # version. A refusal ends the run with the resume unused.
+    if [ "$KIND" = opencode ]; then
+        recheck_context "${ALLOW_CANON[@]}"
+        oc_version_guard later
+    fi
     build_later_argv read "$text"
     # shellcheck disable=SC2016  # a jq variable
     st_update '.resume_reason = $r | .resume_used = true' --arg r "$1"
@@ -2481,7 +2543,7 @@ check_prompt_kept() { # sha256: the prompt a continue that starts afresh gives i
 }
 
 load_record() { # step 5 of a continue: reads, validates and adopts the saved status; a fault leaves the file as it was
-    local sf="$RUN_DIR/$PREFIX.status" rec fault dirs f v=() found=()
+    local sf="$RUN_DIR/$PREFIX.status" rec fault f v=() found=()
     STATUS_FILE="$sf"
     if [ ! -e "$sf" ] && [ ! -L "$sf" ]; then end_as usage_error "there is no status file to continue: $sf"; fi
     if [ ! -f "$sf" ] || [ ! -r "$sf" ]; then end_as usage_error "the status file is not a readable file: $sf"; fi
@@ -2537,12 +2599,8 @@ load_record() { # step 5 of a continue: reads, validates and adopts the saved st
     # are validated again, here and not in the caller's directory. What the check
     # found goes into the record in memory, which only step 7 writes.
     if [ "$KIND" = opencode ]; then
-        check_context "$LEVEL" "$CWD" "${ALLOW_DIRS[@]}"
+        recheck_context "${ALLOW_DIRS[@]}"
         if [ -n "$EFFORT" ]; then check_oc_effort "$EFFORT"; fi
-        dirs="$(jq -cn '$ARGS.positional' --args -- "${ALLOW_CANON[@]}")" ||
-            end_read_failure "cannot list the outside directories"
-        # shellcheck disable=SC2016  # jq variables
-        st_update '.boundary = $b | .allow_dirs = $d' --arg b "$BOUNDARY" --argjson d "$dirs"
     fi
 }
 
