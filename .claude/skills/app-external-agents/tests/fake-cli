@@ -12,18 +12,23 @@
 #                        records $CALLS/version.{pid,pgid,started}; prints
 #                        $SCN/opencode.version (default opencode v2.6.7)
 #
+# opencode run refuses --pure and --variant, as OpenCode 2 does, before it is
+# an invocation.
+#
 # A model invocation has a key (codex, agy, or for opencode the prefix of the
-# value after --model) and a number k, the first of 1 to 50 for which
-# mkdir "$CALLS/<key>.<k>" succeeds and the pid file in it is created
-# exclusively (uutils mkdir alone is not atomic). It records argv.json, cwd, stdin,
-# env.json, pid, pgid, parent and prior_alive (the earlier invocations of
-# its key whose child or worker is still alive) there, then plays the scenario
-# the suite's play helper wrote to $SCN/<key>.<k>/. A text given to play is
-# printed followed by a newline (nothing at all when empty); a file given to
-# play is printed byte for byte. A worker is a sleep started as a job of its
-# own process group inside the invocation's session, as Codex's node_repl
-# and codex-code-mode were seen on 2026-11-16; its pid, group and session go
-# to worker, worker.pgid and worker.sid.
+# model id after --model, without its #<effort>) and a number k, the first of
+# 1 to 50 for which mkdir "$CALLS/<key>.<k>" succeeds and the pid file in it
+# is created exclusively (uutils mkdir alone is not atomic). It records
+# argv.json, cwd, stdin, env.json, config_dir (unset, or whether the folder
+# OPENCODE_CONFIG_DIR names is missing, empty or filled), pid, pgid, parent
+# and prior_alive (the earlier invocations of its key whose child or worker is
+# still alive) there, then plays the scenario the suite's play helper wrote to
+# $SCN/<key>.<k>/. A text given to play is printed followed by a newline
+# (nothing at all when empty); a file given to play is printed byte for byte.
+# A worker is a sleep started as a job of its own process group inside the
+# invocation's session, as Codex's node_repl and codex-code-mode were seen on
+# 2026-11-16; its pid, group and session go to worker, worker.pgid and
+# worker.sid.
 #
 # Exit statuses of its own: 96 trouble with the record, 98 a wait that was
 # never released (30 s), 99 no scenario. Trouble also goes to $TROUBLE_LOG.
@@ -91,6 +96,16 @@ control() { # scenario-base record-name
 
 if [ "$me" = codex ] && [ "${1:-}" = sandbox ]; then control "$SCN/codex.sandbox" sandbox; fi
 if [ "$me" = opencode ] && [ "${1:-}" = --version ]; then control "$SCN/opencode.version" version; fi
+if [ "$me" = opencode ] && [ "${1:-}" = run ]; then
+    for a in "$@"; do
+        case "$a" in
+            --pure | --variant)
+                printf 'Unrecognized flag: %s in command opencode run\n' "$a" >&2
+                exit 1
+                ;;
+        esac
+    done
+fi
 
 # The key of a model invocation.
 case "$me" in
@@ -98,7 +113,7 @@ case "$me" in
     opencode)
         model="" prev=""
         for a in "$@"; do
-            if [ "$prev" = --model ]; then model="$a"; break; fi
+            if [ "$prev" = --model ]; then model="${a%%#*}"; break; fi
             prev="$a"
         done
         case "$model" in
@@ -143,9 +158,21 @@ rec="$CALLS/$key.$k"
 jq -cn '$ARGS.positional' --args -- "$@" > "$rec/argv.json"
 pwd -P > "$rec/cwd"
 cat > "$rec/stdin" 2>/dev/null
-jq -cn '{OPENCODE_CONFIG_CONTENT: $ENV.OPENCODE_CONFIG_CONTENT,
+jq -cn '{OPENCODE_CONFIG: $ENV.OPENCODE_CONFIG,
+         OPENCODE_CONFIG_CONTENT: $ENV.OPENCODE_CONFIG_CONTENT,
+         OPENCODE_CONFIG_DIR: $ENV.OPENCODE_CONFIG_DIR,
+         OPENCODE_CONFIG_PROJECT_DISABLE: $ENV.OPENCODE_CONFIG_PROJECT_DISABLE,
          OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: $ENV.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT,
          OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: $ENV.OPENCODE_DISABLE_CLAUDE_CODE_SKILLS}' > "$rec/env.json"
+if [ -z "${OPENCODE_CONFIG_DIR:-}" ]; then
+    echo unset
+elif [ ! -d "$OPENCODE_CONFIG_DIR" ]; then
+    echo missing
+elif [ -z "$(ls -A -- "$OPENCODE_CONFIG_DIR")" ]; then
+    echo empty
+else
+    echo filled
+fi > "$rec/config_dir"
 own_pgid > "$rec/pgid"
 ps -ww -o args= -p "$PPID" > "$rec/parent"
 n=0 j=1

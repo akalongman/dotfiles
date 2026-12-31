@@ -70,7 +70,7 @@ HAS_ANSWER=0 ANSWER_TEXT=''
 # tripping set -u.
 # shellcheck disable=SC2034
 {
-    OC_ACCEPTED_VERSIONS=() OC_SKILL_DENY_KEY='' OC_ASK_REJECT_TEXT=''
+    OC_ACCEPTED_VERSIONS=() OC_ASK_REJECT_TEXT=''
     AGY_EXTRA_ARGS=() CODEX_EXTRA_ARGS=() CODEX_WRITE_REFUSED=no
     AGY_QUOTA_STDERR_TEXT='' AGY_QUOTA_ERROR_TEXT=''
 }
@@ -101,7 +101,7 @@ shift; exec "$@"'
 ARGV=() STDIN_FILE=/dev/null  # the next attempt's arguments and standard input
 ARGV_ENV=()                   # NAME=VALUE pairs for the next attempt's environment alone
 CMD_ENV=()                    # the same for the command run_cmd starts; run_attempt sets and clears it
-OC_AGENT=''                   # the OpenCode agent of the next attempt
+OC_AGENT=ext-read             # the agent of every OpenCode attempt, the one opencode/read-agent.json defines
 PROMPT_FILE=''                # the file the first attempt is given
 declare -A FOLLOWUP=()        # the four texts of prompts/followup.md by section, read once in step 2
 TEXT=''                       # what read_text read
@@ -630,7 +630,9 @@ run_cmd() { # limit stdout stderr stdin program argv...: the one way the runner 
     { : > "$err"; } 2>/dev/null || end_as runner_failure "cannot write $err"
     # An OpenCode command is started without git's repository variables, so
     # that OpenCode's own repository discovery finds the work tree
-    # check_context checked, not one the caller's environment points at.
+    # check_context checked, not one the caller's environment points at, and
+    # without the caller's OPENCODE_CONFIG, which would add a config file to
+    # the injected config.
     if [ "$KIND" = opencode ] && [ "$GIT_VARS_READ" != 1 ]; then
         end_as runner_failure "git's repository variables were not read before starting $what"
     fi
@@ -640,7 +642,7 @@ run_cmd() { # limit stdout stderr stdin program argv...: the one way the runner 
     # CMD_ENV is exported in the started job alone, so the variables reach this
     # command and none of the runner's own.
     {
-        if [ "$KIND" = opencode ] && [ "${#GIT_VARS[@]}" -gt 0 ]; then unset -v "${GIT_VARS[@]}"; fi
+        if [ "$KIND" = opencode ]; then unset -v OPENCODE_CONFIG "${GIT_VARS[@]}"; fi
         if [ "${#CMD_ENV[@]}" -gt 0 ]; then export -- "${CMD_ENV[@]}"; fi
         exec setsid -w "$BASH" -c "$START_LINE" ext-run "$gidf" timeout -k "$EXT_RUN_GRACE" "$limit" "$@"
     } < "$in" > "$out" 2> "$err" &
@@ -779,6 +781,11 @@ finalize() {
 # ---------------------------------------------------------------------------
 # Steps 1 and 2: the arguments and the ground.
 
+check_oc_effort() { # effort: ends the run unless it is one word that can follow the model id in OpenCode's <model id>#<effort>
+    [[ $1 =~ ^[^#/[:space:]]+$ ]] ||
+        end_as usage_error "--effort for OpenCode must be one word without '#' or '/'"
+}
+
 parse_args() {
     local opt a prev='' seen=' '
     # The summary names the prefix whenever the first --cli value is valid,
@@ -810,6 +817,8 @@ parse_args() {
         if [ "$ACTION" = continue ] && [ "$opt" != --cli ] && [ "$opt" != --run-dir ]; then
             end_as usage_error "continue takes only --cli and --run-dir, not $opt"
         fi
+        # KIND is known here, from the look at --cli above.
+        if [ "$opt" = --effort ] && [ $# -ge 2 ] && [ -z "$2" ] && [ "$KIND" = opencode ]; then check_oc_effort ''; fi
         if [ $# -lt 2 ] || [ -z "$2" ]; then end_as usage_error "$opt needs a value"; fi
         if [ "$opt" != --allow-dir ]; then
             case "$seen" in *" $opt "*) end_as usage_error "$opt is given twice" ;; esac
@@ -839,6 +848,7 @@ parse_args() {
     if [ "$KIND" = opencode ] && [ -n "$MODEL" ]; then
         end_as usage_error "$NAME takes no --model: an alias or a full model id names the model itself"
     fi
+    if [ "$KIND" = opencode ] && [ -n "$EFFORT" ]; then check_oc_effort "$EFFORT"; fi
     if [ "$KIND" = agy ] && [ -n "$EFFORT" ]; then
         end_as usage_error "agy takes no --effort: its model ids carry the effort"
     fi
@@ -858,7 +868,6 @@ check_ground() {
     # shellcheck source=/dev/null
     source "$conf" || end_as prerequisite_failed "the settings file could not be read: $conf"
     if [ "$KIND" = opencode ]; then
-        [ -n "$OC_SKILL_DENY_KEY" ] || end_as prerequisite_failed "OC_SKILL_DENY_KEY is empty in $conf"
         [ "${#OC_ACCEPTED_VERSIONS[@]}" -gt 0 ] || end_as prerequisite_failed "OC_ACCEPTED_VERSIONS is empty in $conf"
         for v in "${OC_ACCEPTED_VERSIONS[@]}"; do
             valid_version "$v" ||
@@ -1685,8 +1694,8 @@ check_context() { # level cwd [dirs...]: the OpenCode validation; sets ALLOW_CAN
     local level="$1" cwd="$2" d p
     shift 2
     ALLOW_CANON=()
-    if [ "$level" = edit ] && [ $# -gt 0 ]; then
-        end_as usage_error "outside directories are for the read level only: OpenCode's external_directory rule gates edits as well as reads, so an edit-level run could write to them"
+    if [ "$level" != read ]; then
+        end_as usage_error "OpenCode runs at the read level only until the runner has a sandbox"
     fi
     for d in "$@"; do
         check_allow_dir "$d" || end_as usage_error "$REASON"
@@ -1707,22 +1716,14 @@ check_context() { # level cwd [dirs...]: the OpenCode validation; sets ALLOW_CAN
     done
 }
 
-opencode_config() { # read|edit [dirs...]: prints the config to inject: the level's agent file with the skill key denied, and at the read level external_directory a deny of everything, then each directory and everything under it allowed
-    local agent=ext-read file="$SELF_DIR/../opencode/read-agent.json"
-    if [ "$1" = edit ]; then
-        agent=ext-edit file="$SELF_DIR/../opencode/edit-agent.json"
-        # Outside directories are for the read level only (check_context).
-        [ $# -eq 1 ] || return 1
-    fi
-    shift
+opencode_config() { # [dirs...]: prints the config to inject: the read agent's file with external_directory a deny of everything, then each directory and everything under it allowed
     # OpenCode applies the last rule that matches, so the deny comes first.
     # shellcheck disable=SC2016  # jq variables
-    jq --arg a "$agent" --arg k "$OC_SKILL_DENY_KEY" '
+    jq --arg a "$OC_AGENT" '
         if (.agent[$a].permission | type) != "object" then error("no permission object for \($a)") else . end
-        | .agent[$a].permission[$k] = "deny"
-        | if $a == "ext-read" then .agent[$a].permission.external_directory
-              = (reduce $ARGS.positional[] as $d ({"*": "deny"}; .[$d] = "allow" | .[$d + "/*"] = "allow"))
-          else . end' "$file" --args -- "$@" 2>/dev/null
+        | .agent[$a].permission.external_directory
+              = (reduce $ARGS.positional[] as $d ({"*": "deny"}; .[$d] = "allow" | .[$d + "/*"] = "allow"))' \
+        "$SELF_DIR/../opencode/read-agent.json" --args -- "$@" 2>/dev/null
 }
 
 valid_version() { # text: a version number such as 2.6.7
@@ -1779,14 +1780,17 @@ oc_version_guard() { # preflight|later: reads OpenCode's version, records it, an
 # ---------------------------------------------------------------------------
 # Attempts: argument vectors, one attempt, classification and its record.
 
-oc_agent_env() { # read|edit: sets OC_AGENT to that level's agent, OC_CONFIG to the config to inject, and ARGV_ENV to it and the two switches
-    local t
-    OC_AGENT=ext-read
-    if [ "$1" = edit ]; then OC_AGENT=ext-edit; fi
-    t="$(opencode_config "$1" "${ALLOW_CANON[@]}" && printf x)" && [ "$t" != x ] ||
+oc_env() { # before every OpenCode command that reaches a server: sets OC_CONFIG to the config to inject and ARGV_ENV to that command's environment, under the claim
+    local t dir="$LOCK/oc-config"
+    t="$(opencode_config "${ALLOW_CANON[@]}" && printf x)" && [ "$t" != x ] ||
         end_helper_failure prerequisite_failed "cannot build the OpenCode config of $OC_AGENT from the agent files in $SELF_DIR/../opencode"
     OC_CONFIG="${t%x}"
-    ARGV_ENV=("OPENCODE_CONFIG_CONTENT=$OC_CONFIG" OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1 OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1)
+    # An empty config folder in place of the user's own, and no project
+    # config: the injected config is the only one. The first call makes the
+    # folder, a later one finds it, and it goes with the lock directory.
+    mkdir -p -- "$dir" 2>/dev/null || end_helper_failure runner_failure "cannot make $dir"
+    ARGV_ENV=("OPENCODE_CONFIG_CONTENT=$OC_CONFIG" "OPENCODE_CONFIG_DIR=$dir" OPENCODE_CONFIG_PROJECT_DISABLE=1
+        OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1 OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1)
 }
 
 build_first_argv() { # fills ARGV, ARGV_ENV and STDIN_FILE for the first attempt, per "Argument vectors"
@@ -1810,11 +1814,9 @@ build_first_argv() { # fills ARGV, ARGV_ENV and STDIN_FILE for the first attempt
             STDIN_FILE=/dev/null
             ;;
         opencode)
-            oc_agent_env "$LEVEL"
+            oc_env
             read_text "$PROMPT_FILE" || end_read_failure "cannot read $PROMPT_FILE"
-            ARGV=(run --pure --agent "$OC_AGENT" --model "$OC_MODEL")
-            if [ -n "$EFFORT" ]; then ARGV+=(--variant "$EFFORT"); fi
-            ARGV+=(--format json "$TEXT")
+            ARGV=(run --standalone --agent "$OC_AGENT" --model "$OC_MODEL${EFFORT:+#$EFFORT}" --format json "$TEXT")
             STDIN_FILE=/dev/null
             ;;
     esac
@@ -1842,10 +1844,8 @@ build_later_argv() { # read|edit text: fills ARGV, ARGV_ENV and STDIN_FILE for a
             ARGV+=("${AGY_EXTRA_ARGS[@]}")
             ;;
         opencode)
-            oc_agent_env "$1"
-            ARGV=(run --pure -s "$HANDLE" --agent "$OC_AGENT" --model "$OC_MODEL")
-            if [ -n "$EFFORT" ]; then ARGV+=(--variant "$EFFORT"); fi
-            ARGV+=(--format json "$2")
+            oc_env
+            ARGV=(run --standalone -s "$HANDLE" --agent "$OC_AGENT" --model "$OC_MODEL${EFFORT:+#$EFFORT}" --format json "$2")
             ;;
     esac
 }
@@ -2531,11 +2531,12 @@ load_record() { # step 5 of a continue: reads, validates and adopts the saved st
     fi
     if [ "$FRESH" = 1 ]; then check_prompt_kept "${v[11]}"; fi
     cd -- "$CWD" 2>/dev/null || end_as usage_error "cannot change to the recorded working directory: $CWD"
-    # OpenCode: the recorded level, outside directories and directory are
-    # validated again, here and not in the caller's directory. What the check
+    # OpenCode: the recorded level, outside directories, directory and effort
+    # are validated again, here and not in the caller's directory. What the check
     # found goes into the record in memory, which only step 7 writes.
     if [ "$KIND" = opencode ]; then
         check_context "$LEVEL" "$CWD" "${ALLOW_DIRS[@]}"
+        if [ -n "$EFFORT" ]; then check_oc_effort "$EFFORT"; fi
         dirs="$(jq -cn '$ARGS.positional' --args -- "${ALLOW_CANON[@]}")" ||
             end_read_failure "cannot list the outside directories"
         # shellcheck disable=SC2016  # jq variables

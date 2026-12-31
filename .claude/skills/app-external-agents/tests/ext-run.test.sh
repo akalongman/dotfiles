@@ -90,8 +90,8 @@ teardown() { # the suite's one EXIT trap; runs whatever failed
 clean_env() { # drops what could point git or the runner at the owner's setup
     local v vars
     unset GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_TEMPLATE_DIR \
-        GIT_CEILING_DIRECTORIES XDG_CONFIG_HOME XDG_DATA_HOME CODEX_HOME GH_CONFIG_DIR CLAUDE_CONFIG_DIR GNUPGHOME OPENCODE_CONFIG_CONTENT \
-        OPENCODE_DISABLE_CLAUDE_CODE_PROMPT OPENCODE_DISABLE_CLAUDE_CODE_SKILLS \
+        GIT_CEILING_DIRECTORIES XDG_CONFIG_HOME XDG_DATA_HOME CODEX_HOME GH_CONFIG_DIR CLAUDE_CONFIG_DIR GNUPGHOME OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT \
+        OPENCODE_CONFIG_DIR OPENCODE_CONFIG_PROJECT_DISABLE OPENCODE_DISABLE_CLAUDE_CODE_PROMPT OPENCODE_DISABLE_CLAUDE_CODE_SKILLS \
         EXT_RUN_GRACE EXT_RUN_KILL_WAIT EXT_RUN_PREFLIGHT_LIMIT EXT_RUN_POLL EXT_RUN_START_WAIT \
         EXT_PATH EXT_CWD EXT_RUNNER PRE_LIMIT
     if ! vars="$(git rev-parse --local-env-vars)"; then
@@ -813,11 +813,14 @@ worker_placed() { # key k label: the invocation's worker led a process group of 
     assert_eq "$(callf "$1" "$2" worker.sid)" "$(callf "$1" "$2" pgid)" "$3: the worker is in the session the group leads"
 }
 
-agent_env_is() { # key k agent-file: true when that invocation's environment held the agent file as injected with no outside directory (the read agent's external_directory a deny of everything) and the two switches
-    jq -n --slurpfile a "$CASE/skill/opencode/$3" --slurpfile e "$CALLS/$1.$2/env.json" '
-        ($a[0] | if .agent["ext-read"] then .agent["ext-read"].permission.external_directory = {"*": "deny"} else . end)
-            as $want
+# The three switches every OpenCode call is started with, from an invocation's env.json.
+OC_SWITCHES='[.OPENCODE_CONFIG_PROJECT_DISABLE, .OPENCODE_DISABLE_CLAUDE_CODE_PROMPT, .OPENCODE_DISABLE_CLAUDE_CODE_SKILLS]'
+
+agent_env_is() { # key k agent-file: true when that invocation's environment held the agent file as injected with no outside directory (external_directory a deny of everything), the config folder in the last run's lock directory and the three switches
+    jq -n --slurpfile a "$CASE/skill/opencode/$3" --slurpfile e "$CALLS/$1.$2/env.json" --arg d "$RUN/$PREFIX.lock/oc-config" '
+        ($a[0] | .agent["ext-read"].permission.external_directory = {"*": "deny"}) as $want
         | ($e[0].OPENCODE_CONFIG_CONTENT | fromjson) == $want
+            and $e[0].OPENCODE_CONFIG_DIR == $d and $e[0].OPENCODE_CONFIG_PROJECT_DISABLE == "1"
             and $e[0].OPENCODE_DISABLE_CLAUDE_CODE_PROMPT == "1" and $e[0].OPENCODE_DISABLE_CLAUDE_CODE_SKILLS == "1"' \
         2>/dev/null
 }
@@ -970,6 +973,15 @@ for r in 1 2 3 4 5 6 7 8 9 10; do
     counts+="$(ncalls "r$r-x") "
 done
 assert_eq "$counts" "8 8 8 8 8 8 8 8 8 8 " "eight invocations at once get eight numbers, ten rounds"
+
+# the fake opencode refuses the flags of 1.x that OpenCode 2 does not know, so a runner that still passed one would fail every OpenCode case
+new_case oc-pure-refused
+for f in --pure --variant; do
+    out="$(PATH="$CASE/bin:$BIN_ROOT/utils" opencode run "$f" high --model a/b PROMPT 2>&1 > /dev/null < /dev/null)"
+    assert_eq "$?" 1 "oc-pure-refused $f: status"
+    assert_eq "$out" "Unrecognized flag: $f in command opencode run" "oc-pure-refused $f: message"
+done
+assert_eq "$(ncalls a-b)" 0 "oc-pure-refused: no invocation recorded"
 
 # ---------------------------------------------------------------------------
 # The runner's front door.
@@ -2083,22 +2095,46 @@ assert_eq "$(stj '.attempts[0].tokens')" "$x" "oc-tokens: the attempt's sums"
 assert_eq "$(stj .tokens)" "$x" "oc-tokens: the run's"
 
 new_case oc-argv
+printf 'PROMPT\n' > "$RUN/prompt.md"
 play qwen 1 --stdout "$(t_oc_only S)"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$(argv qwen 1)" \
-    '["run","--pure","--agent","ext-read","--model","alibaba-token-plan/qwen3.8-max","--format","json","PROMPT"]' \
+    '["run","--standalone","--agent","ext-read","--model","alibaba-token-plan/qwen3.8-max","--format","json","PROMPT\n"]' \
     "oc-argv: argv"
 assert_eq "$(callf qwen 1 stdin)" "" "oc-argv: nothing on standard input"
 assert_eq "$(st .oc_model)" alibaba-token-plan/qwen3.8-max "oc-argv: oc_model"
 assert_eq "$(st .requested.model)" null "oc-argv: requested model"
 assert_eq "$(st .name)" qwen "oc-argv: name"
-assert_eq "$(agent_env_is qwen 1 read-agent.json)" true "oc-argv: the read agent and the two switches"
+assert_eq "$(agent_env_is qwen 1 read-agent.json)" true "oc-argv: the read agent, the config folder and the switches"
 
 new_case oc-effort
 play qwen 1 --stdout "$(t_oc_only S)"
 ext run --cli qwen --run-dir "$RUN" --effort high
-assert_contains "$(argv qwen 1)" '"--variant","high","--format"' "oc-effort: the variant before --format"
+assert_contains "$(argv qwen 1)" '"--model","alibaba-token-plan/qwen3.8-max#high","--format"' "oc-effort: the effort after the model id"
+assert_lacks "$(argv qwen 1)" --variant "oc-effort: no --variant"
 assert_eq "$(st .requested.effort)" high "oc-effort: requested effort"
+
+# An effort that would change the model reference is refused before the
+# claim: a live process holds the claim here, and a refusal that came after
+# it would name that claim.
+new_case oc-effort-odd
+answering qwen 1
+mkdir "$RUN/qwen.lock"
+printf '%s\n' "$$" > "$RUN/qwen.lock/pid"
+for v in 'a#b' 'a/b' 'a b' $'a\tb' $'a\nb' ' a' ''; do
+    printf -v l 'oc-effort-odd %q' "$v"
+    ext run --effort "$v" --cli qwen --run-dir "$RUN"
+    assert_eq "$rc" 64 "$l: rc"
+    assert_eq "$OUT" "qwen: usage_error (--effort for OpenCode must be one word without '#' or '/'); status: none" "$l: summary"
+done
+ext run --cli qwen --run-dir "$RUN" --effort
+assert_contains "$OUT" "(--effort needs a value)" "oc-effort-odd: no value at all"
+assert_eq "$(ncalls qwen)" 0 "oc-effort-odd: no call"
+assert_nofile "$RUN/qwen.status" "oc-effort-odd: no status"
+for cli in codex agy; do
+    ext run --cli "$cli" --run-dir "$RUN" --effort ''
+    assert_eq "$OUT" "$cli: usage_error (--effort needs a value); status: none" "oc-effort-odd: an empty one for $cli"
+done
 
 new_case oc-full-id
 play a-b 1 --stdout "$(t_oc_only S)"
@@ -2108,6 +2144,11 @@ assert_file "$RUN/a-b.out" "oc-full-id: the answer file"
 assert_contains "$(argv a-b 1)" '"--model","a/b"' "oc-full-id: the model id as given"
 assert_eq "$(st .oc_model)" a/b "oc-full-id: oc_model"
 assert_eq "$(st .name)" a/b "oc-full-id: name"
+RUN="$CASE/run2"
+make_run "$RUN"
+play a-b 2 --stdout "$(t_oc_only S)"
+ext run --cli a/b --run-dir "$RUN" --effort low
+assert_contains "$(argv a-b 2)" '"--model","a/b#low"' "oc-full-id: a named effort after the model id"
 
 # the model id that a removed alias stood for is still taken as a full model id: the runner does not judge model ids
 new_case oc-full-id-former-alias
@@ -2141,8 +2182,7 @@ assert_eq "$(callf agy 1 stdin)" "" "agy-answer: nothing on standard input"
 assert_eq "$(st .configured_model)" "Fixture Default" "agy-answer: configured_model"
 assert_eq "$(st .reported.model)" null "agy-answer: reported model"
 assert_eq "$(st .prompt_sha256)" "$(sum "$RUN/agy-prompt.md" 2>/dev/null)" "agy-answer: prompt_sha256"
-assert_eq "$(callf agy 1 env.json)" \
-    '{"OPENCODE_CONFIG_CONTENT":null,"OPENCODE_DISABLE_CLAUDE_CODE_PROMPT":null,"OPENCODE_DISABLE_CLAUDE_CODE_SKILLS":null}' \
+assert_eq "$(callf agy 1 env.json | jq -c '[.[]] | unique')" '[null]' \
     "agy-answer: OpenCode's variables stay with OpenCode"
 
 new_case agy-no-extra
@@ -3046,22 +3086,13 @@ new_case oc-resume
 play qwen 1 --stdout "$(t_oc_empty_final S)"
 play qwen 2 --stdout "$(t_oc_only S)"
 ext run --cli qwen --run-dir "$RUN" --effort high
-assert_eq "$(argv qwen 2)" "$(jq -cn --arg t "$EMPTY_TEXT" '["run", "--pure", "-s", "S", "--agent", "ext-read",
-    "--model", "alibaba-token-plan/qwen3.8-max", "--variant", "high", "--format", "json", $t]')" "oc-resume: argv"
-assert_eq "$(agent_env_is qwen 2 read-agent.json)" true "oc-resume: the read agent and the two switches"
+assert_eq "$(argv qwen 2)" "$(jq -cn --arg t "$EMPTY_TEXT" '["run", "--standalone", "-s", "S", "--agent", "ext-read",
+    "--model", "alibaba-token-plan/qwen3.8-max#high", "--format", "json", $t]')" "oc-resume: argv"
+assert_eq "$(agent_env_is qwen 2 read-agent.json)" true "oc-resume: the read agent, the config folder and the switches"
 assert_eq "$(cat "$RUN/qwen.first1.earlier.txt" 2>/dev/null)" NOTE "oc-resume: the first attempt's note is kept"
 assert_eq "$(cat "$RUN/qwen.out" 2>/dev/null)" ONLY "oc-resume: the answer"
 assert_eq "$(stj .tokens)" '{"cached":3,"cost":1.5,"input":12,"output":9,"reasoning":6,"steps":3,"total":30}' \
     "oc-resume: the run's tokens are the sums over both attempts"
-
-new_case oc-edit-resume
-play qwen 1 --stdout "$(t_oc_empty_final S)"
-play qwen 2 --stdout "$(t_oc_only S)"
-ext run --cli qwen --run-dir "$RUN" --effort high --level edit
-assert_contains "$(argv qwen 1)" '"--agent","ext-edit"' "oc-edit-resume: the first attempt with the edit agent"
-assert_contains "$(argv qwen 2)" '"--agent","ext-read"' "oc-edit-resume: the resume with the read agent"
-assert_eq "$(agent_env_is qwen 1 edit-agent.json)" true "oc-edit-resume: the first attempt's environment"
-assert_eq "$(agent_env_is qwen 2 read-agent.json)" true "oc-edit-resume: the resume's environment is the read agent's"
 
 new_case oc-denied-empty
 play qwen 1 --stdout "$(
@@ -3816,11 +3847,10 @@ fake_ul qwen ".oc_model=\"zz/qq\" | .allow_dirs=[\"$CASE/out\"]"
 play zz-qq 1 --stdout "$(t_oc_only S)"
 ext continue --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 0 "continue-oc: rc"
-assert_begins "$(argv zz-qq 1)" '["run","--pure","-s","S","--agent","ext-read","--model","zz/qq"' \
+assert_begins "$(argv zz-qq 1)" '["run","--standalone","-s","S","--agent","ext-read","--model","zz/qq"' \
     "continue-oc: argv, the recorded model and not the alias resolved again"
 assert_eq "$(argv zz-qq 1 | jq -r '.[-1]')" "$CONTINUE_TEXT" "continue-oc: the continue text last"
-assert_eq "$(callf zz-qq 1 env.json | jq -c '[.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT, .OPENCODE_DISABLE_CLAUDE_CODE_SKILLS]')" \
-    '["1","1"]' "continue-oc: the two switches"
+assert_eq "$(callf zz-qq 1 env.json | jq -c "$OC_SWITCHES")" '["1","1","1"]' "continue-oc: the three switches"
 assert_file "$RUN/qwen.continue1.stdout" "continue-oc: qwen.continue1.stdout"
 
 new_case continue-answered
@@ -4239,10 +4269,6 @@ assert_eq "$rc" 0 "ps-cannot-list-continue: with ps working the same continue an
 # What an OpenCode run is given and may read: the injected config, the
 # outside directories, the project boundary and the version guard.
 
-# The permission key that denies OpenCode's skill tool, from the shipped settings file.
-# shellcheck source=/dev/null
-K="$(source "$SKILL/scripts/ext-run.conf" && printf '%s' "$OC_SKILL_DENY_KEY")"
-
 oc_config() { # key k: the config that invocation was given in OPENCODE_CONFIG_CONTENT
     callf "$1" "$2" env.json | jq -r '.OPENCODE_CONFIG_CONTENT // empty' 2>/dev/null
 }
@@ -4253,8 +4279,8 @@ oc_grants() { # key k: the read agent's external_directory in that invocation's 
             2>/dev/null
 }
 
-oc_key_rule() { # key k agent: the rule for K in that agent's permission in that invocation's config
-    oc_config "$1" "$2" | jq -r --arg a "$3" --arg k "$K" '.agent[$a].permission[$k]' 2>/dev/null
+oc_skill_rule() { # key k: the read agent's rule for the skill tool in that invocation's config
+    oc_config "$1" "$2" | jq -r '.agent["ext-read"].permission.skill' 2>/dev/null
 }
 
 config_as_injected() { # key k file: true when that file of the run directory holds exactly what the invocation was given
@@ -4272,43 +4298,50 @@ refused() { # reason allow-dir [more options]: an answering qwen run given that 
     assert_nofile "$RUN/qwen.status" "$CASE_NAME: no status"
 }
 
+# The caller's environment names a config file and a config folder: the call
+# gets neither, only the runner's empty folder, made once and still there for the
+# resume.
 new_case oc-env
+mkdir -p "$CASE/caller/dir"
+printf '{}\n' > "$CASE/caller/oc.json"
+printf '{}\n' > "$CASE/caller/dir/opencode.json"
+EXT_VARS=("OPENCODE_CONFIG=$CASE/caller/oc.json" "OPENCODE_CONFIG_DIR=$CASE/caller/dir")
 play qwen 1 --stdout "$(t_oc_empty_final S)"
 play qwen 2 --stdout "$(t_oc_only S)"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 0 "oc-env: rc"
 for k in 1 2; do
-    assert_eq "$(callf qwen "$k" env.json | jq -c '[.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT, .OPENCODE_DISABLE_CLAUDE_CODE_SKILLS]')" \
-        '["1","1"]' "oc-env $k: the two switches"
-    assert_eq "$(argv qwen "$k" | jq -r '.[1]')" --pure "oc-env $k: --pure at index 1"
-    assert_eq "$(oc_key_rule qwen "$k" ext-read)" deny "oc-env $k: the skill key is denied"
+    assert_eq "$(callf qwen "$k" env.json | jq -c "$OC_SWITCHES")" '["1","1","1"]' "oc-env $k: the three switches"
+    assert_eq "$(callf qwen "$k" env.json | jq -r .OPENCODE_CONFIG_DIR)" "$RUN/qwen.lock/oc-config" "oc-env $k: the config folder is the runner's"
+    assert_eq "$(callf qwen "$k" config_dir)" empty "oc-env $k: the config folder was there and empty"
+    assert_eq "$(callf qwen "$k" env.json | jq -r .OPENCODE_CONFIG)" null "oc-env $k: the caller's OPENCODE_CONFIG did not reach the call"
+    assert_eq "$(argv qwen "$k" | jq -r '.[1]')" --standalone "oc-env $k: --standalone at index 1"
+    assert_eq "$(oc_skill_rule qwen "$k")" deny "oc-env $k: the skill tool is denied"
 done
+assert_nofile "$RUN/qwen.lock" "oc-env: the config folder went with the lock directory"
 assert_eq "$(config_as_injected qwen 1 qwen.first1.config.json)" true "oc-env: qwen.first1.config.json is what the first attempt got"
 assert_eq "$(config_as_injected qwen 2 qwen.resume1.config.json)" true "oc-env: qwen.resume1.config.json is what the resume got"
+answering codex 1
+ext run --cli codex --run-dir "$RUN"
+assert_eq "$(callf codex 1 env.json | jq -r .OPENCODE_CONFIG)" "$CASE/caller/oc.json" "oc-env: Codex is started with the caller's variable as it was"
 
 new_case oc-shipped-agents
-assert_ne "$K" "" "oc-shipped-agents: OC_SKILL_DENY_KEY is not empty"
-assert_eq "$(jq -r --arg k "$K" '.agent["ext-read"].permission[$k]' "$SKILL/opencode/read-agent.json")" deny \
-    "oc-shipped-agents: the read agent denies the skill key"
-assert_eq "$(jq -r --arg k "$K" '.agent["ext-edit"].permission[$k]' "$SKILL/opencode/edit-agent.json")" deny \
-    "oc-shipped-agents: the edit agent denies the skill key"
+assert_eq "$(ls -A "$SKILL/opencode")" read-agent.json "oc-shipped-agents: the read agent alone"
+assert_eq "$(jq -r '.agent["ext-read"].permission.skill' "$SKILL/opencode/read-agent.json")" deny \
+    "oc-shipped-agents: the read agent denies the skill tool"
 
-new_case oc-edit-config
-answering qwen 1
-ext run --cli qwen --run-dir "$RUN" --level edit
-assert_eq "$rc" 0 "oc-edit-config: rc"
-assert_contains "$(argv qwen 1)" '"--agent","ext-edit"' "oc-edit-config: the edit agent"
-assert_eq "$(oc_key_rule qwen 1 ext-edit)" deny "oc-edit-config: the skill key is denied"
-assert_eq "$(config_as_injected qwen 1 qwen.first1.config.json)" true "oc-edit-config: qwen.first1.config.json is what was injected"
-
-new_case oc-no-key
-conf_set "OC_SKILL_DENY_KEY=''"
-answering qwen 1
-ext run --cli qwen --run-dir "$RUN"
-assert_eq "$rc" 18 "oc-no-key: rc"
-assert_contains "$ERR" OC_SKILL_DENY_KEY "oc-no-key: the setting named"
-assert_eq "$(ncalls qwen)" 0 "oc-no-key: no call"
-assert_nofile "$RUN/qwen.status" "oc-no-key: no status"
+# OpenCode has no edit level: an alias and a full model id are refused before
+# anything is written or started.
+new_case oc-edit-refused
+for cli in qwen deepseek a/b; do
+    ext run --cli "$cli" --run-dir "$RUN" --level edit
+    assert_eq "$rc" 64 "oc-edit-refused $cli: rc"
+    assert_eq "$OUT" "$PREFIX: usage_error (OpenCode runs at the read level only until the runner has a sandbox); status: none" \
+        "oc-edit-refused $cli: summary"
+    assert_nofile "$RUN/$PREFIX.lock" "oc-edit-refused $cli: no lock"
+done
+assert_eq "$(ls -A "$RUN")" prompt.md "oc-edit-refused: nothing written in the run directory"
+assert_eq "$(ls -A "$CALLS")" "" "oc-edit-refused: no OpenCode command started"
 
 new_case oc-allow
 mkdir -p "$CASE/out/a" "$CASE/out/b"
@@ -4349,7 +4382,7 @@ play qwen 2 --stdout "$(t_oc_only S)"
 ext continue --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 0 "oc-continue-config: rc"
 assert_eq "$(oc_grants qwen 2)" "*=deny $CASE/out=allow $CASE/out/*=allow" "oc-continue-config: the recorded directory is granted"
-assert_eq "$(oc_key_rule qwen 2 ext-read)" deny "oc-continue-config: the skill key is denied"
+assert_eq "$(oc_skill_rule qwen 2)" deny "oc-continue-config: the skill tool is denied"
 assert_eq "$(config_as_injected qwen 2 qwen.continue1.config.json)" true \
     "oc-continue-config: qwen.continue1.config.json is what was injected"
 
@@ -4374,6 +4407,28 @@ assert_contains "$ERR" protected "continue-oc-bad-record: the reason"
 unchanged "$RUN/qwen.status" "continue-oc-bad-record"
 assert_eq "$(ncalls qwen)" 1 "continue-oc-bad-record: no call after the run"
 
+# A record that asks for what a new run is refused, the edit level or an
+# effort that is not one word, is refused as that run is.
+for row in edit effort; do
+    new_case "continue-oc-$row"
+    answering qwen 1
+    ext run --cli qwen --run-dir "$RUN"
+    case "$row" in
+        edit) f='.level = "edit"' why='OpenCode runs at the read level only until the runner has a sandbox' ;;
+        effort) f='.requested.effort = "a#b"' why="--effort for OpenCode must be one word without '#' or '/'" ;;
+    esac
+    fake_ul qwen "$f"
+    keep "$RUN/qwen.status"
+    rm "$CALLS/version.started"
+    ext continue --cli qwen --run-dir "$RUN"
+    assert_eq "$rc" 64 "$CASE_NAME: rc"
+    assert_eq "$OUT" "qwen: usage_error ($why); status: none" "$CASE_NAME: summary"
+    unchanged "$RUN/qwen.status" "$CASE_NAME"
+    assert_eq "$(ncalls qwen)" 1 "$CASE_NAME: no call after the run"
+    assert_nofile "$CALLS/version.started" "$CASE_NAME: no version command"
+    assert_nofile "$RUN/qwen.lock" "$CASE_NAME: no lock"
+done
+
 new_case boundary-own-repo
 git -C "$HOME" init -q --template="$ROOT/tpl"
 EXT_VARS=("GIT_DIR=$HOME/.git" "GIT_WORK_TREE=$HOME")
@@ -4383,7 +4438,8 @@ assert_eq "$rc" 0 "boundary-own-repo: rc"
 assert_eq "$(st .boundary)" "$WORK" "boundary-own-repo: inherited repository variables do not move the boundary"
 
 # OpenCode gets none of them either, so that its own repository discovery finds
-# the bundle the runner checked, not the home directory they point at. A
+# the bundle the runner checked, not the home directory they point at; nor
+# does it get the caller's OPENCODE_CONFIG, which would add a config file. A
 # stand-in in front of the fake writes only whether each variable reached it,
 # never a value, and then becomes the fake; a run and a continue each start
 # the version command and an attempt through it.
@@ -4392,34 +4448,35 @@ git -C "$HOME" init -q --template="$ROOT/tpl"
 WORK="$RUN/bundle"
 mkdir "$WORK"
 git -C "$WORK" init -q --template="$ROOT/tpl"
-EXT_VARS=("GIT_DIR=$HOME/.git" "GIT_WORK_TREE=$HOME")
+EXT_VARS=("GIT_DIR=$HOME/.git" "GIT_WORK_TREE=$HOME" "OPENCODE_CONFIG=$CASE/caller/oc.json")
 # Without the stand-in the name would resolve to the sentinel, so a failed
 # setup stops the suite.
 if ! { mkdir "$CASE/oc-fake" && mv "$CASE/bin/opencode" "$CASE/oc-fake/opencode" &&
     mk_tool "$CASE/bin/opencode"; } <<'EOF'; then
-d=absent w=absent
+d=absent w=absent c=absent
 if [ -n "${GIT_DIR+set}" ]; then d=present; fi
 if [ -n "${GIT_WORK_TREE+set}" ]; then w=present; fi
-printf '%s GIT_DIR %s GIT_WORK_TREE %s\n' "${1:-}" "$d" "$w" >> "$CASE/git-vars"
+if [ -n "${OPENCODE_CONFIG+set}" ]; then c=present; fi
+printf '%s GIT_DIR %s GIT_WORK_TREE %s OPENCODE_CONFIG %s\n' "${1:-}" "$d" "$w" "$c" >> "$CASE/git-vars"
 exec "$CASE/oc-fake/opencode" "$@"
 EOF
     printf 'ext-run.test: cannot put the stand-in in front of the fake opencode\n' >&2
     exit 2
 fi
-none=$'--version GIT_DIR absent GIT_WORK_TREE absent\nrun GIT_DIR absent GIT_WORK_TREE absent'
+none=$'--version GIT_DIR absent GIT_WORK_TREE absent OPENCODE_CONFIG absent\nrun GIT_DIR absent GIT_WORK_TREE absent OPENCODE_CONFIG absent'
 answering qwen 1
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 0 "oc-git-vars: rc"
 assert_eq "$(st .boundary)" "$WORK" "oc-git-vars: the boundary is the bundle"
 assert_eq "$(LC_ALL=C sort -u "$CASE/git-vars")" "$none" \
-    "oc-git-vars: neither variable reached the version command or the first attempt"
+    "oc-git-vars: no variable of the three reached the version command or the first attempt"
 mv "$CASE/git-vars" "$CASE/git-vars.run"
 fake_ul qwen
 play qwen 2 --stdout "$(t_oc_only S)"
 ext continue --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 0 "oc-git-vars continue: rc"
 assert_eq "$(LC_ALL=C sort -u "$CASE/git-vars")" "$none" \
-    "oc-git-vars continue: neither variable reached the version command or the continue attempt"
+    "oc-git-vars continue: no variable of the three reached the version command or the continue attempt"
 
 new_case boundary-git-hangs
 mk_tool "$CASE/slowgit/git" <<< 'sleep 30'
@@ -5534,7 +5591,7 @@ answering qwen 1
 for files in before.txt before.diff 'before.txt before.diff'; do
     rm -f "$RUN/before.txt" "$RUN/before.diff"
     for f in $files; do printf 'OLD\n' > "$RUN/$f"; done
-    for a in "codex --level edit" agy "qwen --level edit" "codex --level edit plain"; do
+    for a in "codex --level edit" agy "codex --level edit plain"; do
         read -r -a w <<< "$a"
         WORK="$CASE/work"
         if [ "${w[3]:-}" = plain ]; then WORK="$CASE/plain"; fi
@@ -6180,14 +6237,15 @@ done
 assert_eq "$(ncalls codex)/$(ncalls agy)/$(ncalls qwen)" 0/0/0 "group-signal-validate: no call"
 
 # Step 7 and the start of the first attempt, where the run owns its status
-# file: the OpenCode config build, the removal of the previous command's gid
-# file before the attempt starts (the sandbox probe left one), and the shell
-# the runner forks to start the probe, stopped before it left the runner's
-# process group. The status file records the outcome.
+# file: the OpenCode config build, the config folder, the removal of the
+# previous command's gid file before the attempt starts (the sandbox probe
+# left one), and the shell the runner forks to start the probe, stopped
+# before it left the runner's process group. The status file records the
+# outcome.
 new_case group-signal-preflight
 EXT_PATH="$CASE/hold:$CASE/bin:$BIN_ROOT/utils"
 k=0
-for label in oc-config gid-file start; do
+for label in oc-config oc-folder gid-file start; do
     for sig in TERM HUP none; do
         k=$((k + 1))
         RUN="$CASE/run$k" l="group-signal-preflight $label $sig"
@@ -6198,6 +6256,7 @@ for label in oc-config gid-file start; do
                 cli=qwen prog=jq glob='*/read-agent.json --args*' outcome=prerequisite_failed rc0=18
                 msg="cannot build the OpenCode config of ext-read from the agent files in $CASE/skill/scripts/../opencode"
                 ;;
+            oc-folder) cli=qwen prog=mkdir glob="-p -- $RUN/qwen.lock/oc-config" msg="cannot make $RUN/qwen.lock/oc-config" ;;
             gid-file)
                 prog=rm glob="-f -- $RUN/codex.lock/gid $RUN/codex.lock/gid.go" n=2 phase=first
                 msg="cannot clear $RUN/codex.lock/gid before starting codex exec"
@@ -6835,6 +6894,20 @@ ext_wait
 assert_eq "$rc" 21 "write-fails-config: rc"
 assert_eq "$(st .outcome)" runner_failure "write-fails-config: outcome"
 assert_eq "$(ncalls qwen)" 0 "write-fails-config: no call"
+
+new_case write-fails-oc-folder
+: > "$SCN/opencode.version.hold"
+answering qwen 1
+ext_bg run --cli qwen --run-dir "$RUN"
+wait_for "$CALLS/version.started"
+: > "$RUN/qwen.lock/oc-config"
+: > "$SCN/opencode.version.release"
+ext_wait
+assert_eq "$rc" 21 "write-fails-oc-folder: rc"
+assert_eq "$(st .outcome)" runner_failure "write-fails-oc-folder: outcome"
+assert_eq "$(st .message)" "cannot make $RUN/qwen.lock/oc-config" "write-fails-oc-folder: the folder named"
+assert_eq "$ERR" "ext-run: cannot make $RUN/qwen.lock/oc-config" "write-fails-oc-folder: no unprefixed error line"
+assert_eq "$(ncalls qwen)" 0 "write-fails-oc-folder: no call"
 
 new_case write-fails-agy-copy
 mkdir "$RUN/agy-prompt.md"
