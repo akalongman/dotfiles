@@ -19,7 +19,10 @@ TMPDIRS+=("$T")
 mkdir "$T/bin"
 printf '#!/bin/sh\nexec /usr/bin/tmux -f /dev/null -S "%s/sock" "$@"\n' "$T" > "$T/bin/tmux"
 chmod +x "$T/bin/tmux"
-export PATH="$T/bin:$PATH" SHELL=/bin/sh XDG_RUNTIME_DIR="$T"
+# A second barrier beside the shim: a tmux that was started without it would
+# look for its default socket under $T, not for the live server's. It holds
+# only while $T is there: tmux falls back to /tmp for a missing directory.
+export PATH="$T/bin:$PATH" SHELL=/bin/sh XDG_RUNTIME_DIR="$T" TMUX_TMPDIR="$T"
 unset TMUX TMUX_PANE
 # script(1) copies its stdin into the pty and types the EOF character
 # when stdin ends, which would close the shell a tab lands on; a FIFO

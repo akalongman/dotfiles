@@ -51,7 +51,10 @@ esac
 exec /usr/bin/tmux -f /dev/null -S "$T/sock" "\$@"
 EOF
 chmod +x "$T/bin/tmux"
-export PATH="$T/bin:$PATH" SHELL=/bin/sh XDG_RUNTIME_DIR="$T" LC_ALL=C.UTF-8 TMUX_TIDY_QUIET=2
+# A second barrier beside the shim: a tmux that was started without it would
+# look for its default socket under $T, not for the live server's. It holds
+# only while $T is there: tmux falls back to /tmp for a missing directory.
+export PATH="$T/bin:$PATH" SHELL=/bin/sh XDG_RUNTIME_DIR="$T" LC_ALL=C.UTF-8 TMUX_TIDY_QUIET=2 TMUX_TMPDIR="$T"
 unset TMUX TMUX_PANE TMUX_TIDY_MARK TMUX_TIDY_MAX TMUX_TIDY_TEST_HOOK
 unset SHIM_LOG SHIM_FAIL SHIM_REFUSE SHIM_HANG SHIM_LATE SHIM_JOIN SHIM_NAME SHIM_RENAME SHIM_END SHIM_SWALLOW SHIM_LIE
 if [ ! -x "$T/bin/tmux" ] || [ "$(command -v tmux)" != "$T/bin/tmux" ]; then

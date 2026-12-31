@@ -27,7 +27,10 @@ echo \$\$ > "$T/last-call"
 exec /usr/bin/tmux -f /dev/null -S "$T/sock" "\$@"
 EOF
 chmod +x "$T/bin/tmux"
-export PATH="$T/bin:$PATH" SHELL=/bin/sh XDG_RUNTIME_DIR="$T" LC_ALL=C.UTF-8
+# A second barrier beside the shim: a tmux that was started without it would
+# look for its default socket under $T, not for the live server's. It holds
+# only while $T is there: tmux falls back to /tmp for a missing directory.
+export PATH="$T/bin:$PATH" SHELL=/bin/sh XDG_RUNTIME_DIR="$T" LC_ALL=C.UTF-8 TMUX_TMPDIR="$T"
 unset TMUX TMUX_PANE TMUX_TIDY_MARK
 if [ ! -x "$T/bin/tmux" ] || [ "$(command -v tmux)" != "$T/bin/tmux" ]; then
     echo "tmux-tidy-guard.test.sh: the tmux shim is not in place; refusing to run against the live tmux server" >&2
@@ -36,15 +39,27 @@ fi
 # script(1) types the EOF character when its stdin ends; a FIFO opened
 # read-write never ends.
 mkfifo "$T/keep"
-SERVER_PID=""
+SERVER_PID="" SERVER_ID=""
+# A process is named by its id and its start time, so that a later process
+# with the same id is not taken for it; one without a start time names none.
+# Nothing here is sent a signal by its id alone, but for the test's own child
+# that it has not waited for yet: that id cannot be another's meanwhile.
+stat_field() { # pid field: a field of /proc/<pid>/stat, by its number in proc(5), from 3 on
+    local text fields
+    text=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    read -r -a fields <<< "${text##*) }"
+    echo "${fields[$2 - 3]}"
+}
+identity() { echo "$1:$(stat_field "$1" 22)"; }
+same() { [ -n "${1#*:}" ] && [ "$(stat_field "${1%:*}" 22)" = "${1#*:}" ]; }
 # The shim by path: once finish has removed $T, the trap's call fails
 # instead of reaching the real tmux. One case stops the server, and a
 # stopped server would not answer the kill.
 teardown() {
     [ -n "$T" ] || return 0
-    [ -z "$SERVER_PID" ] || kill -CONT "$SERVER_PID" 2>/dev/null
+    ! same "$SERVER_ID" || kill -CONT "$SERVER_PID" 2>/dev/null
     "$T/bin/tmux" kill-server 2>/dev/null
-    SERVER_PID=""
+    SERVER_PID="" SERVER_ID=""
 }
 trap teardown EXIT
 
@@ -68,6 +83,7 @@ GROUP=$(tmux display -p -t '=acme:' '#{session_group}')
 FIRST=$(tmux display -p -t '=acme:' '#{window_id}')
 GEN=$(tmux display -p '#{start_time}-#{pid}')
 SERVER_PID=${GEN#*-}
+SERVER_ID=$(identity "$SERVER_PID")
 declare -A W
 for c in "${CASES[@]}"; do W[$c]=$(new_idle); done
 sleep 3
@@ -106,7 +122,7 @@ change() { # case: the one thing that happens between the look and the kill
         split) tmux split-window -t "$w" "${IDLE[@]}" ;;
         copy_mode) tmux copy-mode -t "$w" ;;
         piped) tmux pipe-pane -t "$w" 'cat > /dev/null' ;;
-        dead) kill -KILL "$pid" ;;
+        dead) same "$born" && kill -KILL "$pid" ;;
         renamed) tmux rename-window -t "$w" logs ;;
         program_in_front) tmux send-keys -t "$w" 'sleep 300' Enter ;;
         respawned) tmux respawn-pane -k -t "$w" "${IDLE[@]}" ;;
@@ -161,6 +177,7 @@ after() { # case: put back what the next case shares
 look() { # the facts of w as the script would take them; false when one is missing
     IFS='|' read -r pane pid stamp < <(fact '#{pane_id}|#{pane_pid}|#{window_activity}')
     members=$(tidy_members "$GROUP")
+    born=$(identity "$pid")
     [[ $pane =~ ^%[0-9]+$ && $pid =~ ^[0-9]+$ && $stamp =~ ^[0-9]+$ ]]
 }
 
@@ -168,7 +185,7 @@ look() { # the facts of w as the script would take them; false when one is missi
 # listed in its project. A state that was not built is an answer of its
 # own, so a case cannot pass because its fixture failed.
 answer_for() {
-    local w=${W[$1]} gen=$GEN pane pid stamp members
+    local w=${W[$1]} gen=$GEN pane pid stamp members born
     before "$1"
     if ! within ready || ! look; then echo "not ready"
     elif change "$1"; ! within changed "$1"; then echo "not changed"
@@ -327,8 +344,8 @@ assert_contains "$(LC_ALL=C sourced)" '#{==:#{cursor_x},2}' "column: the mark is
 w=${W[no_answer]}
 within ready && look
 condition=$(tidy_condition "$GEN" "$SID" "$w" "$pane" "$pid" "$stamp" "$GROUP" "$members")
-kill -STOP "$SERVER_PID"
-(sleep 4; kill -CONT "$SERVER_PID") >/dev/null 2>&1 &
+same "$SERVER_ID" && kill -STOP "$SERVER_PID"
+(sleep 4; same "$SERVER_ID" && kill -CONT "$SERVER_PID") >/dev/null 2>&1 &
 rescue=$!
 started=$EPOCHREALTIME
 answer=$(tidy_kill "$SID" "$w" "$condition"); status=$?
@@ -336,7 +353,7 @@ now=$EPOCHREALTIME
 sleep 0.5
 kill -0 "$(cat "$T/last-call")" 2>/dev/null; client=$?
 kill "$rescue" 2>/dev/null; wait "$rescue" 2>/dev/null
-kill -CONT "$SERVER_PID"
+same "$SERVER_ID" && kill -CONT "$SERVER_PID"
 ms=$(( (${now/[.,]/} - ${started/[.,]/}) / 1000 ))
 assert_eq "[$answer] $status" "[] 0" "no answer: nothing is printed and the caller does not fail"
 assert_ok "no answer: given up after one second (took $ms ms)" test "$ms" -ge 900 -a "$ms" -lt 2000

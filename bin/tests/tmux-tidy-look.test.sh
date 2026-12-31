@@ -26,7 +26,10 @@ for shim in tmux tmux-shared; do
     printf '#!/bin/sh\nexec /usr/bin/tmux -f /dev/null -S "%s/%s.sock" "$@"\n' "$T" "$shim" > "$T/bin/$shim"
     chmod +x "$T/bin/$shim"
 done
-export PATH="$T/bin:$PATH" SHELL=/bin/sh XDG_RUNTIME_DIR="$T" LC_ALL=C.UTF-8 HISTFILE=/dev/null PROMPT_COMMAND=
+# A second barrier beside the shim: a tmux that was started without it would
+# look for its default socket under $T, not for the live server's. It holds
+# only while $T is there: tmux falls back to /tmp for a missing directory.
+export PATH="$T/bin:$PATH" SHELL=/bin/sh XDG_RUNTIME_DIR="$T" LC_ALL=C.UTF-8 TMUX_TMPDIR="$T" HISTFILE=/dev/null PROMPT_COMMAND=
 unset TMUX TMUX_PANE TMUX_TIDY_TEST_HOOK
 for shim in tmux tmux-shared; do
     if [ ! -x "$T/bin/$shim" ] || [ "$(command -v "$shim")" != "$T/bin/$shim" ]; then
@@ -83,10 +86,11 @@ stop() { [ -n "${1#*:}" ] && [ "$(stat_field "${1%:*}" 22)" = "${1#*:}" ] && kil
 # every project. The last check of this file lists what is left.
 SHARED_ID="" OUTSIDE_ID="" ORPHAN_ID=""
 teardown() {
-    local group one
+    local one
     [ -n "$T" ] || return 0
     {
-        for group in "${GROUP[@]}"; do [ ! -d "$group/below" ] || rmdir "$group/below"; done
+        # The one directory the test made itself.
+        [ -z "${GROUP[below]:-}" ] || [ ! -d "${GROUP[below]}/below" ] || rmdir "${GROUP[below]}/below"
         "$T/bin/tmux" kill-server
         "$T/bin/tmux-shared" kill-server
         for one in $ORPHAN_ID $OUTSIDE_ID $SHARED_ID; do stop "$one"; done
@@ -168,9 +172,12 @@ built() { # case: the state is there
                 && [ "$(stat_field "$p" 7)" = 0 ] && [ "$(stat_field "$p" 4)" != "$pid" ] && [ "$(group_of "$p")" != "${GROUP[outside]}" ] ;;
         orphan)
             p=$(orphan_pid)
+            # Noted as soon as the program has written its id down, so that
+            # it is stopped also when the rest of its state is never reached.
+            [ -z "$p" ] || [ -n "$ORPHAN_ID" ] || ORPHAN_ID=$(identity "$p")
             at_prompt orphan && [ "$(cat "/proc/$p/comm" 2>/dev/null)" = sleep ] && [ "$(readlink "/proc/$p/fd/0")" = /dev/tty ] \
                 && [ "$(stat_field "$p" 7)" = 0 ] && [ "$(orphans)" = "$p" ] \
-                && [ "$(group_of "$p")" = "${GROUP[orphan]}" ] && ORPHAN_ID=$(identity "$p") ;;
+                && [ "$(group_of "$p")" = "${GROUP[orphan]}" ] && [ -n "${ORPHAN_ID#*:}" ] ;;
         reading) waits_for_lines reading && [ -z "$(kid reading)" ] ;;
         unread) [ "$(unread_bytes unread)" = 3 ] && ! waits_for_lines unread ;;
         shared) at_prompt shared && [ "$(group_of "$pid")" = "$(group_of $$)" ] ;;
@@ -240,6 +247,8 @@ is idle       "none"                                  "the script's own descript
 # --- the tests' own point: once per line, in their order, after the pane's
 # own facts were read and before the processes are. The command prints and
 # fails, which must not matter.
+# Two readings that both failed would be equal too: the start time has to be
+# there, at the time this is written and when the hook reads it again.
 ENDED_START=$(stat_field "${PID[ended]}" 22)
 cat > "$T/hook" <<EOF
 #!/usr/bin/env bash
@@ -248,7 +257,7 @@ echo noise
 case "\$2" in
     ${W[at_work]}) tmux send-keys -t "\$2" 'sleep 300 &' Enter; until pgrep -P ${PID[at_work]} -x sleep; do sleep 0.05; done ;;
     ${W[in_front]}) tmux send-keys -t "\$2" 'sleep 300' Enter; until pgrep -P ${PID[in_front]} -x sleep; do sleep 0.05; done ;;
-    ${W[ended]}) [ "\$(sed 's/.*) //' /proc/${PID[ended]}/stat | cut -d' ' -f20)" = "$ENDED_START" ] && kill -KILL ${PID[ended]}; while [ -e /proc/${PID[ended]} ] || [ -e ${TTY[ended]} ]; do sleep 0.05; done ;;
+    ${W[ended]}) s=\$(sed 's/.*) //' /proc/${PID[ended]}/stat 2>/dev/null | cut -d' ' -f20); [ -n "\$s" ] && [ "\$s" = "${ENDED_START:-none}" ] && kill -KILL ${PID[ended]}; while [ -e /proc/${PID[ended]} ] || [ -e ${TTY[ended]} ]; do sleep 0.05; done ;;
 esac
 exit 3
 EOF
