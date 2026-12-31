@@ -40,8 +40,16 @@ trap teardown EXIT
 source "$TIDY"
 
 # A shell with a startup of its own: no prompt program, no history, and no
-# key bindings of whoever runs this.
-rc() { printf "PS1='%s'\nPS2='∙ '\nPROMPT_COMMAND=\nHISTFILE=/dev/null\n" "$1"; }
+# key bindings of whoever runs this. Its prompt has two lines above the mark,
+# so the cursor's line is never the first one of the screen.
+rc() {
+    cat <<EOF
+PS1='\nacme\n$1'
+PS2='∙ '
+PROMPT_COMMAND=
+HISTFILE=/dev/null
+EOF
+}
 rc '❯ ' > "$T/rc"
 rc '$ ' > "$T/rc.other_mark"
 rc '>>> ' > "$T/rc.long_mark"
@@ -72,14 +80,16 @@ within() { # command: true once it is, or false after five seconds
 }
 at_prompt() { [[ $(seen) == [24]' '*'|'*' |'* ]]; }
 
+# continued and read_e start with an Enter, so that a bare mark stands further
+# up, where a reading of another line than the cursor's would find it.
 keys() { # case: what is typed into its window
     case "$1" in
         bottom) tmux send-keys -t "$w" -N 40 Enter ;;
         typed) tmux send-keys -t "$w" -l 'git sta' ;;
-        continued) tmux send-keys -t "$w" -l 'echo "abc'; tmux send-keys -t "$w" Enter ;;
+        continued) tmux send-keys -t "$w" Enter; tmux send-keys -t "$w" -l 'echo "abc'; tmux send-keys -t "$w" Enter ;;
         two_lines) tmux send-keys -t "$w" C-v C-j; tmux send-keys -t "$w" -l 'echo hidden'; tmux send-keys -t "$w" C-a ;;
         wrapped) tmux send-keys -t "$w" -l "$(printf '%110s' '')echo wrapped"; tmux send-keys -t "$w" C-a ;;
-        read_e) tmux send-keys -t "$w" -l "ask() { read -e -p 'name: ' name; }; ask"; tmux send-keys -t "$w" Enter ;;
+        read_e) tmux send-keys -t "$w" Enter; tmux send-keys -t "$w" -l "ask() { read -e -p 'name: ' name; }; ask"; tmux send-keys -t "$w" Enter ;;
         spaces) tmux send-keys -t "$w" -l '   '; tmux send-keys -t "$w" C-a ;;
         all_three) tmux send-keys -t "$w" -l 'echo one'; tmux send-keys -t "$w" C-v C-j C-v C-j
             tmux send-keys -t "$w" -l 'echo two'; tmux send-keys -t "$w" C-a C-f C-f ;;
@@ -90,19 +100,20 @@ shows() { # case: the state is there
     local s
     s=$(seen)
     case "$1" in
-        idle) [[ $s == '2 '[1-9]*'|❯ |❯' ]] ;;
-        # 41 prompts on 24 lines: with 17 scrolled off no key is on its way
-        bottom) [ "$s $(tmux display -p -t "$w" '#{history_size}')" = '2 0|❯ |❯ 17' ] ;;
+        idle) [ "$s" = '2 21|❯ |❯' ] ;;
+        # 41 prompts of three lines on 24: with 99 scrolled off no key is on
+        # its way
+        bottom) [ "$s $(tmux display -p -t "$w" '#{history_size}')" = '2 0|❯ |❯ 99' ] ;;
         typed) [[ $s == '9 '*'|❯ git sta|❯ git sta' ]] ;;
-        continued) [[ $s == '2 '*'|∙ |∙' ]] ;;
+        continued) [ "$s" = '2 17|∙ |∙' ] ;;
         two_lines) [[ $s == '2 '*'|❯ |echo hidden' ]] ;;
         wrapped) [[ $s == '2 '*"|❯$(printf '%79s' '')|$(printf '%32s' '')echo wrapped" ]] ;;
-        read_e) [[ $s == '6 '*'|name: |name:' ]] ;;
+        read_e) [ "$s" = '6 17|name: |name:' ] ;;
         other_mark) [[ $s == '2 '*'|$ |$' ]] ;;
         spaces) [[ $s == '2 '*'|❯    |❯' ]] ;;
         long_mark) [[ $s == '4 '*'|>>> |>>>' ]] ;;
         # an empty line between the two, so the text is not right below
-        all_three) [[ $s == '4 '*'|❯ echo one|echo two' && $(tmux capture-pane -p -t "$w") == $'❯ echo one\n\necho two' ]] ;;
+        all_three) [[ $s == '4 '*'|❯ echo one|echo two' && $(tmux capture-pane -p -t "$w") == $'\nacme\n❯ echo one\n\necho two' ]] ;;
     esac
 }
 
