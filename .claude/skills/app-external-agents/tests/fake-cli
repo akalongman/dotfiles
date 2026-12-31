@@ -12,8 +12,9 @@
 #                        records $CALLS/version.{pid,pgid,started}; prints
 #                        $SCN/opencode.version (default opencode v2.6.7)
 #
-# opencode run refuses --pure and --variant, as OpenCode 2 does, before it is
-# an invocation.
+# opencode run refuses --pure, --variant and a text, its last argument, that
+# begins with "-", as OpenCode 2 does, before it is an invocation. After a "--"
+# every argument is text.
 #
 # A model invocation has a key (codex, agy, or for opencode the prefix of the
 # model id after --model, without its #<effort>) and a number k, the first of
@@ -97,14 +98,27 @@ control() { # scenario-base record-name
 if [ "$me" = codex ] && [ "${1:-}" = sandbox ]; then control "$SCN/codex.sandbox" sandbox; fi
 if [ "$me" = opencode ] && [ "${1:-}" = --version ]; then control "$SCN/opencode.version" version; fi
 if [ "$me" = opencode ] && [ "${1:-}" = run ]; then
+    flag="${!#}"
+    case "$flag" in
+        -*) flag="${flag%%[[:space:]]*}" ;;
+        *) flag="" ;;
+    esac
     for a in "$@"; do
         case "$a" in
+            --)
+                flag=""
+                break
+                ;;
             --pure | --variant)
-                printf 'Unrecognized flag: %s in command opencode run\n' "$a" >&2
-                exit 1
+                flag="$a"
+                break
                 ;;
         esac
     done
+    if [ -n "$flag" ]; then
+        printf 'Unrecognized flag: %s in command opencode run\n' "$flag" >&2
+        exit 1
+    fi
 fi
 
 # The key of a model invocation.

@@ -1816,7 +1816,9 @@ build_first_argv() { # fills ARGV, ARGV_ENV and STDIN_FILE for the first attempt
         opencode)
             oc_env
             read_text "$PROMPT_FILE" || end_read_failure "cannot read $PROMPT_FILE"
-            ARGV=(run --standalone --agent "$OC_AGENT" --model "$OC_MODEL${EFFORT:+#$EFFORT}" --format json "$TEXT")
+            # OpenCode reads a text that begins with "-" (a front matter's
+            # line, a list item) as an option, except after "--".
+            ARGV=(run --standalone --agent "$OC_AGENT" --model "$OC_MODEL${EFFORT:+#$EFFORT}" --format json -- "$TEXT")
             STDIN_FILE=/dev/null
             ;;
     esac
@@ -1845,7 +1847,7 @@ build_later_argv() { # read|edit text: fills ARGV, ARGV_ENV and STDIN_FILE for a
             ;;
         opencode)
             oc_env
-            ARGV=(run --standalone -s "$HANDLE" --agent "$OC_AGENT" --model "$OC_MODEL${EFFORT:+#$EFFORT}" --format json "$2")
+            ARGV=(run --standalone -s "$HANDLE" --agent "$OC_AGENT" --model "$OC_MODEL${EFFORT:+#$EFFORT}" --format json -- "$2")
             ;;
     esac
 }

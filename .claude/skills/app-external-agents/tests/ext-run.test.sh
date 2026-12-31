@@ -983,6 +983,22 @@ for f in --pure --variant; do
 done
 assert_eq "$(ncalls a-b)" 0 "oc-pure-refused: no invocation recorded"
 
+# it refuses a text that begins with "-" too, and takes any text after "--", so a runner that left the "--" out would fail oc-prompt-dash
+new_case oc-dash-refused
+for t in $'---\ntitle: x' '- item' --title=abc; do
+    out="$(PATH="$CASE/bin:$BIN_ROOT/utils" opencode run --model a/b "$t" 2>&1 > /dev/null < /dev/null)"
+    assert_eq "$?" 1 "oc-dash-refused ${t%%[[:space:]]*}: status"
+    assert_eq "$out" "Unrecognized flag: ${t%%[[:space:]]*} in command opencode run" "oc-dash-refused ${t%%[[:space:]]*}: message"
+done
+assert_eq "$(ncalls a-b)" 0 "oc-dash-refused: no invocation recorded"
+n=0
+for t in $'---\ntitle: x' '- item' --pure; do
+    n=$((n + 1))
+    (PATH="$CASE/bin:$BIN_ROOT/utils" opencode run --model a/b -- "$t" > /dev/null 2>&1 < /dev/null)
+    assert_eq "$(argv a-b "$n")" "$(jq -cn --arg t "$t" '["run", "--model", "a/b", "--", $t]')" \
+        "oc-dash-refused $n: after -- it is text, and the -- is recorded"
+done
+
 # ---------------------------------------------------------------------------
 # The runner's front door.
 
@@ -2099,13 +2115,29 @@ printf 'PROMPT\n' > "$RUN/prompt.md"
 play qwen 1 --stdout "$(t_oc_only S)"
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$(argv qwen 1)" \
-    '["run","--standalone","--agent","ext-read","--model","alibaba-token-plan/qwen3.8-max","--format","json","PROMPT\n"]' \
+    '["run","--standalone","--agent","ext-read","--model","alibaba-token-plan/qwen3.8-max","--format","json","--","PROMPT\n"]' \
     "oc-argv: argv"
 assert_eq "$(callf qwen 1 stdin)" "" "oc-argv: nothing on standard input"
 assert_eq "$(st .oc_model)" alibaba-token-plan/qwen3.8-max "oc-argv: oc_model"
 assert_eq "$(st .requested.model)" null "oc-argv: requested model"
 assert_eq "$(st .name)" qwen "oc-argv: name"
 assert_eq "$(agent_env_is qwen 1 read-agent.json)" true "oc-argv: the read agent, the config folder and the switches"
+
+# OpenCode reads a text that begins with "-" as an option unless "--" stands
+# before it: a front matter's first line, and a list item.
+new_case oc-prompt-dash
+n=0
+for t in $'---\ntitle: x\n---\nReview this.\n' $'- item one\n- item two\n'; do
+    n=$((n + 1))
+    RUN="$CASE/run-$n"
+    make_run "$RUN" || exit 2
+    printf '%s' "$t" > "$RUN/prompt.md"
+    play qwen "$n" --stdout "$(t_oc_only S)"
+    ext run --cli qwen --run-dir "$RUN"
+    assert_eq "$(st .outcome)" answered "oc-prompt-dash $n: outcome"
+    assert_eq "$(argv qwen "$n" | jq -c '.[-2:]')" "$(jq -cn --arg t "$t" '["--", $t]')" \
+        "oc-prompt-dash $n: the text whole as the last argument, after --"
+done
 
 new_case oc-effort
 play qwen 1 --stdout "$(t_oc_only S)"
@@ -3087,7 +3119,7 @@ play qwen 1 --stdout "$(t_oc_empty_final S)"
 play qwen 2 --stdout "$(t_oc_only S)"
 ext run --cli qwen --run-dir "$RUN" --effort high
 assert_eq "$(argv qwen 2)" "$(jq -cn --arg t "$EMPTY_TEXT" '["run", "--standalone", "-s", "S", "--agent", "ext-read",
-    "--model", "alibaba-token-plan/qwen3.8-max#high", "--format", "json", $t]')" "oc-resume: argv"
+    "--model", "alibaba-token-plan/qwen3.8-max#high", "--format", "json", "--", $t]')" "oc-resume: argv"
 assert_eq "$(agent_env_is qwen 2 read-agent.json)" true "oc-resume: the read agent, the config folder and the switches"
 assert_eq "$(cat "$RUN/qwen.first1.earlier.txt" 2>/dev/null)" NOTE "oc-resume: the first attempt's note is kept"
 assert_eq "$(cat "$RUN/qwen.out" 2>/dev/null)" ONLY "oc-resume: the answer"
@@ -3849,7 +3881,8 @@ ext continue --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 0 "continue-oc: rc"
 assert_begins "$(argv zz-qq 1)" '["run","--standalone","-s","S","--agent","ext-read","--model","zz/qq"' \
     "continue-oc: argv, the recorded model and not the alias resolved again"
-assert_eq "$(argv zz-qq 1 | jq -r '.[-1]')" "$CONTINUE_TEXT" "continue-oc: the continue text last"
+assert_eq "$(argv zz-qq 1 | jq -c '.[-2:]')" "$(jq -cn --arg t "$CONTINUE_TEXT" '["--", $t]')" \
+    "continue-oc: the continue text last, after --"
 assert_eq "$(callf zz-qq 1 env.json | jq -c "$OC_SWITCHES")" '["1","1","1"]' "continue-oc: the three switches"
 assert_file "$RUN/qwen.continue1.stdout" "continue-oc: qwen.continue1.stdout"
 
