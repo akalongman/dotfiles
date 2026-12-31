@@ -224,5 +224,6 @@ bin/*
 !bin/tmux-attach
 !bin/tmux-reap
 !bin/tmux-tidy
+!bin/tmux-tidy-look
 !bin/worktree
 !bin/yadm-stage-settings

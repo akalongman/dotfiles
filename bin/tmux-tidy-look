@@ -1,0 +1,301 @@
+#!/usr/bin/env -S python3 -I
+"""The process side of tmux-tidy's look: rules 5, 8 and 9 of its design.
+
+Standard input:  "<window id> <pane pid> <pane tty>", one line per window.
+Standard output: "<window id> <start time> <executable> [reasons]", one line
+for each line read, in the same order. A window without a reason holds, as
+far as its processes and its terminal show, nothing but an idle shell. The
+start time and the executable are "-" when they are not known.
+
+The reasons:
+  5.exe     the pane's own process is not one of the system's shells
+  5.pgrp    another process group is in front, or on another terminal
+  8.group   the shell is not alone in its control group
+  8.child   the shell has a child process
+  8.tty     another process has the terminal as its controlling terminal
+  8.open    another process of the owner has the terminal open
+  8.orphan  a process holds /dev/tty and has no controlling terminal, so
+            it can be any terminal: every window gets this one
+  9.mode    the terminal is not in the line editor's mode
+  9.input   the terminal has input nobody has read
+  5.unread 8.unread 9.unread  a part of the rule could not be read
+
+It only reads. What cannot be read is a reason, never silence, with one
+exception the design names: a process of the owner that hides its open files.
+A line of another form than the above is answered like a window of which
+nothing can be read. The status is 0, or 4 with no output when the processes
+cannot be listed.
+
+TMUX_TIDY_TEST_HOOK, for the tests, names a command that is run as
+"<command> scan <window id>" for each line, just before the pass over the
+processes.
+
+Design: ~/.claude/docs/specs/2026-12-30-tmux-tidy-guarded-kill-design.md
+"""
+import errno
+import fcntl
+import os
+import re
+import stat
+import sys
+import termios
+
+REASONS = ('5.exe', '5.pgrp', '5.unread',
+           '8.group', '8.child', '8.tty', '8.open', '8.orphan', '8.unread',
+           '9.mode', '9.input', '9.unread')
+SHELLS = {f'{folder}/{name}' for folder in ('/usr/bin', '/bin')
+          for name in ('bash', 'zsh', 'sh', 'fish', 'dash')}
+LINE = re.compile(r'(@[0-9]+) ([0-9]+) (/dev/pts/[0-9]+)\n?')
+# What a read of a process fails with once the process is gone.
+GONE = (errno.ENOENT, errno.ESRCH)
+# What reading and taking apart one file of /proc or the control groups can
+# fail with.
+UNREADABLE = (OSError, ValueError, IndexError)
+
+
+def read_text(path):
+    # Names are bytes; os.fsdecode keeps those that are no text.
+    with open(path, 'rb') as f:
+        return os.fsdecode(f.read())
+
+
+def parse_stat(text):
+    """The fields of /proc/<pid>/stat the look needs. The name stands in
+    parentheses and can hold spaces and parentheses itself, so the fields
+    after it are counted from the last one."""
+    head, _, tail = text.rpartition(')')
+    pid, _, comm = head.partition(' (')
+    fields = tail.split()
+    return dict(pid=int(pid), comm=comm, state=fields[0], ppid=int(fields[1]), pgrp=int(fields[2]),
+                session=int(fields[3]), tty_nr=int(fields[4]), tpgid=int(fields[5]), starttime=int(fields[19]))
+
+
+def without_deleted(exe):
+    """The path of an executable whose file an upgrade may have replaced."""
+    return exe.removesuffix(' (deleted)')
+
+
+def is_shell(exe):
+    return without_deleted(exe) in SHELLS
+
+
+def judge(pane, procs, uid, ignore):
+    """The reasons that keep a window, in the order of REASONS. A fact of
+    pane is None when it could not be read, and so is procs when the pass
+    failed. The open files of the processes in ignore are not counted."""
+    found = set()
+
+    def known(*facts):
+        return all(pane[fact] is not None for fact in facts)
+
+    if known('exe') and not is_shell(pane['exe']):
+        found.add('5.exe')
+    if known('pgrp', 'tpgid') and pane['tpgid'] != pane['pgrp']:
+        found.add('5.pgrp')
+    if known('tty_nr', 'tty_rdev') and pane['tty_nr'] != pane['tty_rdev']:
+        found.add('5.pgrp')
+    if not known('starttime', 'exe', 'pgrp', 'tpgid', 'tty_nr', 'tty_rdev'):
+        found.add('5.unread')
+
+    if known('cgroup_pids') and pane['cgroup_pids'] != [pane['pid']]:
+        found.add('8.group')
+    if known('cgroup_children') and pane['cgroup_children'] != 0:
+        found.add('8.group')
+    for p in procs or []:
+        if p['pid'] == pane['pid']:
+            continue
+        on_terminal = p['tty_nr'] == pane['tty_rdev']
+        if p['ppid'] == pane['pid']:
+            found.add('8.child')
+        if on_terminal:
+            found.add('8.tty')
+        if p['uid'] != uid or p['pid'] in ignore or p['fds'] is None:
+            continue
+        # /dev/tty is the controlling terminal of the process that opened it.
+        if pane['tty_path'] in p['fds'] or (on_terminal and '/dev/tty' in p['fds']):
+            found.add('8.open')
+        if p['tty_nr'] == 0 and '/dev/tty' in p['fds']:
+            found.add('8.orphan')
+    if procs is None or not known('cgroup_pids', 'cgroup_children', 'tty_rdev', 'tty_path'):
+        found.add('8.unread')
+
+    if known('icanon') and pane['icanon']:
+        found.add('9.mode')
+    if known('pending') and pane['pending'] != 0:
+        found.add('9.input')
+    if not known('icanon', 'pending', 'tty_rdev'):
+        found.add('9.unread')
+    return [reason for reason in REASONS if reason in found]
+
+
+def read_process(pid):
+    """The pane's own process, as far as it can be read."""
+    facts = dict.fromkeys(('starttime', 'pgrp', 'tpgid', 'tty_nr', 'exe'))
+    try:
+        fields = parse_stat(read_text(f'/proc/{pid}/stat'))
+        facts.update((fact, fields[fact]) for fact in ('starttime', 'pgrp', 'tpgid', 'tty_nr'))
+    except UNREADABLE:
+        pass
+    try:
+        facts['exe'] = os.readlink(f'/proc/{pid}/exe')
+    except OSError:
+        pass
+    return facts
+
+
+def read_group(pid):
+    """The processes in the control group of pid, and how many groups are
+    below it. None for both when either cannot be read."""
+    try:
+        for line in read_text(f'/proc/{pid}/cgroup').splitlines():
+            if line.startswith('0::'):
+                folder = '/sys/fs/cgroup' + line.removeprefix('0::')
+                pids = [int(member) for member in read_text(folder + '/cgroup.procs').split()]
+                with os.scandir(folder) as entries:
+                    return pids, sum(entry.is_dir(follow_symlinks=False) for entry in entries)
+    except UNREADABLE:
+        pass
+    return None, None
+
+
+def read_device(path):
+    """The device number of a terminal's path, None when there is none."""
+    try:
+        found = os.stat(path)
+    except OSError:
+        return None
+    return found.st_rdev if stat.S_ISCHR(found.st_mode) else None
+
+
+def read_terminal(path, device):
+    """Whether the terminal waits for whole lines, and how many bytes of
+    input nobody has read. The descriptor is this function's own, does not
+    become a controlling terminal, and is closed again."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            if os.fstat(fd).st_rdev != device:
+                return None, None
+            icanon = bool(termios.tcgetattr(fd)[3] & termios.ICANON)
+            pending = fcntl.ioctl(fd, termios.FIONREAD, bytes(4))
+            return icanon, int.from_bytes(pending, sys.byteorder)
+        finally:
+            os.close(fd)
+    except (OSError, termios.error):
+        return None, None
+
+
+def read_links(pid):
+    """What the process has open, as the texts of its links. None when it
+    hides that: the list is refused, or every link in it is (the owner's
+    service manager holds a capability that has this effect). A link closed
+    since the listing is neither read nor refused. OSError for anything
+    else, a process with some links read and others refused included."""
+    folder = f'/proc/{pid}/fd'
+    links, refusal = [], None
+    try:
+        names = os.listdir(folder)
+    except PermissionError:
+        return None
+    for name in names:
+        try:
+            links.append(os.readlink(f'{folder}/{name}'))
+        except FileNotFoundError:
+            pass
+        except PermissionError as error:
+            refusal = error
+    if refusal and links:
+        raise refusal
+    return None if refusal else links
+
+
+def read_processes(uid):
+    """Every process of the machine, with the open files of those of uid.
+    None when one of them could not be read, OSError when they could not be
+    listed. A process that goes away meanwhile is passed over."""
+    procs = []
+    for name in os.listdir('/proc'):
+        if not name.isdigit():
+            continue
+        try:
+            p = parse_stat(read_text(f'/proc/{name}/stat'))
+            p['uid'] = os.stat(f'/proc/{name}').st_uid
+            p['fds'] = read_links(name) if p['uid'] == uid else None
+        except UNREADABLE as error:
+            if getattr(error, 'errno', None) in GONE:
+                continue
+            return None
+        procs.append(p)
+    return procs
+
+
+def read_pane(line):
+    """The window id a line names ("-" when it names none) and the facts of
+    its pane that are read before the pass."""
+    pane = dict.fromkeys(('pid', 'starttime', 'exe', 'pgrp', 'tpgid', 'tty_nr', 'tty_rdev', 'tty_path',
+                          'cgroup_pids', 'cgroup_children', 'icanon', 'pending'))
+    good = LINE.fullmatch(line)
+    if not good:
+        window = re.match(r'@[0-9]+(?!\S)', line)
+        return window[0] if window else '-', pane
+    window, pid, tty = good.groups()
+    pane.update(read_process(pid), pid=int(pid), tty_path=tty, tty_rdev=read_device(tty))
+    pane['cgroup_pids'], pane['cgroup_children'] = read_group(pid)
+    return window, pane
+
+
+def read_rest(pane):
+    """The facts read after the pass: the terminal, and the pane's process
+    once more. What is not the same twice is not known."""
+    if pane['pid'] is None:
+        return
+    pane['icanon'], pane['pending'] = read_terminal(pane['tty_path'], pane['tty_rdev'])
+    for fact, value in read_process(pane['pid']).items():
+        if value != pane[fact]:
+            pane[fact] = None
+
+
+def line_for(window, pane, reasons):
+    """One line of the output. The reader splits it at white space, so an
+    executable whose path holds any is not printed; it is no shell."""
+    start = '-' if pane['starttime'] is None else str(pane['starttime'])
+    exe = without_deleted(pane['exe'] or '-')
+    if len(exe.split()) != 1:
+        exe = '-'
+    return ' '.join([window, start, exe, *reasons])
+
+
+def run_hook(command, window):
+    import subprocess  # here, so that a look without a hook does not pay for the import
+    try:
+        subprocess.run([command, 'scan', window], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def main():
+    # For the hook; the script's own reading is the same in every locale.
+    os.environ['LC_ALL'] = 'C.UTF-8'
+    for stream in (sys.stdin, sys.stdout):
+        stream.reconfigure(errors='surrogateescape')
+    uid = os.getuid()
+    windows = [read_pane(line) for line in sys.stdin]
+    hook = os.environ.get('TMUX_TIDY_TEST_HOOK')
+    if hook:
+        for window, _ in windows:
+            run_hook(hook, window)
+    try:
+        procs = read_processes(uid)
+    except OSError:
+        return 4
+    ignore = {os.getpid(), os.getppid()}
+    lines = []
+    for window, pane in windows:
+        read_rest(pane)
+        lines.append(line_for(window, pane, judge(pane, procs, uid, ignore)) + '\n')
+    sys.stdout.write(''.join(lines))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
