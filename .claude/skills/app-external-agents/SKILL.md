@@ -55,10 +55,20 @@ nothing else stops it.
 | OpenCode | agent `ext-read`, from `opencode/read-agent.json` | agent `ext-edit`, from `opencode/edit-agent.json` | fenced |
 
 Codex's word rests on `CODEX_WRITE_REFUSED=yes` in `scripts/ext-run.conf`:
-a probe of 2026-11-15 saw `touch` refused with "Read-only file system"
-under the read-only policy. Were that setting `no`, the read level would
-only be configured: the sandbox is selected, a refused write was not
-observed.
+a probe of 2026-11-15 (Codex 0.169.0), repeated on 2026-12-31 (0.180.0),
+saw `touch` refused with "Read-only file system" under the read-only
+policy. Were that setting `no`, the read level would only be configured:
+the sandbox is selected, a refused write was not observed.
+
+The runner also passes `-c approval_policy="never"` on every Codex
+attempt, from the same file, so that Codex asks nobody for approval,
+neither a person nor a reviewing model, and its sandbox alone decides
+what a command may do. `codex exec` forced that policy up to 0.172.0 and
+takes the configured one since 0.174.0. At the edit level the sandbox
+lets a command write in the working directory, `/tmp` and `$TMPDIR`; on
+2026-12-31 (0.180.0) one edit-level run wrote a file in its working
+directory and was refused one in a directory beside it, with no approval
+asked.
 
 agy has no read-only setting. Its allow-rules gate shell commands, not
 its file-writing tool, and `--mode plan` is not a boundary, so it is not
@@ -946,7 +956,7 @@ failed ones; a value the status file does not hold is written `unknown`.
 A section without it is incomplete:
 
 ```
-Codex: <model>, effort <effort>. <tokens> tokens, <wall> s. Session <handle> (ext-run continue --cli codex --run-dir <run>).
+Codex <version>: <model>, effort <effort>. <tokens> tokens, <wall> s. Session <handle> (ext-run continue --cli codex --run-dir <run>).
 agy: <model>. <total> tokens (<input> in, <output> out, <thinking> thinking), <wall> s, <turns> turn(s). Conversation <handle> (ext-run continue --cli agy --run-dir <run>).
 <name>: <model> via opencode <version>, variant <effort>. <total> tokens (<input> in, <output> out, <reasoning> reasoning, <cached> cached), $<cost>, <wall> s, <steps> step(s). Session <handle> (ext-run continue --cli <name> --run-dir <run>).
 ```
@@ -966,7 +976,7 @@ otherwise left out.
 | tokens | `tokens.reported`, one value per attempt as Codex printed it, never added up, because whether Codex counts across a resume is not established | `tokens`: `total`, `input`, `output`, `thinking` and `turns`, from the last result event (agy reports a conversation's running total) | `tokens`: `total`, `input`, `output`, `reasoning`, `cached`, `cost` and `steps`, summed over the attempts; the two aliases always report cost 0, written `$0 (plan)` |
 | wall | `attempts[].wall`, one value per attempt with its phase when there is more than one | the same | the same |
 | handle | `handle` | the same | the same |
-| version | none | none | `versions.preflight`, followed by "untested" when `version_untested` is true |
+| version | `versions.preflight`, the version Codex printed above the header of the first attempt; a later attempt's is in `versions.later`, named only when it differs. It is recorded, not checked: Codex has no tested version | none | `versions.preflight`, followed by "untested" when `version_untested` is true |
 | outside directories (after the first line) | `allow_dirs` is `[]`: Codex is given none and reads anywhere | `allow_dirs`: exactly the directories its prompt copy names to be read with shell commands, by their real paths; one inside the working directory or under a file-reading directory is not named and not listed | `allow_dirs`: the directories it was granted, by their canonical paths |
 | snapshot notes (after the first line) | `notes`: the before snapshot's notes, `not a git repository: no before snapshot`, `the working directory is in a git repository but not in a work tree: no before snapshot`, `the working directory is ignored by its git work tree: no before snapshot` or `no commit yet: before.diff is empty`, also joined after the message; a continue keeps them and repeats them after its own message; empty when there are none | the same | the same |
 

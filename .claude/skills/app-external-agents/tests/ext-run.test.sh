@@ -1365,6 +1365,38 @@ for x in stdout stderr time exit; do assert_file "$RUN/codex.first1.$x" "codex-a
 assert_nofile "$RUN/codex.lock" "codex-answer: no lock"
 assert_nofile "$RUN/codex.status.tmp" "codex-answer: no status.tmp"
 assert_nofile "$RUN/codex.out.tmp" "codex-answer: no out.tmp"
+assert_eq "$(stj .versions)" '{"later":[],"preflight":"0.167.2"}' "codex-answer: the version line before the header"
+
+# Codex 0.177.3 and later print a warning block before the version line.
+new_case codex-version-warned
+play codex 1 --stdout A --stderr "$(printf '%s\n' \
+    'WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.' \
+    '- To review requests yourself, run this turn from the TUI.'
+    codex_err U1 'tokens used' '12' | sed 's/^OpenAI Codex v0\.167\.2$/OpenAI Codex v0.180.0/')"
+ext run --cli codex --run-dir "$RUN"
+assert_eq "$(st .outcome)" answered "codex-version-warned: outcome"
+assert_eq "$(st .versions.preflight)" 0.180.0 "codex-version-warned: the version under a warning block"
+assert_eq "$(st .reported.model)" gpt-6-astra "codex-version-warned: the header is still read"
+assert_eq "$(st .handle)" U1 "codex-version-warned: handle"
+
+# No version line before the header: one after it is text the run printed.
+new_case codex-version-absent
+play codex 1 --stdout A --stderr "$(codex_err U1 'OpenAI Codex v9.9.9' 'tokens used' '12' | sed '3d')"
+ext run --cli codex --run-dir "$RUN"
+assert_eq "$(st .outcome)" answered "codex-version-absent: outcome"
+assert_eq "$(stj .versions)" '{"later":[],"preflight":null}' "codex-version-absent: no version is recorded"
+
+# A version line that names no version is not recorded.
+new_case codex-version-odd
+play codex 1 --stdout A --stderr "$(codex_err U1 'tokens used' '12' | sed 's/^OpenAI Codex v0\.167\.2$/OpenAI Codex vNext (preview)/')"
+ext run --cli codex --run-dir "$RUN"
+assert_eq "$(st .outcome)" answered "codex-version-odd: outcome"
+assert_eq "$(st .versions.preflight)" null "codex-version-odd: what is not a version is not recorded"
+
+# The shipped settings: skills kept out, and no approval asked of anyone.
+assert_eq "$(bash -c '. "$1" && jq -cn "\$ARGS.positional" --args -- "${CODEX_EXTRA_ARGS[@]}"' bash "$SKILL/scripts/ext-run.conf" 2>&1)" \
+    '["-c","skills.include_instructions=false","-c","approval_policy=\"never\""]' \
+    "shipped settings: Codex's extra arguments"
 
 new_case codex-no-extra
 conf_set 'CODEX_EXTRA_ARGS=()'
@@ -2212,6 +2244,7 @@ assert_contains "$(callf codex 2 parent)" ' -k 1s 20s ' "resume-limit: the resum
 assert_eq "$(st '.attempts | length')" 2 "resume-limit: two attempts"
 assert_eq "$(st '.attempts[1].phase')" resume "resume-limit: the second attempt's phase"
 assert_eq "$(st '.tokens.reported | length')" 2 "resume-limit: one token entry per attempt"
+assert_eq "$(stj .versions)" '{"later":["0.167.2"],"preflight":"0.167.2"}' "resume-limit: each attempt's version"
 for x in stdout stderr time exit; do
     assert_file "$RUN/codex.first1.$x" "resume-limit: codex.first1.$x"
     assert_file "$RUN/codex.resume1.$x" "resume-limit: codex.resume1.$x"

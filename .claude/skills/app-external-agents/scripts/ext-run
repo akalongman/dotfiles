@@ -1158,6 +1158,20 @@ codex_header() { # stderr-file key [closed]: the values of "<key>: " lines betwe
         }' "$1" 2>/dev/null
 }
 
+codex_version() { # stderr-file: what follows "OpenAI Codex v" on the first such line before the header's first line of dashes, up to its first blank; nothing when there is none; 1 when the file cannot be read
+    # Codex prints the line above its header, and since 0.177.3 a warning
+    # block above the line. After the first line of dashes such a line is
+    # text the run printed, a file it read for example.
+    LC_ALL=C awk '
+        /^-+\r?$/ { exit }
+        index($0, "OpenAI Codex v") == 1 {
+            v = substr($0, 15)
+            sub(/[ \t\r].*$/, "", v)
+            print v
+            exit
+        }' "$1" 2>/dev/null
+}
+
 codex_handles() { # stderr-file [closed]: the distinct session handles of the header, one per line
     codex_header "$1" 'session id' "${2:-}" | LC_ALL=C awk 'NF && !seen[$0]++'
 }
@@ -2158,12 +2172,16 @@ write_earlier() { # phase n: the attempt's earlier text to <p>.<ph><n>.earlier.t
 }
 
 record_attempt() { # phase n [fresh]: appends the classified attempt to the status object; sets A_HANDLE_SEEN
-    local base="$RUN_DIR/$PREFIX.$1$2" tok skipped=null den='[]' fresh=false
+    local base="$RUN_DIR/$PREFIX.$1$2" tok skipped=null den='[]' fresh=false ver=''
     if [ "${3:-}" = fresh ]; then fresh=true; fi
     EARLIER='' EARLIER_BYTES=null
     if [ "$KIND" != codex ]; then
         load_trace "$base"
         skipped="$T_SKIPPED"
+    else
+        # Codex has no version guard: its version is recorded, never judged.
+        ver="$(codex_version "$base.stderr")" || end_read_failure "cannot read the version line in $base.stderr"
+        valid_version "$ver" || ver=''
     fi
     A_HANDLE_SEEN=''
     read_handles "$base" "$1$2"
@@ -2194,7 +2212,11 @@ record_attempt() { # phase n [fresh]: appends the classified attempt to the stat
               | if length == 0 then null
                 else reduce .[] as $t ({}; reduce ($t | keys_unsorted[]) as $k (.; .[$k] += $t[$k])) end)
           end
+        | if $ver == "" then .
+          elif $ph == "first" then .versions.preflight = $ver
+          else .versions.later += [$ver] end
         | .denied += ($den | map({attempt: ($ph + ($n | tostring))} + .))' \
+        --arg ver "$ver" \
         --arg ph "$1" --argjson n "$2" --argjson fresh "$fresh" --argjson pgid "$A_PGID" --argjson exit "$A_EXIT" \
         --argjson wall "$A_WALL" --argjson dl "$A_DEADLINE" --argjson sig "$A_SIGNALLED" \
         --argjson rule "$RULE" --arg verdict "$VERDICT" --arg hs "$A_HANDLE_SEEN" --argjson tok "$tok" \
