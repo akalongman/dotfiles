@@ -1137,22 +1137,31 @@ done
 assert_nofile "$CALLS/sandbox.started" "ps-cannot-list: no sandbox probe"
 assert_nofile "$CALLS/version.started" "ps-cannot-list: no version command"
 
-# For OpenCode, step 2 also refuses a tested version in the settings file
-# that is not a version, which does not stop a Codex run, and a HOME that
-# is not absolute, since the protected directories are found from it.
-new_case oc-tested-version-bad
-conf_set 'OC_TESTED_VERSION=1.19'
+# For OpenCode, step 2 also refuses a list of accepted versions in the
+# settings file that is empty or holds what is not a version, which does not
+# stop a Codex run, and a HOME that is not absolute, since the protected
+# directories are found from it.
+new_case oc-accepted-empty
+conf="$CASE/skill/scripts/ext-run.conf"
 answering qwen 1
-ext run --cli qwen --run-dir "$RUN"
-assert_eq "$rc" 18 "oc-tested-version-bad: rc"
-assert_eq "$OUT" "qwen: prerequisite_failed (OC_TESTED_VERSION in $CASE/skill/scripts/ext-run.conf is not a version: '1.19'); status: none" \
-    "oc-tested-version-bad: the summary names the setting and its value"
-assert_eq "$(ncalls qwen)" 0 "oc-tested-version-bad: no call"
-assert_nofile "$CALLS/version.started" "oc-tested-version-bad: no version command"
-assert_nofile "$RUN/qwen.status" "oc-tested-version-bad: no status"
+while IFS='|' read -r list why; do
+    l="oc-accepted-empty $list"
+    conf_set "OC_ACCEPTED_VERSIONS=$list"
+    ext run --cli qwen --run-dir "$RUN"
+    assert_eq "$rc" 18 "$l: rc"
+    assert_eq "$OUT" "qwen: prerequisite_failed (OC_ACCEPTED_VERSIONS $why); status: none" \
+        "$l: the summary names the setting and its fault"
+    assert_eq "$(ncalls qwen)" 0 "$l: no call"
+    assert_nofile "$CALLS/version.started" "$l: no version command"
+    assert_nofile "$RUN/qwen.status" "$l: no status"
+done <<EOF
+()|is empty in $conf
+(2.x)|in $conf holds what is not a version: '2.x'
+(2.6.7 2.x)|in $conf holds what is not a version: '2.x'
+EOF
 answering codex 1
 ext run --cli codex --run-dir "$RUN"
-assert_eq "$rc" 0 "oc-tested-version-bad: codex runs"
+assert_eq "$rc" 0 "oc-accepted-empty: codex runs"
 
 new_case oc-home-relative
 EXT_VARS=("HOME=home")
@@ -4804,37 +4813,100 @@ for c in codex agy; do
     assert_eq "$rc" 0 "home-tree-$c: rc"
 done
 
-# The version guard.
+# The version guard: OpenCode runs only when what opencode --version prints,
+# "opencode v<version>" or the bare version, is on the list of accepted
+# versions.
+new_case version-accepted
+answering qwen 1
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 0 "version-accepted: rc"
+assert_eq "$(st .outcome)" answered "version-accepted: outcome"
+assert_eq "$(st .versions.preflight)" 2.6.7 "version-accepted: the bare number recorded"
+assert_eq "$(st .version_untested)" false "version-accepted: version_untested"
+
+new_case version-bare
+echo 2.6.7 > "$SCN/opencode.version"
+answering qwen 1
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$(st .outcome)" answered "version-bare: outcome"
+assert_eq "$(st .versions.preflight)" 2.6.7 "version-bare: the version recorded"
+
+new_case version-not-accepted
+echo 'opencode v2.7.0' > "$SCN/opencode.version"
+answering qwen 1
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$rc" 19 "version-not-accepted: rc"
+assert_eq "$(st .outcome)" unsupported_version "version-not-accepted: outcome"
+assert_eq "$(st .phase)" preflight "version-not-accepted: phase"
+assert_eq "$(st .message)" \
+    "OpenCode 2.7.0 is not an accepted version (accepted: 2.6.7); see \"Accepted versions\" in the skill's Prerequisite" \
+    "version-not-accepted: message"
+assert_eq "$(ncalls qwen)" 0 "version-not-accepted: no call"
+assert_eq "$(st .versions.preflight)" 2.7.0 "version-not-accepted: the version recorded"
+assert_eq "$(st .version_untested)" false "version-not-accepted: version_untested"
+
 new_case version-major
-echo 2.0.1 > "$SCN/opencode.version"
+echo 'opencode v3.0.0' > "$SCN/opencode.version"
 answering qwen 1
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 19 "version-major: rc"
 assert_eq "$(st .outcome)" unsupported_version "version-major: outcome"
 assert_eq "$(st .phase)" preflight "version-major: phase"
+assert_eq "$(st .message)" \
+    "OpenCode 3.0.0 is not an accepted version (accepted: 2.6.7); see \"Accepted versions\" in the skill's Prerequisite" \
+    "version-major: message"
 assert_eq "$(ncalls qwen)" 0 "version-major: no call"
-assert_eq "$(st .versions.preflight)" 2.0.1 "version-major: the version recorded"
+assert_eq "$(st .versions.preflight)" 3.0.0 "version-major: the version recorded"
 
-new_case version-minor
-echo 1.20.3 > "$SCN/opencode.version"
+# A list of two: a version is looked for in all of it, and a refusal names both.
+new_case version-list
+conf_set 'OC_ACCEPTED_VERSIONS=(2.6.5 2.6.7)'
 answering qwen 1
 ext run --cli qwen --run-dir "$RUN"
-assert_eq "$rc" 0 "version-minor: rc"
-assert_eq "$(st .version_untested)" true "version-minor: version_untested"
-assert_eq "$(st .versions.preflight)" 1.20.3 "version-minor: the version recorded"
-
-new_case version-tested
-answering qwen 1
+assert_eq "$(st .outcome)" answered "version-list: the second version runs"
+echo 'opencode v2.6.6' > "$SCN/opencode.version"
+RUN="$CASE/run2"
+make_run "$RUN" || exit 2
 ext run --cli qwen --run-dir "$RUN"
-assert_eq "$(st .version_untested)" false "version-tested: version_untested"
+assert_eq "$rc" 19 "version-list: a version between the two: rc"
+assert_eq "$(st .message)" \
+    "OpenCode 2.6.6 is not an accepted version (accepted: 2.6.5, 2.6.7); see \"Accepted versions\" in the skill's Prerequisite" \
+    "version-list: the message names both"
+assert_eq "$(ncalls qwen)" 1 "version-list: no call for the refused version"
 
 new_case version-garbage
-echo banana > "$SCN/opencode.version"
+echo 'opencode vNext' > "$SCN/opencode.version"
 answering qwen 1
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 19 "version-garbage: rc"
-assert_contains "$(st .message)" banana "version-garbage: the output named"
+assert_eq "$(st .outcome)" unsupported_version "version-garbage: outcome"
+assert_eq "$(st .message)" "opencode --version printed 'opencode vNext', which is not a version" \
+    "version-garbage: the output named"
 assert_eq "$(ncalls qwen)" 0 "version-garbage: no call"
+assert_eq "$(st .versions.preflight)" null "version-garbage: no version recorded"
+
+# The whole output is judged: blanks around an accepted version are dropped,
+# any other text beside it is not.
+new_case version-text-around
+answering qwen 1
+n=0
+for v in 'opencode v2.6.7 beta' 'found opencode v2.6.7' $'opencode v2.6.7\nopencode v2.7.0 is available'; do
+    n=$((n + 1))
+    RUN="$CASE/run-$n"
+    make_run "$RUN" || exit 2
+    printf '%s\n' "$v" > "$SCN/opencode.version"
+    ext run --cli qwen --run-dir "$RUN"
+    assert_eq "$rc" 19 "version-text-around $n: rc"
+    assert_eq "$(st .message)" "opencode --version printed '${v//$'\n'/ }', which is not a version" \
+        "version-text-around $n: message"
+done
+assert_eq "$(ncalls qwen)" 0 "version-text-around: no call"
+RUN="$CASE/run-blanks"
+make_run "$RUN" || exit 2
+printf '\n  opencode v2.6.7 \r\n\n' > "$SCN/opencode.version"
+ext run --cli qwen --run-dir "$RUN"
+assert_eq "$(st .outcome)" answered "version-text-around: blanks around the version are dropped"
+assert_eq "$(st .versions.preflight)" 2.6.7 "version-text-around: the version recorded without them"
 
 new_case version-fails
 echo 1 > "$SCN/opencode.version.exit"
@@ -4859,13 +4931,14 @@ assert_eq "$(ncalls qwen)" 0 "version-hangs: no call"
 assert_nofile "$RUN/qwen.lock" "version-hangs: no lock"
 
 new_case version-changes
-play qwen 1 --stdout "$(t_oc_empty_final S)" --then-version 2.0.0
+play qwen 1 --stdout "$(t_oc_empty_final S)" --then-version 'opencode v2.7.0'
 ext run --cli qwen --run-dir "$RUN"
 assert_eq "$rc" 19 "version-changes: rc"
+assert_eq "$(st .outcome)" unsupported_version "version-changes: outcome"
 assert_eq "$(st .phase)" resume "version-changes: phase"
 assert_eq "$(ncalls qwen)" 1 "version-changes: no resume call"
-assert_eq "$(stj .versions.later)" '["2.0.0"]' "version-changes: the later version recorded"
-assert_eq "$(st .versions.preflight)" 1.19.0 "version-changes: the preflight version recorded"
+assert_eq "$(stj .versions.later)" '["2.7.0"]' "version-changes: the later version recorded"
+assert_eq "$(st .versions.preflight)" 2.6.7 "version-changes: the preflight version recorded"
 
 # ---------------------------------------------------------------------------
 # agy's prompt copy and the before snapshot.

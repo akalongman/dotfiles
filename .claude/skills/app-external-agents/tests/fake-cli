@@ -10,7 +10,7 @@
 #                        probe-stderr on standard error when its exit is not 0
 #   opencode --version   $SCN/opencode.version.{hold,release,ignore-term,exit};
 #                        records $CALLS/version.{pid,pgid,started}; prints
-#                        $SCN/opencode.version (default 1.19.0)
+#                        $SCN/opencode.version (default opencode v2.6.7)
 #
 # A model invocation has a key (codex, agy, or for opencode the prefix of the
 # value after --model) and a number k, the first of 1 to 50 for which
@@ -84,7 +84,7 @@ control() { # scenario-base record-name
     code="$(exit_code "$base.exit")"
     if [ "$2" = sandbox ] && [ "$code" != 0 ]; then printf 'probe-stderr\n' >&2; fi
     if [ "$2" = version ]; then
-        if [ -f "$SCN/opencode.version" ]; then cat "$SCN/opencode.version"; else printf '1.19.0\n'; fi
+        if [ -f "$SCN/opencode.version" ]; then cat "$SCN/opencode.version"; else printf 'opencode v2.6.7\n'; fi
     fi
     exit "$code"
 }

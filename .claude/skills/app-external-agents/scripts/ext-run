@@ -70,7 +70,7 @@ HAS_ANSWER=0 ANSWER_TEXT=''
 # tripping set -u.
 # shellcheck disable=SC2034
 {
-    OC_TESTED_VERSION='' OC_SKILL_DENY_KEY='' OC_ASK_REJECT_TEXT=''
+    OC_ACCEPTED_VERSIONS=() OC_SKILL_DENY_KEY='' OC_ASK_REJECT_TEXT=''
     AGY_EXTRA_ARGS=() CODEX_EXTRA_ARGS=() CODEX_WRITE_REFUSED=no
     AGY_QUOTA_STDERR_TEXT='' AGY_QUOTA_ERROR_TEXT=''
 }
@@ -845,7 +845,7 @@ parse_args() {
 }
 
 check_ground() {
-    local conf="$SELF_DIR/ext-run.conf" h missing=()
+    local conf="$SELF_DIR/ext-run.conf" h v missing=()
     if [ "${BASH_VERSINFO[0]}" -lt 5 ]; then
         end_as prerequisite_failed "bash 5 or later is needed, this is bash $BASH_VERSION"
     fi
@@ -859,8 +859,11 @@ check_ground() {
     source "$conf" || end_as prerequisite_failed "the settings file could not be read: $conf"
     if [ "$KIND" = opencode ]; then
         [ -n "$OC_SKILL_DENY_KEY" ] || end_as prerequisite_failed "OC_SKILL_DENY_KEY is empty in $conf"
-        valid_version "$OC_TESTED_VERSION" ||
-            end_as prerequisite_failed "OC_TESTED_VERSION in $conf is not a version: '${OC_TESTED_VERSION//[[:cntrl:]]/ }'"
+        [ "${#OC_ACCEPTED_VERSIONS[@]}" -gt 0 ] || end_as prerequisite_failed "OC_ACCEPTED_VERSIONS is empty in $conf"
+        for v in "${OC_ACCEPTED_VERSIONS[@]}"; do
+            valid_version "$v" ||
+                end_as prerequisite_failed "OC_ACCEPTED_VERSIONS in $conf holds what is not a version: '${v//[[:cntrl:]]/ }'"
+        done
         # The protected directories are found from it.
         case "${HOME:-}" in
             /*) ;;
@@ -1722,7 +1725,7 @@ opencode_config() { # read|edit [dirs...]: prints the config to inject: the leve
           else . end' "$file" --args -- "$@" 2>/dev/null
 }
 
-valid_version() { # text: a version number such as 1.19.0
+valid_version() { # text: a version number such as 2.6.7
     [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]
 }
 
@@ -1731,8 +1734,14 @@ oc_version() { # opencode --version under the preflight limit, its output in the
     after_preflight_cmd "opencode --version"
 }
 
-oc_version_guard() { # preflight|later: reads OpenCode's version, records it, and ends the run unless its major version is the tested one
-    local v shown
+oc_version_text() { # raw: the version in what opencode --version printed, "opencode v2.6.7" or a bare "2.6.7", blanks around it dropped; nothing when it is neither
+    local v=''
+    if [[ $1 =~ ^[[:space:]]*(opencode\ v)?([^[:space:]]+)[[:space:]]*$ ]]; then v="${BASH_REMATCH[2]}"; fi
+    if valid_version "$v"; then printf '%s\n' "$v"; fi
+}
+
+oc_version_guard() { # preflight|later: reads OpenCode's version, records it, and ends the run unless it is one of OC_ACCEPTED_VERSIONS
+    local v a shown list
     oc_version
     case "$C_EXIT" in
         0) ;;
@@ -1745,11 +1754,13 @@ oc_version_guard() { # preflight|later: reads OpenCode's version, records it, an
             ;;
     esac
     read_text "$LOCK/cmd.out" || end_read_failure "cannot read $LOCK/cmd.out"
-    v="$TEXT"
-    if [[ $v =~ ^[[:space:]]*(.*[^[:space:]])[[:space:]]*$ ]]; then v="${BASH_REMATCH[1]}"; fi
-    if ! valid_version "$v"; then
-        shown="${v//[[:cntrl:]]/ }"
-        end_as unsupported_version "opencode --version printed '${shown:0:200}', which is not a version"
+    v="$(oc_version_text "$TEXT")"
+    if [ -z "$v" ]; then
+        shown="$TEXT"
+        if [[ $shown =~ ^[[:space:]]*(.*[^[:space:]])[[:space:]]*$ ]]; then shown="${BASH_REMATCH[1]}"; fi
+        shown="${shown//[[:cntrl:]]/ }"
+        # A signal to the process group can also have stopped the forked shell.
+        end_helper_failure unsupported_version "opencode --version printed '${shown:0:200}', which is not a version"
     fi
     # shellcheck disable=SC2016  # jq variables
     if [ "$1" = preflight ]; then
@@ -1757,14 +1768,12 @@ oc_version_guard() { # preflight|later: reads OpenCode's version, records it, an
     else
         st_update '.versions.later += [$v]' --arg v "$v"
     fi
-    if [ "${v%%.*}" != "${OC_TESTED_VERSION%%.*}" ]; then
-        end_as unsupported_version \
-            "OpenCode $v is not supported: the agent files were tested with $OC_TESTED_VERSION, major version ${OC_TESTED_VERSION%%.*}"
-    fi
-    if [ "$v" != "$OC_TESTED_VERSION" ]; then
-        st_update '.version_untested = true'
-        say "OpenCode $v is untested: the agent files were tested with $OC_TESTED_VERSION; the run goes on"
-    fi
+    for a in "${OC_ACCEPTED_VERSIONS[@]}"; do
+        if [ "$v" = "$a" ]; then return 0; fi
+    done
+    printf -v list '%s, ' "${OC_ACCEPTED_VERSIONS[@]}"
+    end_as unsupported_version \
+        "OpenCode $v is not an accepted version (accepted: ${list%, }); see \"Accepted versions\" in the skill's Prerequisite"
 }
 
 # ---------------------------------------------------------------------------
