@@ -2,8 +2,9 @@
 # The dry run of tmux-tidy: a project with one window per state, each state
 # checked by a reading of its own, what the dry run says about each, and that
 # the closing form leaves alone what the dry run keeps. Then a small project
-# of idle windows for what concerns a project as a whole. Last the closing
-# form, on projects of five idle windows each.
+# of idle windows for what concerns a project as a whole. Then the closing
+# form, on projects of five idle windows each. Last the key itself, pressed on
+# attached clients, with the binding as it stands in ~/.tmux.conf.
 # TMUX_TIDY_UNDER_TEST names another copy of the script (a mutated one).
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,13 +15,14 @@ TIDY="${TMUX_TIDY_UNDER_TEST:-$HERE/../tmux-tidy}"
 # Every tmux call, the script's own included, goes to a private server: a
 # shim first on PATH pins the socket and skips ~/.tmux.conf. For the cases
 # about a tmux that fails it can also answer and then fail (SHIM_FAIL names
-# the command), never answer (SHIM_HANG), let a session join the group
+# the command), not carry it out at all (SHIM_REFUSE), never answer
+# (SHIM_HANG), let a session join the group
 # right after a listing of the sessions (SHIM_JOIN, and SHIM_NAME for its
 # name), or after the command rename the session acme (SHIM_RENAME) or end the
 # session acme_9 (SHIM_END). For the kill it can keep the answer about one
 # window to itself (SHIM_SWALLOW, its id), or say CLOSED and close nothing
 # (SHIM_LIE). It notes a call that was handed descriptor 9, the one the key's
-# lock is held on.
+# lock is held on, and every call where SHIM_LOG is set.
 # Guard mktemp: with an empty $T the shim never exists, PATH gains /bin and
 # every tmux call (the kill-server included) would reach the live server.
 if ! T="$(mktemp -d)" || [ -z "$T" ] || [ ! -d "$T" ]; then
@@ -33,8 +35,10 @@ cat > "$T/bin/tmux" <<EOF
 #!/bin/sh
 real() { /usr/bin/tmux -f /dev/null -S "$T/sock" "\$@"; }
 [ ! -e /proc/\$\$/fd/9 ] || echo "tmux \$*" >> "$T/inherited"
+[ -z "\${SHIM_LOG:-}" ] || echo "\$*" >> "$T/calls"
 case " \$* " in
     *" \${SHIM_FAIL:-no command} "*) real "\$@"; exit 1 ;;
+    *" \${SHIM_REFUSE:-no command} "*) exit 1 ;;
     *" \${SHIM_HANG:-no command} "*) exec sleep 30 ;;
     *" \${SHIM_JOIN:-no command} "*) real "\$@" && real new-session -d -t =acme -s "\${SHIM_NAME:-other}"; exit ;;
     *" \${SHIM_RENAME:-no command} "*) real "\$@" && real rename-session -t =acme other; exit ;;
@@ -47,9 +51,16 @@ EOF
 chmod +x "$T/bin/tmux"
 export PATH="$T/bin:$PATH" SHELL=/bin/sh XDG_RUNTIME_DIR="$T" LC_ALL=C.UTF-8 TMUX_TIDY_QUIET=2
 unset TMUX TMUX_PANE TMUX_TIDY_MARK TMUX_TIDY_MAX TMUX_TIDY_TEST_HOOK
-unset SHIM_FAIL SHIM_HANG SHIM_JOIN SHIM_NAME SHIM_RENAME SHIM_END SHIM_SWALLOW SHIM_LIE
+unset SHIM_LOG SHIM_FAIL SHIM_REFUSE SHIM_HANG SHIM_JOIN SHIM_NAME SHIM_RENAME SHIM_END SHIM_SWALLOW SHIM_LIE
 if [ ! -x "$T/bin/tmux" ] || [ "$(command -v tmux)" != "$T/bin/tmux" ]; then
     echo "tmux-tidy.test.sh: the tmux shim is not in place; refusing to run against the live tmux server" >&2
+    exit 1
+fi
+# The key's tests press what the owner's own configuration binds: that one line
+# of it is loaded and nothing else of it.
+mapfile -t BINDING < <(grep -E '^bind(-key)? ([^ ]+ )*X ' "$HOME/.tmux.conf")
+if [ "${#BINDING[@]}" -ne 1 ] || [[ ${BINDING[0]} != *'tmux-tidy --ask '* ]]; then
+    echo "tmux-tidy.test.sh: ~/.tmux.conf does not bind prefix X to tmux-tidy --ask in exactly one line" >&2
     exit 1
 fi
 # script(1) types the EOF character when its stdin ends; a FIFO opened
@@ -128,8 +139,8 @@ known() { # case window: note the window and the process of its pane
     STARTED+=("$(identity "${PID[$1]}")")
 }
 open_window() { known "$1" "$(tmux new-window -d -t '=acme:' -P -F '#{window_id}' "${IDLE[@]}")"; }
-open_client() { # session [file]: what the client draws goes into the file
-    TERM=xterm-256color script -q -f -c "tmux attach-session -t '=$1'" "${2:-/dev/null}" <> "$T/keep" >/dev/null 2>&1 &
+open_client() { # session [file [columns]]: what the client draws goes into the file
+    TERM=xterm-256color script -q -f -c "${3:+stty cols $3 rows 24; }exec tmux attach-session -t '=$1'" "${2:-/dev/null}" <> "$T/keep" >/dev/null 2>&1 &
     CLIENTS+=("$(identity "$!")")
     STARTED+=("${CLIENTS[-1]}")
 }
@@ -742,7 +753,7 @@ exec 8>"$T/tmux-attach-acme.lock"
 flock -n 8
 close "${tuples[@]}"
 exec 8>&-
-assert_eq "$(said)" "3 [] [tmux-tidy: the lock is busy, nothing closed] busy $all" "close: the lock is held by someone else"
+assert_eq "$(said)" "3 [] [tmux-tidy: the project is busy, nothing closed] busy $all" "close: the lock is held by someone else"
 assert_ok "close: a busy lock is waited for (it took $ms ms)" test "$ms" -ge 1900
 XDG_RUNTIME_DIR="$T/nosuch" close "${tuples[@]}"
 assert_eq "$(said)" "3 [] [tmux-tidy: the lock cannot be opened, nothing closed] free $all" "close: the lock cannot be opened"
@@ -1009,6 +1020,329 @@ run "$TIDY" acme
 assert_eq "$(outcome)" "4 [] 1" "the server is gone"
 close "${tuples[@]}"
 assert_eq "$(outcome) $lock" "4 [] 1 free" "the server is gone: the closing form"
+
+# --- the key, on a server of its own. A run from a key has the server's
+# environment and not the test's, so what a case needs is set there, and HOME
+# is one whose bin leads to the script under test.
+teardown
+mkdir -p "$T/key_home/bin"
+ln -s "$(realpath "$TIDY")" "$T/key_home/bin/tmux-tidy"
+ln -s "$(realpath "$HERE/../tmux-tidy-look")" "$T/key_home/bin/tmux-tidy-look"
+printf '%s\n' "${BINDING[0]}" > "$T/binding.conf"
+given() { # name [value]: from now on in the server's environment, or no more
+    if [ $# -eq 2 ]; then tmux set-environment -g "$1" "$2"; else tmux set-environment -gu "$1"; fi
+}
+# A project with an idle window at each number, and one that the client on its
+# view shows. A window is as high as the client leaves room for, so attaching
+# does not make the shells draw their prompt again.
+lay_out() { # key columns shown-number number...
+    local number
+    tmux set-option -g base-index "$3"
+    tmux new-session -d -s "$1" -x "$2" -y 23 "${IDLE[@]}"
+    tmux new-session -d -t "=$1" -s "${1}_1"
+    for number in "${@:4}"; do tmux new-window -d -t "=$1:$number" "${IDLE[@]}"; done
+    SHOWN[$1]=$(tmux display-message -p -t "=$1:" '#{window_id}')
+    note_panes "$1"
+    open_client "${1}_1" "$T/$1.drawn" "$2"
+}
+KEYED=(acme acme-two acme-runs acme-one acme-moved acme-twice)
+tmux new-session -d -s bravo -x 80 -y 23 "${IDLE[@]}"
+note_panes bravo
+given HOME "$T/key_home"
+given SHIM_LOG 1
+tmux source-file "$T/binding.conf"
+tmux set-option -g renumber-windows on
+# shellcheck disable=SC2046  # one word per number
+lay_out acme 62 80 $(seq 1 2 79)
+lay_out acme-two 80 3 1 5 8
+lay_out acme-runs 80 12 1 2 3 8 10 11
+lay_out acme-one 80 1 8
+lay_out acme-moved 80 4 1 2 3
+lay_out acme-twice 80 4 1 2 3
+tmux set-option -g base-index 1
+tmux rename-window -t =acme-two:5 logs
+tmux link-window -d -s =acme-twice:1 -t =acme-twice:20
+key_clients() { [ "$(tmux list-clients | wc -l)" = "${#KEYED[@]}" ]; }
+assert_ok "precondition: a client on each project of the key" within key_clients
+assert_ok "precondition: every window of the key's projects shows a prompt" within settled
+assert_ok "precondition: every window of the key's projects has been quiet for two seconds" within quiet
+gen=$(tmux display-message -p '#{start_time}-#{pid}')
+
+at() { # key: the project whose client the keys that follow are pressed on
+    key=$1 drawn=$T/$1.drawn sid=$(tmux display-message -p -t "=$1_1:" '#{session_id}')
+    IFS=' ' read -r -a client < <(tmux list-clients -t "=$1_1" -F '#{client_name} #{client_pid} #{client_created}')
+}
+strike() { # key...: pressed on the client, and what it draws is read from here on
+    SEEN=$(stat -c %s "$drawn")
+    tmux send-keys -K -c "${client[0]}" "$@"
+}
+drew() { tail -c "+$((SEEN + 1))" "$drawn" | grep -a -q -F -e "$1"; } # text
+columns() { tmux list-clients -f "#{==:#{client_name},${client[0]}}" -F '#{client_width}'; }
+# The last row of the client's terminal, once the text was drawn there since the
+# last key, or after eight seconds without it: what the client drew so far is
+# played to a pane of the same size. Then whether the pane the key was pressed
+# in is in a mode.
+bottom() { # text
+    local i
+    for ((i = 0; i < 80; i++)); do ! drew "$1" || break; sleep 0.1; done
+    cp "$drawn" "$T/replayed"
+    tmux new-session -d -s replay -x "$(columns)" -y 24 "stty -echo; cat '$T/replayed'; tmux wait-for -S replayed; exec sleep 60"
+    tmux wait-for replayed
+    sleep 0.2
+    printf '%s [%s]' "$(tmux capture-pane -p -t =replay: -S 23 -E 23)" "$(tmux display-message -p -t "${SHOWN[$key]}" '#{pane_in_mode}')"
+    tmux kill-session -t =replay
+}
+# What a case expects: that text on the last row, and the pane in no mode.
+shows() { assert_eq "$(bottom "$1")" "$1 [0]" "$2"; } # text message
+window_at() { tmux list-windows -t "=$key" -F '#{window_index} #{window_id}' | sed -n "s/^$1 //p"; } # number
+numbered() { tmux list-windows -t "=${1:-$key}" -F '#{window_index}:#{window_id}' | paste -sd' '; }
+typed_in() { [ "$(tmux capture-pane -p -t "${SHOWN[$key]}" | sed '/^$/d' | tail -n 1)" = "$1" ]; } # line
+
+# The worked example, and before the answer that closes everything that does
+# not: the windows have to be the same after each of them.
+at acme-two
+two_windows=$(numbered)
+two='close 2 idle shells of acme-two (1 8)? (y/n)'
+given TMUX_TIDY_TEST_HOOK "$T/note"
+: > "$T/points"
+strike C-b X
+shows "$two" "the key: the question names the count and the numbers"
+given TMUX_TIDY_TEST_HOOK
+assert_eq "$(grep -v '^scan ' "$T/points")" "asked ${SHOWN[acme-two]}" "the key: the named point before the question, with the window the key was pressed in"
+assert_eq "$(grep -c ' confirm-before ' "$T/calls")" "1" "the key: the script it ran used the shim"
+strike n
+assert_ok "the key, n: the question goes" within drew acme-two
+strike C-b X
+shows "$two" "the key, after an n: it asks again"
+# A second press does not ask again: tmux takes the prefix for an answer.
+strike C-b X
+assert_ok "a second press: the X is typed into the pane" within typed_in '❯ X'
+assert_eq "$(bottom acme-two | grep -c -F close)" "0" "a second press: the question is gone"
+strike y
+assert_ok "a second press: a y after it is typed into the pane" within typed_in '❯ Xy'
+strike C-u
+exec 8>"$T/tmux-attach-acme-two.lock"
+flock -n 8
+strike C-b X
+shows "$two" "the key, with the lock held: it asks"
+strike y
+shows 'tmux-tidy: the project is busy, nothing closed' "the key, y with the lock held"
+exec 8>&-
+given SHIM_FAIL list-windows
+strike C-b X
+shows 'tmux-tidy: cannot read tmux, nothing closed' "the key: tmux fails at list-windows"
+given SHIM_FAIL
+given SHIM_REFUSE confirm-before
+strike C-b X
+shows 'tmux-tidy: tmux did not take the question, nothing closed' "the key: tmux refuses the question"
+given SHIM_REFUSE
+assert_eq "$(numbered)" "$two_windows" "the key: an n, a second press, a busy lock and a failure close nothing"
+strike C-b X
+shows "$two" "the key: it asks once more"
+strike y
+shows 'closed 2, kept 0' "the key, y: both are closed, and the client is told"
+assert_eq "$(numbered)" "1:${SHOWN[acme-two]} 2:$(tmux list-windows -t =acme-two -f '#{==:#{window_name},logs}' -F '#{window_id}')" "the key, y: the window the client shows and the one with a name are left"
+
+# Runs of numbers, more windows than one run takes, and two presses before
+# the first question is there.
+at acme-runs
+given TMUX_TIDY_MAX 3
+strike C-b X
+shows 'close 6 idle shells of acme-runs (1-3 8 10-11)? (y/n)' "the key: runs of numbers are ranges"
+strike y
+shows 'closed 3, kept 3 (3 of 6)' "the key: more windows than one run takes"
+given TMUX_TIDY_MAX
+cat > "$T/gate" <<'EOF'
+#!/bin/sh
+[ "$1" = asked ] || exit 0
+echo "$2" >> "${0%/*}/gates"
+gate=${0%/*}/gate-$(wc -l < "${0%/*}/gates")
+while [ ! -e "$gate" ]; do sleep 0.05; done
+EOF
+chmod +x "$T/gate"
+at_gate() { [ -e "$T/gates" ] && [ "$(wc -l < "$T/gates")" = "$1" ]; }
+given TMUX_TIDY_TEST_HOOK "$T/gate"
+strike C-b X
+assert_ok "two presses: the first question is ready" within at_gate 1
+last=$(window_at 3)
+tmux rename-window -t "$last" logs
+strike C-b X
+assert_ok "two presses: the second question is ready" within at_gate 2
+: > "$T/gate-1"
+shows 'close 3 idle shells of acme-runs (1-3)? (y/n)' "two presses: the first question"
+: > "$T/gate-2"
+shows 'close 2 idle shells of acme-runs (1-2)? (y/n)' "two presses: the second question takes its place"
+given TMUX_TIDY_TEST_HOOK
+strike y
+shows 'closed 2, kept 0' "two presses: y answers the second question"
+strike y
+assert_ok "two presses: another y is typed into the pane" within typed_in '❯ y'
+assert_eq "$(numbered)" "1:$last 2:${SHOWN[acme-runs]}" "two presses: what the second question did not name is left"
+
+# One window, and then nothing to close. The message stands for some seconds,
+# and the pane under it is drawn meanwhile: an agent may be at work in it.
+at acme-one
+strike C-b X
+shows 'close 1 idle shell of acme-one (8)? (y/n)' "the key: a single window"
+strike y
+shows 'closed 1, kept 0' "the key: a single window is closed"
+strike C-b X
+nothing='tmux-tidy: no idle shells to close in acme-one'
+shows "$nothing" "the key: nothing to close, and nothing is asked"
+printf 'under the message\r\n' > "$(tmux display-message -p -t "${SHOWN[acme-one]}" '#{pane_tty}')"
+sleep 2
+assert_ok "a message: what the pane writes is drawn while it stands" drew 'under the message'
+shows "$nothing" "a message: it still stands after two seconds"
+
+# Between the question and the answer: a window goes, so that the others have
+# other numbers. Then one gets another shell, just as idle and quiet.
+at acme-moved
+moved=("$(window_at 2)" "$(window_at 3)")
+strike C-b X
+shows 'close 3 idle shells of acme-moved (1-3)? (y/n)' "the windows change: the question"
+tmux kill-window -t "=acme-moved:1"
+strike y
+shows 'tmux-tidy: the windows changed, press the key again' "the windows change: the answer closes nothing"
+assert_eq "$(numbered)" "1:${moved[0]} 2:${moved[1]} 3:${SHOWN[acme-moved]}" "the windows change: they are all still there"
+strike C-b X
+shows 'close 2 idle shells of acme-moved (1-2)? (y/n)' "another shell in a window: the question"
+tmux respawn-pane -k -t "${moved[1]}" "${IDLE[@]}"
+known respawned "${moved[1]}"
+assert_ok "precondition: the new shell is idle" within idle respawned
+assert_ok "precondition: the new shell has been quiet for two seconds" within quiet
+run "$TIDY" acme-moved
+assert_contains "$out" "2  ${moved[1]}  close" "precondition: a look alone would let the window with the new shell go"
+strike y
+shows 'closed 1, kept 1' "another shell in a window: it is kept"
+assert_eq "$(numbered)" "1:${moved[1]} 2:${SHOWN[acme-moved]}" "another shell in a window: it is still there"
+
+# A window that is linked twice into its holder has two numbers and two lines
+# in the listing. It is left out, and the others are closed all the same.
+at acme-twice
+twice=$(window_at 1)
+assert_eq "$(window_at 20) $(tmux display-message -p -t "$twice" '#{window_linked_sessions}')" "$twice 1" "precondition: a window is linked twice into its project"
+strike C-b X
+shows 'close 2 idle shells of acme-twice (2-3)? (y/n)' "a window linked twice: the question leaves it out"
+strike y
+shows 'closed 2, kept 0' "a window linked twice: the others are closed"
+assert_eq "$(windows acme-twice | sort -u | grep -c -x -e "$twice" -e "${SHOWN[acme-twice]}")" "2" "a window linked twice: it is still there"
+tmux kill-session -t =acme-twice
+strike C-b X
+shows 'tmux-tidy: no idle shells to close in acme-twice (1.holder)' "the key: the holder was killed"
+
+# The numbers do not fit: the count alone, and where that does not fit either
+# no question at all.
+at acme
+cells() { [ "$(columns)" = "$1" ]; }
+resize() { # columns; tmux gives them to the window the client shows and to no other yet
+    stty -F "${client[0]}" cols "$1"
+    assert_ok "precondition: the client is $1 cells wide" within cells "$1"
+}
+strike C-b X
+shows 'close 40 idle shells of acme? run tmux-tidy to list them (y/n)' "62 cells: the count and the hint, whose last cell is the client's"
+strike n
+resize 61
+strike C-b X
+shows 'tmux-tidy: this terminal is too narrow to ask' "61 cells: no question"
+resize 12
+asked=$(grep -c ' confirm-before ' "$T/calls")
+strike C-b X
+shows 'tmux-tidy: t' "12 cells: no question, and what fits of the message"
+assert_eq "$(messages | head -n 1) $(grep -c ' confirm-before ' "$T/calls")" "tmux-tidy: this terminal is too narrow to ask $asked" "12 cells: the message, and tmux was not asked"
+
+# The asking form by hand, for what the key cannot hand over. It says nothing
+# and ends with 0, and none of these runs asks.
+at acme-one
+: > "$T/calls"
+ask() { # argument...: a run, and what the client was told meanwhile
+    local before
+    before=$(messages | wc -l)
+    SHIM_LOG=1 run "$TIDY" --ask "$@"
+    told=$(messages | head -n "-$before")
+}
+# acme-moved still has a window to close: a run that wrongly went on would ask.
+shown=${SHOWN[acme-one]}
+moved_sid=$(tmux display-message -p -t =acme-moved: '#{session_id}')
+ask 1-1 "${client[@]}" "$moved_sid" "$shown"
+assert_eq "$(outcome) $told" "0 [] 0 tmux-tidy: this is another tmux server, nothing closed" "ask: another server than the one the key was pressed on"
+ask "$gen" "${client[@]}" "\$99999" "$shown"
+assert_eq "$(outcome) $told" "0 [] 0 tmux-tidy: there is no session \$99999, nothing closed" "ask: no such session"
+ask "$gen" "${client[@]}" "$(tmux display-message -p -t =bravo: '#{session_id}')" "$shown"
+assert_eq "$(outcome) $told" "0 [] 0 tmux-tidy: no idle shells to close in bravo (1.group)" "ask: a project without a group"
+SHIM_FAIL=display-message ask "$gen" "${client[@]}" "$sid" "$shown"
+assert_eq "$(outcome) $told" "0 [] 0 tmux-tidy: no idle shells to close in acme-one (1.unread)" "ask: the members of the group cannot be read"
+ask "$gen" "${client[@]}" acme-one "$shown"
+assert_eq "$(outcome) $told" "0 [] 0 tmux-tidy: bad arguments for --ask, nothing closed" "ask: a bad argument"
+wrong_ask() { # prints what did not end in silence; each argument in turn is a bad one
+    local good=("$gen" "${client[@]}" "$moved_sid" "$shown") i bad args
+    while IFS='|' read -r i bad; do
+        args=("${good[@]}")
+        args[i]=$bad
+        ask "${args[@]}"
+        [ "$(outcome)" = "0 [] 0" ] || printf '%s|%s: %s ' "$i" "$bad" "$(outcome)"
+    done <<EOF
+0|
+0|1
+0|$gen'
+1|
+1|-
+1|-x
+1|two words
+1|${client[0]}'
+1|${client[0]}"
+1|${client[0]};
+1|\$HOME
+1|/dev/pts/nosuch
+2|
+2|x
+2|1
+3|
+3|1
+4|
+4|=acme-moved
+4|$moved_sid'
+5|
+5|1
+5|$shown'
+EOF
+    ask "${good[@]:0:5}"
+    [ "$(outcome)" = "0 [] 0" ] || printf 'no window: %s ' "$(outcome)"
+    ask "${good[@]}" "$shown"
+    [ "$(outcome)" = "0 [] 0" ] || printf 'one too many: %s ' "$(outcome)"
+    ask
+    [ "$(outcome)" = "0 [] 0" ] || printf 'nothing at all: %s ' "$(outcome)"
+}
+assert_eq "$(wrong_ask)" "" "ask: a bad argument, a client that is not there, one argument too few or too many: silence and status 0"
+assert_eq "$(grep -c ' confirm-before ' "$T/calls")" "0" "ask: none of these runs asked"
+assert_eq "$(tidy_ranges 1 2 3 8 10 11)|$(tidy_ranges 5)|$(tidy_ranges 1 3 4 6)" "1-3 8 10-11|5|1 3-4 6" "ranges"
+
+# tmux expands % in a question as a time. A look keeps every window of a
+# project with such a name (1.unread), so the asking form is given a reading
+# of its own here. The question is just as wide as the client: a % that is
+# written twice counts once.
+percent='close 1 idle shell of acme%H (1)? (y/n)'
+printf -v pad '%*s' $((80 - ${#percent})) ''
+percent=${percent/acme/acme${pad// /x}}
+asks_about_percent() (
+    # shellcheck disable=SC2034,SC2329  # what the asking form reads and calls
+    tidy_candidates() { TIDY_GEN=$gen TIDY_KEY=${percent#* of }; TIDY_KEY=${TIDY_KEY% (1)*}; echo '1 @1 %1 1 1 -'; }
+    tidy_question "$gen" "${client[@]}" "$sid" "$shown"
+)
+strike C-u
+assert_eq "$(asks_about_percent)" "" "a % in the name: the question is asked"
+shows "$percent" "a % in the name: it is shown as it is, and counted once"
+strike n
+
+# The client goes away after the question was built.
+at acme-moved
+HOOK_DO=leave HOOK_AT="asked ${SHOWN[acme-moved]}" KEY=$key CLIENT=${client[0]} TMUX_TIDY_TEST_HOOK="$T/hook" ask "$gen" "${client[@]}" "$sid" "${SHOWN[acme-moved]}"
+assert_eq "$(outcome) $(grep -c ' confirm-before ' "$T/calls")" "0 [] 0 1" "ask: the client goes away before it is asked"
+assert_eq "$(numbered)" "1:${moved[1]} 2:${SHOWN[acme-moved]}" "ask: the client goes away, and nothing is closed"
+assert_nofile "$T/inherited" "descriptor 9: nothing on the key's path inherits it"
+
+teardown
+run "$TIDY" --ask "$gen" "${client[@]}" "$sid" "${SHOWN[acme-moved]}"
+assert_eq "$(outcome)" "0 [] 0" "the server is gone: the asking form"
 left() { # the processes of the test that are still there
     local one
     for one in "${STARTED[@]}"; do ended "$one" || printf '%s ' "$one"; done

@@ -19,8 +19,17 @@
 # the window. It works for at most three seconds, under the lock tmux-attach
 # takes for the project, and says "closed N, kept N": gone and not known are
 # added when there are any, and "(100 of 120)" when there were more windows
-# than one run takes. With --key it prints nothing, says it on the client's
-# status line, and its status is always 0.
+# than one run takes. With --key it says so on the client's status line.
+#
+# tmux-tidy --ask <server> <client> <client pid> <client created> <session id>
+# <window id> is what the key runs (prefix X, in ~/.tmux.conf), with the window
+# it was pressed in: the dry run's reading, and then a question to that client
+# which names the windows that could be closed. A y runs the closing form for
+# exactly those.
+#
+# On the key's path, which is --ask and --close --key, the script prints
+# nothing, its status is always 0, and what it has to say goes to the client's
+# status line.
 #
 # Status: 0 it ran, whatever it closed, 2 a usage error or another server, 3
 # the lock is busy or a restore may be running, 4 tmux or the processes could
@@ -388,14 +397,16 @@ tidy_candidates() {
     done
 }
 
-# tidy_client name pid created: the id of the window that client shows now.
-# Status 1 when the server has no such client: the name alone can by now
-# belong to another terminal. Status 4 when it could not be asked.
+# tidy_client name pid created: the id of the window that client shows now. It
+# also sets TIDY_WIDTH, how many cells wide the client is. Status 1 when the
+# server has no such client: the name alone can by now belong to another
+# terminal. Status 4 when it could not be asked.
 tidy_client() {
-    local clients name pid created wid
-    clients=${ tidy_tmux list-clients -F '#{client_pid}:#{client_created}:#{window_id}:#{client_name}'; } || return 4
-    while IFS=: read -r pid created wid name; do
+    local clients name pid created wid width
+    clients=${ tidy_tmux list-clients -F '#{client_pid}:#{client_created}:#{window_id}:#{client_width}:#{client_name}'; } || return 4
+    while IFS=: read -r pid created wid width name; do
         [[ -n $pid && "$name $pid $created" == "$1 $2 $3" ]] || continue
+        TIDY_WIDTH=$width
         printf '%s' "$wid"
         return 0
     done <<< "$clients"
@@ -403,12 +414,23 @@ tidy_client() {
 }
 
 # tidy_tell name pid created text: the text on that client's status line, as
-# long as it is still that client.
+# long as it is still that client. It is the only trace of a run, so it stands
+# for four seconds and not for tmux's 0.75; a key typed meanwhile ends it and
+# still reaches the pane. -C has the pane drawn under it, which would
+# otherwise stand still for as long.
 tidy_tell() {
     tidy_client "$1" "$2" "$3" >/dev/null || return 0
     # -l takes #{ and % as they are; a # is still read as the start of a
     # style when the message is drawn, unless it is doubled.
-    tidy_tmux display-message -l -c "$1" "${4//\#/##}" >/dev/null || :
+    tidy_tmux display-message -l -C -d 4000 -c "$1" "${4//\#/##}" >/dev/null || :
+}
+
+# tidy_from_key: from here on the script prints nothing and ends with status
+# 0. tmux shows what a key's command prints, or that it failed, in a mode laid
+# over the pane the key was pressed in.
+tidy_from_key() {
+    exec >/dev/null 2>&1
+    trap 'exit 0' EXIT
 }
 
 # tidy_restoring restore-option: is a restore of the session plugin running,
@@ -428,10 +450,7 @@ tidy_restoring() {
 tidy_close() {
     local from_key="" text status
     if [ "${1:-}" = --key ]; then
-        # tmux shows what a key's command prints, or that it failed, in a mode
-        # laid over the pane the key was pressed in.
-        exec >/dev/null 2>&1
-        trap 'exit 0' EXIT
+        tidy_from_key
         from_key=1
         shift
         # Without a client nobody would be told: a bad argument.
@@ -497,7 +516,7 @@ tidy_close_windows() {
         echo 'the lock cannot be opened, nothing closed'
         return 3
     elif ! flock -w 2 9; then
-        echo 'the lock is busy, nothing closed'
+        echo 'the project is busy, nothing closed'
         return 3
     fi
     tidy_close_locked
@@ -616,15 +635,103 @@ tidy_outcome() {
     echo "$text"
 }
 
-main() {
-    local session="" pressed=- lines number wid reasons
-    if [ "${1:-}" = --close ]; then
-        shift
-        tidy_close "$@"
+# tidy_ask arguments: the asking form, as the head of this file has it. It
+# does not wait for the answer: that starts the closing form by itself.
+tidy_ask() {
+    local text
+    tidy_from_key
+    text=${ tidy_question "$@"; }
+    [ -z "$text" ] || tidy_tell "${2:-}" "${3:-}" "${4:-}" "tmux-tidy: $text"
+}
+
+# tidy_question gen client client-pid client-created session-id window-id: puts
+# the question to the client, or prints why it does not. The answer's command
+# is a line of the shell inside a line of tmux, so only words whose shape was
+# checked go into it, each in single quotes ($12 bare would arrive as 2). The
+# project's name is in the question alone.
+tidy_question() {
+    local gen=${1:-} client=("${@:2:3}") sid=${5:-} pressed=${6:-}
+    local lines number wid pane pid reasons project="" what question words numbers=() tuples=()
+    local -A times=()
+
+    if [[ $# -ne 6 || ! $gen =~ ^[0-9]+-[0-9]+$ || ! $sid =~ ^\$[0-9]+$ || ! $pressed =~ ^@[0-9]+$ \
+        || ! ${client[*]} =~ ^[A-Za-z0-9/._][A-Za-z0-9/._-]*\ [0-9]+\ [0-9]+$ ]]; then
+        echo 'bad arguments for --ask, nothing closed'
         return
     fi
+    lines=${ tidy_candidates "$sid" "$pressed"; }
+    case $? in
+        0) ;;
+        2) echo "there is no session $sid, nothing closed"; return ;;
+        *) echo 'cannot read tmux, nothing closed'; return ;;
+    esac
+    if [ "$TIDY_GEN" != "$gen" ]; then
+        echo 'this is another tmux server, nothing closed'
+        return
+    fi
+
+    # A window that is linked twice into the holder has two lines and two
+    # numbers. To the closing form one of them would always be another number
+    # than the question's, and it would close nothing, so it is left out.
+    while IFS=' ' read -r _ wid _; do times[$wid]=$((${times[$wid]:-0} + 1)); done <<< "$lines"
+    while IFS=' ' read -r number wid pane pid _ reasons; do
+        # What speaks against the whole project is on every line.
+        [[ ! " $reasons " =~ \ (1\.holder|1\.group|1\.unread)\  ]] || project=" (${BASH_REMATCH[1]})"
+        [ "$reasons ${times[$wid]}" = "- 1" ] || continue
+        numbers+=("$number") tuples+=("$wid:$number:$pane:$pid")
+    done <<< "$lines"
+    if [ "${#tuples[@]}" -eq 0 ]; then
+        echo "no idle shells to close in $TIDY_KEY$project"
+        return
+    fi
+
+    # A client loses the end of a question that is wider than itself, the
+    # (y/n) first, and the question stands all the same. A character is taken
+    # for one cell.
+    tidy_client "${client[@]}" >/dev/null
+    case $? in
+        0) ;;
+        1) return ;;
+        *) echo 'cannot read tmux, nothing closed'; return ;;
+    esac
+    what="close ${#tuples[@]} idle shells of $TIDY_KEY"
+    [ "${#tuples[@]}" -ne 1 ] || what=${what/shells/shell}
+    question="$what (${ tidy_ranges "${numbers[@]}"; })? (y/n)"
+    [ "${#question}" -le "$TIDY_WIDTH" ] || question="$what? run tmux-tidy to list them (y/n)"
+    if [ "${#question}" -gt "$TIDY_WIDTH" ]; then
+        echo 'this terminal is too narrow to ask'
+        return
+    fi
+
+    printf -v words " '%s'" "$gen" "${client[@]}" "$sid" "${tuples[@]}"
+    tidy_hook asked "$pressed"
+    # tmux reads a % in a question as part of a time, unless it is doubled.
+    tidy_tmux confirm-before -b -t "${client[0]}" -p "${question//\%/%%}" \
+        "run-shell -b \"exec >/dev/null 2>&1; ~/bin/tmux-tidy --close --key$words; exit 0\"" >/dev/null \
+        || echo 'tmux did not take the question, nothing closed'
+}
+
+# tidy_ranges number...: the numbers, which are in rising order, with runs of
+# them as ranges: 1 2 3 8 10 11 is "1-3 8 10-11".
+tidy_ranges() {
+    local number first="" last="" text=""
+    for number in "$@" ""; do
+        if [ -n "$first" ] && [ "$number" = "$((last + 1))" ]; then last=$number; continue; fi
+        [ -z "$first" ] || text+=" $first"
+        [ "$first" = "$last" ] || text+="-$last"
+        first=$number last=$number
+    done
+    printf '%s' "${text# }"
+}
+
+main() {
+    local session="" pressed=- lines number wid reasons
+    case "${1:-}" in
+        --close) tidy_close "${@:2}"; return ;;
+        --ask) tidy_ask "${@:2}"; return ;;
+    esac
     if [[ $# -gt 1 || ( $# -eq 1 && ( -z $1 || $1 == -* ) ) ]]; then
-        echo 'usage: tmux-tidy [session] | tmux-tidy --close [--key] <server> <client> <client pid> <client created> <session id> <window>...' >&2
+        echo 'usage: tmux-tidy [session] | tmux-tidy --close [--key] <server> <client> <client pid> <client created> <session id> <window>... | tmux-tidy --ask <server> <client> <client pid> <client created> <session id> <window id>' >&2
         return 2
     fi
     if [[ -n ${TMUX:-} && -n ${TMUX_PANE:-} ]]; then
