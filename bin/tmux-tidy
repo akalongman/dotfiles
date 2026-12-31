@@ -31,9 +31,10 @@
 # nothing, its status is always 0, and what it has to say goes to the client's
 # status line.
 #
-# Status: 0 it ran, whatever it closed, 2 a usage error or another server, 3
-# the lock is busy or a restore may be running, 4 tmux or the processes could
-# not be read.
+# Status: 0 it ran, whatever it closed, 2 a usage error, another server or no
+# such session, 3 the lock is busy, a restore may be running or the session
+# belongs to another project by now, 4 tmux or the processes could not be
+# read.
 #
 # A test can source the file: that sets the locale and the names below, and
 # runs nothing.
@@ -60,7 +61,7 @@ TIDY_MAX=${TMUX_TIDY_MAX:-100}
 TIDY_DEADLINE=""
 
 # The reasons, in the order they are printed in.
-TIDY_REASONS=(1.holder 1.group 1.linked 1.unread 2.shown 2.client 2.pressed 3.panes 3.dead 3.mode 3.pipe
+TIDY_REASONS=(1.holder 1.group 1.linked 1.twice 1.unread 2.shown 2.client 2.pressed 3.panes 3.dead 3.mode 3.pipe
     4.named 5.exe 5.front 5.pgrp 5.changed 5.unread 6.state 7.fresh 8.group 8.child 8.tty 8.open 8.orphan
     8.unread 9.mode 9.input 9.unread 10.line 10.col 10.below 10.unread)
 
@@ -316,7 +317,7 @@ tidy_candidates() {
     local gen sid attached claimed wid group name
     local number pane pid tty stamp projects clients panes dead mode pipe automatic shell stateless
     local start exe rest to_look_at="" lines=() ids=() pids=()
-    local -A reasons=() answer=()
+    local -A reasons=() answer=() times=()
     TIDY_KEY="" TIDY_GEN="" TIDY_SID="" TIDY_GROUP="" TIDY_MEMBERS=""
 
     # tmux keeps no colon in a session's name, so it can stand between the
@@ -356,10 +357,16 @@ tidy_candidates() {
     project=${ tidy_group_reason; }
     project=${project:-$stranger}
 
+    # A window that is linked twice into the holder has two lines and two
+    # numbers, and tmux counts it as linked into one session. A question can
+    # name one number only, and to the closing form the other one would be a
+    # window that changed, so it is kept.
+    while IFS=: read -r _ wid _; do [ -z "$wid" ] || times[$wid]=$((${times[$wid]:-0} + 1)); done <<< "$windows"
     while IFS=: read -r number wid pane pid tty stamp projects clients panes dead mode pipe automatic shell stateless; do
         [[ -n $wid && ( -z $only || $wid == "$only" ) ]] || continue
         rest=$project
         [ "$projects" = 1 ] || rest+=" 1.linked"
+        [ "${times[$wid]}" = 1 ] || rest+=" 1.twice"
         [[ $shown != *" $wid "* ]] || rest+=" 2.shown"
         [ "$clients" = 0 ] || rest+=" 2.client"
         [ "$wid" != "$pressed" ] || rest+=" 2.pressed"
@@ -662,7 +669,6 @@ tidy_ask() {
 tidy_question() {
     local gen=${1:-} client=("${@:2:3}") sid=${5:-} pressed=${6:-}
     local lines number wid pane pid reasons project="" unread=0 what question words numbers=() tuples=()
-    local -A times=()
 
     if [[ $# -ne 6 || ! $gen =~ ^[0-9]+-[0-9]+$ || ! $sid =~ ^\$[0-9]+$ || ! $pressed =~ ^@[0-9]+$ \
         || ! ${client[*]} =~ ^[A-Za-z0-9/._][A-Za-z0-9/._-]*\ [0-9]+\ [0-9]+$ ]]; then
@@ -680,14 +686,9 @@ tidy_question() {
         return
     fi
 
-    # A window that is linked twice into the holder has two lines and two
-    # numbers. To the closing form one of them would always be another number
-    # than the question's, and it would close nothing, so it is left out.
-    while IFS=' ' read -r _ wid _; do times[$wid]=$((${times[$wid]:-0} + 1)); done <<< "$lines"
     while IFS=' ' read -r number wid pane pid _ reasons; do
         # What speaks against the whole project is on every line.
         [[ ! " $reasons " =~ \ (1\.holder|1\.group|1\.unread)\  ]] || project=" (${BASH_REMATCH[1]})"
-        [ "${times[$wid]}" = 1 ] || continue
         # One that is kept for nothing but what could not be read.
         [[ ! "$reasons " =~ ^([0-9]+\.unread\ )+$ ]] || unread=$((unread + 1))
         [ "$reasons" = - ] || continue

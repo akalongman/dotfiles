@@ -1288,6 +1288,11 @@ assert_eq "$(numbered)" "1:${moved[1]} 2:${SHOWN[acme-moved]}" "another shell in
 at acme-twice
 twice=$(window_at 1)
 assert_eq "$(window_at 20) $(tmux display-message -p -t "$twice" '#{window_linked_sessions}')" "$twice 1" "precondition: a window is linked twice into its project"
+# The dry run is what the owner reads to know what the key will do, so it
+# keeps the window on both of its lines and says why.
+run "$TIDY" acme-twice
+assert_eq "$(grep -F " $twice " <<< "$out" | sed -E 's/^[0-9]+  //' | sort | uniq -c | sed -E 's/^ +//')" "2 $twice  keep  1.twice" "a window linked twice: the dry run keeps it on both of its lines"
+assert_eq "$(grep -c '  close$' <<< "$out")" "2" "a window linked twice: the dry run still lets the other two go"
 strike C-b T
 shows 'close 2 idle shells of acme-twice (2-3)? (y/n)' "a window linked twice: the question leaves it out"
 strike y
