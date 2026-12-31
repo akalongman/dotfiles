@@ -8796,6 +8796,27 @@ EOF
     assert_nofile "$RUN/qwen.lock" "$CASE_NAME: no lock"
 done
 
+# The lock directory goes while the attempt runs, and the record of the server
+# and the group's id go with it. The next look cannot write the record and
+# ends the run; the finalizer stops the server all the same, and what else the
+# attempt started: the CLI, its child and its worker.
+new_case server-outlives-lock
+play qwen 1 --server 60 --child 60 --worker 60 --hold --stdout "$(t_oc_only S)"
+ext_bg run --cli qwen --run-dir "$RUN" --limit 20s
+if wait_for "$CALLS/qwen.1/started" && wait_server; then
+    rm -r "$RUN/qwen.lock" || _fail "server-outlives-lock: the lock directory was not removed"
+fi
+ext_wait
+assert_eq "$rc" 21 "server-outlives-lock: rc"
+assert_eq "$OUT" "qwen: runner_failure (cannot write $RUN/qwen.lock/server); status: $RUN/qwen.status" "server-outlives-lock: summary"
+for x in pid child worker; do
+    p="$(callf qwen 1 "$x")"
+    assert_ne "$p" "" "server-outlives-lock: $x was started"
+    assert_eq "$(alive_yn "$p")" no "server-outlives-lock: $x is gone"
+done
+server_gone qwen 1 server-outlives-lock
+assert_nofile "$RUN/qwen.lock" "server-outlives-lock: no lock is made anew"
+
 # ---------------------------------------------------------------------------
 # The skill text pinned to the runner: SKILL.md's outcome table, every command
 # line it shows in a fenced block, and the fixed sentences of SKILL.md and

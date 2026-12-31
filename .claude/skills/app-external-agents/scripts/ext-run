@@ -718,9 +718,16 @@ read_gid() { # sets GID from <p>.lock/gid when it is a regular file that is not 
     GID="$v"
 }
 
-stop_active() { # the finalizer's first step: the job, the group and session the gid file names, and the recorded private server; sets STOP_FAILED when that stop failed
+stop_active() { # the finalizer's first step: the job, the group it recorded with the session that group leads, and the recorded private server; sets STOP_FAILED when that stop failed
+    local g="$C_PGID"
     if job_running "$ACTIVE_JOB"; then kill -KILL "$ACTIVE_JOB" 2>/dev/null; fi
-    if read_gid && ! stop_cmd "$GID" term; then
+    # C_PGID comes first: run_cmd empties it before each start and sets it
+    # once it has read the group, so it is this command's or empty, and it
+    # outlasts the lock directory, which can go or become unreadable while the
+    # command runs. The gid file is for an exit before run_cmd has read it.
+    # With neither, no group is known and none is signalled.
+    if [ -z "$g" ] && read_gid; then g="$GID"; fi
+    if [ -n "$g" ] && ! stop_cmd "$g" term; then
         STOP_FAILED="could not stop $STOP_WHAT: $STOP_WHY"
         say "$STOP_FAILED"
     fi
@@ -899,8 +906,8 @@ finalize() {
     trap - EXIT
     FINALIZING=1
     progress_clear
-    # A command still running: the job, the group and session the gid file
-    # names, and the recorded private server.
+    # A command still running: the job, its group and session, and the
+    # recorded private server.
     if [ -n "$ACTIVE_JOB" ]; then stop_active; fi
     if [ -z "$OUTCOME" ]; then
         # The trap's status is the last one bash saw: an exit's own after a
