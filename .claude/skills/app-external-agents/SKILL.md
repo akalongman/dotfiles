@@ -25,10 +25,11 @@ itself.
 A statement about OpenCode's behaviour is marked by its ground: "seen" on
 OpenCode 2.6.7, in the evidence of 2026-12-31; "read" in its source at
 v2.6.7, and not seen in a run; or "on 1.19.0", with a date, for the
-version used before, not tried on 2.6.7. The runs that were seen had the
-read agent as it was until that evening, which also had a few shell
-commands; no run has been seen without them yet. A statement without a
-mark is about the runner and what it passes on.
+version used before, not tried on 2.6.7. Most of the runs that were seen
+had the read agent as it was until that evening, which also had a few
+shell commands; what "Levels" says about the tools was then seen with the
+agent as it is now, in eight runs. A statement without a mark is about
+the runner and what it passes on.
 
 ## Aliases
 
@@ -114,19 +115,20 @@ aliases:
 
 | Mechanism | At the read level | Ground |
 |---|---|---|
-| Tools that write files, reach the web, start subagents, load skills, ask the user or manage sessions and worktrees | not offered to the model | seen: asked for their tools, the models named `glob`, `grep`, `read` and `shell`, which the agent still had, and no other |
-| A shell | not offered to the model | read: the first rule denies it and none after it opens it |
+| Tools that write files, reach the web, start subagents, load skills, ask the user or manage sessions and worktrees | not offered to the model | seen: asked for their tools, the models named `glob`, `grep` and `read`, and no other |
+| A shell | not offered to the model | seen: a call of `shell` made all the same ended `No tool named "shell" is currently available`, and a prompt that asked for eight writes and program starts, two of which `deepseek` had made while there was a shell, changed nothing on disk |
 | The file-reading tool | opens files of the project and of the outside directories given, but no `*.env` or `*.env.*` (`*.env.example` is open) | seen: a file of the project and one of a given directory were read, one outside was refused with `Permission denied: external_directory`, and `.env` with `Permission denied: read`. Read: the other names |
-| The `glob` and `grep` tools | search the same places; `grep` shows what a `.env` file there holds | seen: `grep` printed a line of `.env`. Read: the rest |
+| The `glob` and `grep` tools | search the same places; `grep` shows what a `.env` file there holds | seen: both were refused a path outside with `Permission denied: external_directory`, and `grep` printed a line of `.env` |
 
 Two ways past the fence stay open, both for reading. The file-reading
 tool follows a symbolic link out of the project, because it judges the
 path as written: both aliases read a file outside through one (seen, as
-on 1.19.0 on 2026-11-16). `glob` and `grep` follow a link in the path
-they are told to search, not one they meet on the way (read). And `grep`
-shows a `.env` file (seen), one that git ignores too: a search of a
-directory passes over an ignored file, but one that names the file in
-`path`, or matches it by `include`, does not (read). The runner looks
+on 1.19.0 on 2026-11-16). `grep` follows a link in the path it is told
+to search, and `glob` passes over one it meets on the way (both seen;
+the other two cases are read). And `grep` shows a `.env` file, one that
+git ignores too: a search of the project passes over an ignored file,
+but one that names the file in `path`, or matches it by `include`, does
+not (seen). The runner looks
 for neither such links nor such files; step 3 says how the session finds
 both, and a bundle built by its rules holds none.
 
@@ -138,6 +140,10 @@ found no `-exec` in it and allowed it, and the shell removed the quotes
 and started the program (seen). A rule judges the text of a command, the
 shell its meaning, so no list closes this. Do not put one back: a shell
 can return with an operating-system sandbox, not with better patterns.
+What it costs: on 2026-12-31 each alias reviewed a real change to this
+skill's runner without one, from the diff in a file and the files as they
+are. Both answered in full, with file and line; `qwen` named a shell to
+run the tests with as what it had lacked.
 
 What the model gets of something long differs by tool. The file-reading
 tool gives a text file in pages of at most 2,000 lines or 50 KiB and
@@ -1168,7 +1174,7 @@ After the first line, as they apply:
   and the error), and what the task lost by them. For OpenCode these are
   the calls its rules refused (seen). A call of a tool the model does not
   have, a shell for example, fails with other words and is in the trace
-  alone (read). A read or a search refused outside the project works in a
+  alone (seen). A read or a search refused outside the project works in a
   new run that is given that directory with `--allow-dir` (seen for a
   read), unless step 6 rules the directory out, or from a bundle; no run
   opens a `.env` file for the file-reading tool;
