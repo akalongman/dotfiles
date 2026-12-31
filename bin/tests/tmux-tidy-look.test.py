@@ -123,8 +123,8 @@ class Texts(unittest.TestCase):
     def test_stat_of_a_name_with_spaces_and_parentheses(self):
         self.assertEqual(look.parse_stat('7 (a) b (c) S 1 7 7 34816 7 0 0 0 0 0 0 0 0 0 20 0 1 0 99 0')['comm'], 'a) b (c')
         self.assertEqual(look.parse_stat('7 (a) b (c) S 1 7 7 34816 7 0 0 0 0 0 0 0 0 0 20 0 1 0 99 0')['starttime'], 99)
-        self.assertEqual(look.parse_stat('7 (a) b (c) S 1 8 9 34816 6 0 0 0 0 0 0 0 0 0 20 0 1 0 99 0'),
-                         dict(pid=7, comm='a) b (c', state='S', ppid=1, pgrp=8, session=9, tty_nr=34816, tpgid=6, starttime=99))
+        self.assertEqual(look.parse_stat('7 (a) b (c) S 1 8 9 34816 6 4194304 0 0 0 0 0 0 0 0 20 0 1 0 99 0'),
+                         dict(pid=7, comm='a) b (c', state='S', ppid=1, pgrp=8, session=9, tty_nr=34816, tpgid=6, flags=4194304, starttime=99))
 
     def test_shells(self):
         self.assertTrue(look.is_shell('/bin/dash')); self.assertFalse(look.is_shell('/usr/local/bin/bash'))
@@ -155,6 +155,25 @@ def failing(call, errors):
     return wrapped
 
 
+def then(first, later):
+    """first for the first call, later for every call after it."""
+    calls = iter([first])
+    return lambda *given: next(calls, later)(*given)
+
+
+read_text = look.read_text  # the script's own, also while a test has another in its place
+
+
+def with_flags(change):
+    """read_text for a stat, with the kernel's flags of the process changed."""
+    def read(path):
+        name, _, fields = read_text(path).rpartition(') ')
+        fields = fields.split(' ')
+        fields[6] = str(change(int(fields[6])))
+        return f'{name}) {" ".join(fields)}'
+    return read
+
+
 class Pass(unittest.TestCase):
     """The pass over a /proc that holds one process: a real one with three
     descriptors, of which chosen reads fail."""
@@ -168,13 +187,15 @@ class Pass(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(f'/proc/{self.child.pid}/fd')), ['0', '1', '2'])
         self.links = [f'pipe:[{os.fstat(pipe.fileno()).st_ino}]' for pipe in (self.child.stdin, self.child.stdout)] + ['/dev/null']
 
-    def run_pass(self, uid=None, links={}, listing={}, owner={}, stat={}):
+    def run_pass(self, uid=None, links={}, listing={}, owner={}, stat={}, again=None):
+        """again reads stat in place of every reading of it but the first."""
         listdir = failing(os.listdir, listing)
+        first = failing(read_text, stat)
         only = lambda path: [str(self.child.pid), 'self', 'meminfo'] if path == '/proc' else listdir(path)
         with mock.patch.object(os, 'listdir', only), \
                 mock.patch.object(os, 'readlink', failing(os.readlink, links)), \
                 mock.patch.object(os, 'stat', failing(os.stat, owner)), \
-                mock.patch.object(look, 'read_text', failing(look.read_text, stat)):
+                mock.patch.object(look, 'read_text', then(first, again or first)):
             return look.read_processes(os.getuid() if uid is None else uid)
 
     def files(self, **k):
@@ -197,6 +218,39 @@ class Pass(unittest.TestCase):
         for refused in ('0', '01', '12', '2'):
             with self.subTest(refused):
                 self.assertIsNone(self.run_pass(links={'/fd/' + n: errno.EACCES for n in refused}))
+
+    def test_some_links_refused_by_a_process_that_is_gone_passes_it_over(self):
+        for code in (errno.ENOENT, errno.ESRCH):
+            with self.subTest(errno.errorcode[code]):
+                self.assertEqual(self.run_pass(links={'/fd/1': errno.EACCES}, again=failing(read_text, {'/stat': code})), [])
+
+    def test_some_links_refused_by_a_process_that_has_ended_are_not_counted(self):
+        def ended(path):
+            self.child.stdin.write(b'\n')  # what it waits for; it ends, and stays until it is reaped
+            self.child.stdin.flush()
+            os.waitid(os.P_PID, self.child.pid, os.WEXITED | os.WNOWAIT)
+            return read_text(path)
+        self.assertIsNone(self.files(links={'/fd/1': errno.EACCES}, again=ended))
+
+    def test_some_links_refused_by_a_process_that_is_ending_are_not_counted(self):
+        # Not a zombie yet: only the kernel's exiting flag tells it from one that lives.
+        for code in (errno.EACCES, errno.EPERM):
+            with self.subTest(errno.errorcode[code]):
+                self.assertIsNone(self.files(links={'/fd/1': code}, again=with_flags(lambda flags: flags | 0x4)))
+                self.assertIsNone(self.run_pass(links={'/fd/1': code}, again=with_flags(lambda flags: 0xffffffff & ~0x4)))
+
+    def test_some_links_refused_and_no_second_reading_fails_the_pass(self):
+        for code in (errno.EACCES, errno.EIO):
+            with self.subTest(errno.errorcode[code]):
+                self.assertIsNone(self.run_pass(links={'/fd/1': errno.EACCES}, again=failing(read_text, {'/stat': code})))
+        self.assertIsNone(self.run_pass(links={'/fd/1': errno.EACCES}, again=lambda path: 'no stat'))
+
+    def test_only_a_mixed_result_is_read_twice(self):
+        never = mock.Mock(side_effect=AssertionError('stat was read again'))
+        self.assertEqual(self.files(again=never), self.links)
+        self.assertIsNone(self.files(links={'/fd/' + n: errno.EACCES for n in '012'}, again=never))
+        self.assertIsNone(self.files(listing={'/fd': errno.EACCES}, again=never))
+        self.assertIsNone(self.run_pass(links={'/fd/2': errno.EIO}, again=never))
 
     def test_a_closed_link_is_neither_read_nor_refused(self):
         self.assertIsNone(self.files(links={'/fd/0': errno.ENOENT, '/fd/1': errno.EACCES, '/fd/2': errno.EACCES}))

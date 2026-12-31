@@ -22,6 +22,8 @@ The reasons:
 
 It only reads. What cannot be read is a reason, never silence, with one
 exception the design names: a process of the owner that hides its open files.
+A process that is gone, or that refuses its files because it is ending,
+counts as holding none.
 A line of another form than the above is answered like a window of which
 nothing can be read. The status is 0, or 4 with no output when the processes
 cannot be listed.
@@ -48,6 +50,10 @@ SHELLS = {f'{folder}/{name}' for folder in ('/usr/bin', '/bin')
 LINE = re.compile(r'(@[0-9]+) ([0-9]+) (/dev/pts/[0-9]+)\n?')
 # What a read of a process fails with once the process is gone.
 GONE = (errno.ENOENT, errno.ESRCH)
+# The flag of a process that is ending (PF_EXITING in the kernel's sched.h).
+# It is set before the first link is refused, and stays; the state letter
+# turns Z only after the files are closed.
+EXITING = 0x4
 # What reading and taking apart one file of /proc or the control groups can
 # fail with.
 UNREADABLE = (OSError, ValueError, IndexError)
@@ -67,7 +73,8 @@ def parse_stat(text):
     pid, _, comm = head.partition(' (')
     fields = tail.split()
     return dict(pid=int(pid), comm=comm, state=fields[0], ppid=int(fields[1]), pgrp=int(fields[2]),
-                session=int(fields[3]), tty_nr=int(fields[4]), tpgid=int(fields[5]), starttime=int(fields[19]))
+                session=int(fields[3]), tty_nr=int(fields[4]), tpgid=int(fields[5]), flags=int(fields[6]),
+                starttime=int(fields[19]))
 
 
 def without_deleted(exe):
@@ -185,12 +192,19 @@ def read_terminal(path, device):
         return None, None
 
 
+def is_ending(pid):
+    """Whether a process that still has an entry has ended or is ending."""
+    return bool(parse_stat(read_text(f'/proc/{pid}/stat'))['flags'] & EXITING)
+
+
 def read_links(pid):
     """What the process has open, as the texts of its links. None when it
     hides that: the list is refused, or every link in it is (the owner's
-    service manager holds a capability that has this effect). A link closed
-    since the listing is neither read nor refused. OSError for anything
-    else, a process with some links read and others refused included."""
+    service manager holds a capability that has this effect). None too when
+    some links are read and others refused because the process is ending,
+    for which its stat is read once more. A link closed since the listing is
+    neither read nor refused. Anything else raises one of UNREADABLE, a
+    process that lives with some links read and others refused included."""
     folder = f'/proc/{pid}/fd'
     links, refusal = [], None
     try:
@@ -204,7 +218,7 @@ def read_links(pid):
             pass
         except PermissionError as error:
             refusal = error
-    if refusal and links:
+    if refusal and links and not is_ending(pid):
         raise refusal
     return None if refusal else links
 
@@ -212,7 +226,8 @@ def read_links(pid):
 def read_processes(uid):
     """Every process of the machine, with the open files of those of uid.
     None when one of them could not be read, OSError when they could not be
-    listed. A process that goes away meanwhile is passed over."""
+    listed. A process that goes away meanwhile is passed over; one that
+    refuses its open files because it is ending stays, without them."""
     procs = []
     for name in os.listdir('/proc'):
         if not name.isdigit():
