@@ -13,8 +13,9 @@ TIDY="${TMUX_TIDY_UNDER_TEST:-$HERE/../tmux-tidy}"
 # shim first on PATH pins the socket and skips ~/.tmux.conf. For the cases
 # about a tmux that fails it can also answer and then fail (SHIM_FAIL names
 # the command), never answer (SHIM_HANG), or let a session join the group
-# right after a listing of the sessions (SHIM_JOIN). It notes a call that was
-# handed descriptor 9, the one the key's lock is held on.
+# right after a listing of the sessions (SHIM_JOIN, and SHIM_NAME for its
+# name). It notes a call that was handed descriptor 9, the one the key's lock
+# is held on.
 # Guard mktemp: with an empty $T the shim never exists, PATH gains /bin and
 # every tmux call (the kill-server included) would reach the live server.
 if ! T="$(mktemp -d)" || [ -z "$T" ] || [ ! -d "$T" ]; then
@@ -30,13 +31,13 @@ real() { /usr/bin/tmux -f /dev/null -S "$T/sock" "\$@"; }
 case " \$* " in
     *" \${SHIM_FAIL:-no command} "*) real "\$@"; exit 1 ;;
     *" \${SHIM_HANG:-no command} "*) exec sleep 30 ;;
-    *" \${SHIM_JOIN:-no command} "*) real "\$@" && real new-session -d -t =acme -s other; exit ;;
+    *" \${SHIM_JOIN:-no command} "*) real "\$@" && real new-session -d -t =acme -s "\${SHIM_NAME:-other}"; exit ;;
 esac
 exec /usr/bin/tmux -f /dev/null -S "$T/sock" "\$@"
 EOF
 chmod +x "$T/bin/tmux"
 export PATH="$T/bin:$PATH" SHELL=/bin/sh XDG_RUNTIME_DIR="$T" LC_ALL=C.UTF-8 TMUX_TIDY_QUIET=2
-unset TMUX TMUX_PANE TMUX_TIDY_MARK TMUX_TIDY_TEST_HOOK SHIM_FAIL SHIM_HANG SHIM_JOIN
+unset TMUX TMUX_PANE TMUX_TIDY_MARK TMUX_TIDY_TEST_HOOK SHIM_FAIL SHIM_HANG SHIM_JOIN SHIM_NAME
 if [ ! -x "$T/bin/tmux" ] || [ "$(command -v tmux)" != "$T/bin/tmux" ]; then
     echo "tmux-tidy.test.sh: the tmux shim is not in place; refusing to run against the live tmux server" >&2
     exit 1
@@ -426,6 +427,28 @@ assert_eq "$(outcome)" "0 [$(both 'keep  1.group')] 0" "a session that is no vie
 run "$TIDY" acme
 assert_eq "$(outcome)" "0 [$(both 'keep  1.group')] 0" "a session that is no view is in the group"
 tmux kill-session -t =other
+# White space in a member's name: one name only ends in a space, the other
+# holds what reads like one more member.
+id_of() { # name: the id of the member of the group that has exactly this name
+    local id group name
+    while IFS=: read -r id group name; do
+        [ "$group:$name" != "acme_123:$1" ] || echo "$id"
+    done < <(tmux list-sessions -F '#{session_id}:#{session_group}:#{session_name}')
+}
+# shellcheck disable=SC2016  # the $ is part of the name
+for name in 'acme_2 ' 'acme_1 $9=acme_2'; do
+    tmux new-session -d -t =acme -s "$name"
+    id=$(id_of "$name")
+    assert_eq "${id:0:1}" "\$" "precondition: [$name] is in the group"
+    run "$TIDY" acme
+    assert_eq "$(outcome)" "0 [$(both 'keep  1.group')] 0" "white space in a member's name: [$name]"
+    [ -z "$id" ] || tmux kill-session -t "$id"
+done
+SHIM_JOIN=list-sessions SHIM_NAME='acme_2 ' run "$TIDY" acme
+id=$(id_of 'acme_2 ')
+assert_eq "${id:0:1}" "\$" "precondition: [acme_2 ] joined the group"
+assert_eq "$(outcome)" "0 [$(both 'keep  1.group')] 0" "white space in the name of a member that joins while the dry run reads"
+[ -z "$id" ] || tmux kill-session -t "$id"
 tmux rename-session -t =acme 'a}b' \; rename-session -t =acme_123 'a}b_123'
 run "$TIDY" 'a}b'
 assert_eq "$(outcome)" "0 [$(both 'keep  1.group' 'a}b')] 0" "a key the kill condition cannot carry"

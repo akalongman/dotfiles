@@ -187,20 +187,20 @@ tidy_same_process() {
 
 # tidy_group_reason: what rule 1 says against the project as a whole, from
 # the names tidy_candidates sets. The members are judged on the very text
-# that a kill's condition will carry. A name no format can carry has to end
-# here, and so has a holder without a group, whose group name is empty.
+# that a kill's condition will carry, matched whole: split at white space, it
+# would lose the space a name can hold. A key or a group's name that no
+# format can carry has to end here, and so has a holder without a group,
+# whose group name is empty. The text alone does not show a name that holds a
+# whole entry of its own ("acme_1 $9=acme_2"). tidy_candidates finds that one
+# in its listing of the sessions; one that joins the group just after the
+# listing is not found.
 tidy_group_reason() {
-    local members member
     [ -n "$TIDY_SID" ] || { printf '1.holder'; return; }
     [[ $TIDY_KEY =~ ^$TIDY_NAME$ && $TIDY_GROUP =~ ^$TIDY_NAME$ ]] || { printf '1.group'; return; }
     [ -n "$TIDY_MEMBERS" ] || { printf '1.unread'; return; }
     # The holder can have gone since the sessions were listed.
     [[ $TIDY_MEMBERS == *"$TIDY_SID=$TIDY_KEY "* ]] || { printf '1.holder'; return; }
-    read -r -a members <<< "$TIDY_MEMBERS"
-    for member in "${members[@]}"; do
-        [ "$member" != "$TIDY_SID=$TIDY_KEY" ] || continue
-        [[ $member =~ ^\$[0-9]+=(.*)_[0-9]+$ && ${BASH_REMATCH[1]} == "$TIDY_KEY" ]] || { printf '1.group'; return; }
-    done
+    [[ $TIDY_MEMBERS =~ ^(\$[0-9]+="$TIDY_KEY"(_[0-9]+)?\ )+$ ]] || printf '1.group'
 }
 
 # tidy_in_order reasons...: each of them once, in the order of TIDY_REASONS.
@@ -227,7 +227,7 @@ tidy_in_order() {
 # since $( ) would lose them. Status 2 when there is no such session, 4 when
 # tmux or the processes could not be read; no line is printed then.
 tidy_candidates() {
-    local pressed=$2 by=name asked="" shown=" " project now format sessions windows looked i
+    local pressed=$2 by=name asked="" shown=" " stranger="" project now format sessions windows looked i
     local gen sid attached claimed wid group name
     local number pane pid tty stamp projects clients panes dead mode pipe automatic shell stateless
     local start exe rest to_look_at="" lines=() ids=() pids=()
@@ -251,6 +251,8 @@ tidy_candidates() {
     while IFS=: read -r gen sid attached claimed wid group name; do
         [[ $sid == "$asked" || ( -n $group && $group == "$TIDY_GROUP" ) ]] || continue
         [ "$name" != "$TIDY_KEY" ] || TIDY_SID=$sid
+        # Neither the holder nor a view of it. Each name stands alone here.
+        [[ $name =~ ^"$TIDY_KEY"(_[0-9]+)?$ ]] || stranger=1.group
         # Rule 2 as tmux-attach picks: a terminal is on the session, or one
         # has claimed it and is about to be.
         [ "$attached $claimed" = "0 0" ] || shown+="$wid "
@@ -267,6 +269,7 @@ tidy_candidates() {
     windows=${ tidy_tmux list-windows -t "${TIDY_SID:-$asked}" -F "$format"; } || return 4
     [ -z "$TIDY_SID" ] || TIDY_MEMBERS=${ tidy_members "$TIDY_GROUP"; } || TIDY_MEMBERS=""
     project=${ tidy_group_reason; }
+    project=${project:-$stranger}
 
     while IFS=: read -r number wid pane pid tty stamp projects clients panes dead mode pipe automatic shell stateless; do
         [ -n "$wid" ] || continue
