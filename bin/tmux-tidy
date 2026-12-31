@@ -298,8 +298,7 @@ tidy_in_order() {
 # <window id> <pane id> <pane pid> <stamp> <reasons>", with "-" for a window
 # that no rule keeps. It also sets the facts a kill's condition is made of:
 # TIDY_KEY, TIDY_GEN, TIDY_SID (the holder, empty when there is none in the
-# group), TIDY_GROUP and TIDY_MEMBERS, and in TIDY_CURRENT the windows some
-# session is on, each between two spaces. Call it as
+# group), TIDY_GROUP and TIDY_MEMBERS. Call it as
 # lines=${ tidy_candidates "$session" "$window"; }, since $( ) would lose
 # them. Status 2 when there is no such session, 4 when tmux or the processes
 # could not be read; no line is printed then.
@@ -309,7 +308,7 @@ tidy_candidates() {
     local number pane pid tty stamp projects clients panes dead mode pipe automatic shell stateless
     local start exe rest to_look_at="" lines=() ids=() pids=()
     local -A reasons=() answer=()
-    TIDY_KEY="" TIDY_GEN="" TIDY_SID="" TIDY_GROUP="" TIDY_MEMBERS="" TIDY_CURRENT=" "
+    TIDY_KEY="" TIDY_GEN="" TIDY_SID="" TIDY_GROUP="" TIDY_MEMBERS=""
 
     # tmux keeps no colon in a session's name, so it can stand between the
     # fields; every other field is a number, an id or the path of a terminal.
@@ -320,7 +319,6 @@ tidy_candidates() {
     # or a pattern.
     [[ ! $1 =~ ^\$[0-9]+$ ]] || by=sid
     while IFS=: read -r gen sid attached claimed wid group name; do
-        TIDY_CURRENT+="$wid "
         [ "${!by}" = "$1" ] || continue
         # shellcheck disable=SC2034  # TIDY_GEN is for the caller
         asked=$sid TIDY_GEN=$gen TIDY_GROUP=$group TIDY_KEY=${name%%_*}
@@ -511,44 +509,53 @@ tidy_unread() { echo 'tmux or the processes could not be read, nothing closed'; 
 # is sent: what comes before one is given up at two and a half, and only the
 # answer to a kill and the listing at the end have the rest.
 tidy_close_locked() {
-    local start last_kill pressed=- lines number wid group="" free=() current=() order=()
+    local start last_kill windows number wid sessions group="" name free=() current=() order=()
     local -A answer=()
     start=${ tidy_uptime; } || { tidy_unread; return 4; }
     last_kill=$((start + 250))
     TIDY_DEADLINE=$last_kill
-    [ "${client[0]}" = - ] || pressed=${ tidy_client "${client[@]}"; }
+    [ "${client[0]}" = - ] || tidy_client "${client[@]}" >/dev/null
     case $? in
         0) ;;
         1) tidy_outcome; return 0 ;;
         *) tidy_unread; return 4 ;;
     esac
-    lines=${ tidy_candidates "$sid" "$pressed"; }
-    case $? in
-        0) ;;
-        2) echo "there is no session $sid, nothing closed"; return 2 ;;
-        *) tidy_unread; return 4 ;;
-    esac
-    if [ "$TIDY_KEY" != "$key" ]; then
+    # Whose windows they are, their numbers and their order: nothing here
+    # says whether one may be closed, and none is looked at before its turn.
+    # The session is a filter and not a target: when it is not there tmux
+    # prints nothing, while for a target it would fail as for any other cause.
+    windows=${ tidy_tmux list-windows -a -f "#{==:#{session_id},$sid}" \
+        -F '#{window_index}:#{window_id}:#{window_active_sessions}:#{session_group}:#{session_name}'; } || { tidy_unread; return 4; }
+    if [ -z "$windows" ]; then
+        echo "there is no session $sid, nothing closed"
+        return 2
+    fi
+    IFS=: read -r _ _ _ group name <<< "$windows"
+    if [ "${name%%_*}" != "$key" ]; then
         echo 'the session belongs to another project now, nothing closed'
         return 3
     fi
-    group=$TIDY_GROUP
 
     # The numbers are compared here only: from the first kill on tmux gives
     # the windows after it new ones (renumber-windows).
-    while IFS=' ' read -r number wid _; do
+    while IFS=: read -r number wid sessions _; do
         [ -n "${number_of[$wid]:-}" ] || continue
         if [ "${number_of[$wid]}" != "$number" ]; then
             echo 'the windows changed, press the key again'
             return 0
         fi
-        if [[ $TIDY_CURRENT == *" $wid "* ]]; then current+=("$wid"); else free+=("$wid"); fi
-    done <<< "$lines"
+        if [ "$sessions" = 0 ]; then free+=("$wid"); else current+=("$wid"); fi
+    done <<< "$windows"
     # A session that is on a closed window moves to another one, which is then
     # no longer quiet, so those windows come last.
     order=("${free[@]}" "${current[@]}")
     for wid in "${order[@]:0:TIDY_MAX}"; do
-        tidy_close_one "$wid" || break
+        tidy_close_one "$wid"
+        case $? in
+            0) ;;
+            4) tidy_unread; return 4 ;;
+            *) break ;;
+        esac
     done
     TIDY_DEADLINE=$((last_kill + 50))
     tidy_outcome
@@ -556,15 +563,23 @@ tidy_close_locked() {
 
 # tidy_close_one window: looks at one window afresh and kills it when no rule
 # keeps it, with the names of the two functions above. A kill that was sent
-# leaves its answer in answer[<window>], empty for none. Status 1 ends the
-# run: the client is gone, or the time is over.
+# leaves its answer in answer[<window>], empty for none. Any status but 0 ends
+# the run: 1, the client is gone or the time is over; 4, the look failed and
+# no kill was sent so far. After a kill a look that fails only keeps its
+# window, since "nothing closed" would no longer be true.
 tidy_close_one() {
     local pressed=- line pane pid stamp reasons condition
     TIDY_DEADLINE=$last_kill
     tidy_in_time || return 1
     # The window the client shows by now is the pressing one.
     [ "${client[0]}" = - ] || pressed=${ tidy_client "${client[@]}"; } || return 1
-    line=${ tidy_candidates "$sid" "$pressed" "$1"; } || return 0
+    line=${ tidy_candidates "$sid" "$pressed" "$1"; }
+    case $? in
+        0) ;;
+        # A look that was cut off by the end of the time did not fail.
+        4) if [ "${#answer[@]}" -eq 0 ] && tidy_in_time; then return 4; else return 0; fi ;;
+        *) return 0 ;;
+    esac
     IFS=' ' read -r _ _ pane pid stamp reasons <<< "$line"
     [ "$TIDY_KEY $pane:$pid $reasons" = "$key ${pane_of[$1]} -" ] || return 0
     condition=${ tidy_condition "$gen" "$TIDY_SID" "$1" "$pane" "$pid" "$stamp" "$TIDY_GROUP" "$TIDY_MEMBERS"; } || return 0

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The dry run of tmux-tidy: a project with one window per state, each state
-# checked by a reading of its own, and what the dry run says about each. Then
-# a small project of idle windows for what concerns a project as a whole.
-# Last the closing form, on projects of five idle windows each.
+# checked by a reading of its own, what the dry run says about each, and that
+# the closing form leaves alone what the dry run keeps. Then a small project
+# of idle windows for what concerns a project as a whole. Last the closing
+# form, on projects of five idle windows each.
 # TMUX_TIDY_UNDER_TEST names another copy of the script (a mutated one).
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,10 +16,11 @@ TIDY="${TMUX_TIDY_UNDER_TEST:-$HERE/../tmux-tidy}"
 # about a tmux that fails it can also answer and then fail (SHIM_FAIL names
 # the command), never answer (SHIM_HANG), let a session join the group
 # right after a listing of the sessions (SHIM_JOIN, and SHIM_NAME for its
-# name), or rename the session acme after the command (SHIM_RENAME). For the
-# kill it can keep the answer about one window to itself (SHIM_SWALLOW, its
-# id), or say CLOSED and close nothing (SHIM_LIE). It notes a call that was
-# handed descriptor 9, the one the key's lock is held on.
+# name), or after the command rename the session acme (SHIM_RENAME) or end the
+# session acme_9 (SHIM_END). For the kill it can keep the answer about one
+# window to itself (SHIM_SWALLOW, its id), or say CLOSED and close nothing
+# (SHIM_LIE). It notes a call that was handed descriptor 9, the one the key's
+# lock is held on.
 # Guard mktemp: with an empty $T the shim never exists, PATH gains /bin and
 # every tmux call (the kill-server included) would reach the live server.
 if ! T="$(mktemp -d)" || [ -z "$T" ] || [ ! -d "$T" ]; then
@@ -36,6 +38,7 @@ case " \$* " in
     *" \${SHIM_HANG:-no command} "*) exec sleep 30 ;;
     *" \${SHIM_JOIN:-no command} "*) real "\$@" && real new-session -d -t =acme -s "\${SHIM_NAME:-other}"; exit ;;
     *" \${SHIM_RENAME:-no command} "*) real "\$@" && real rename-session -t =acme other; exit ;;
+    *" \${SHIM_END:-no command} "*) real "\$@" && real kill-session -t =acme_9; exit ;;
     *" if-shell "*":\${SHIM_SWALLOW:-no window} "*) real "\$@" > /dev/null; exit ;;
     *" \${SHIM_LIE:-no command} "*) echo CLOSED; exit ;;
 esac
@@ -44,7 +47,7 @@ EOF
 chmod +x "$T/bin/tmux"
 export PATH="$T/bin:$PATH" SHELL=/bin/sh XDG_RUNTIME_DIR="$T" LC_ALL=C.UTF-8 TMUX_TIDY_QUIET=2
 unset TMUX TMUX_PANE TMUX_TIDY_MARK TMUX_TIDY_MAX TMUX_TIDY_TEST_HOOK
-unset SHIM_FAIL SHIM_HANG SHIM_JOIN SHIM_NAME SHIM_RENAME SHIM_SWALLOW SHIM_LIE
+unset SHIM_FAIL SHIM_HANG SHIM_JOIN SHIM_NAME SHIM_RENAME SHIM_END SHIM_SWALLOW SHIM_LIE
 if [ ! -x "$T/bin/tmux" ] || [ "$(command -v tmux)" != "$T/bin/tmux" ]; then
     echo "tmux-tidy.test.sh: the tmux shim is not in place; refusing to run against the live tmux server" >&2
     exit 1
@@ -247,13 +250,17 @@ for c in front front_state stopped stopped_state behind behind_state; do
 done
 STARTED+=("$(identity "$(tmux list-panes -t "${W[split]}" -F '#{pane_pid}' | tail -n 1)")")
 sleep 3
-# One after the other: when both reach the shell at once its line editor
-# takes the space back before it has drawn it, and nothing moves the stamp.
-tmux send-keys -t "${W[fresh]}" Space
 echoed() { [ "$(fact fresh '#{cursor_x}')" = 3 ]; }
-within echoed
-tmux send-keys -t "${W[fresh]}" C-u
-within built fresh && BUILT[fresh]=1
+freshen() {
+    # One after the other: when both reach the shell at once its line editor
+    # takes the space back before it has drawn it, and nothing moves the
+    # stamp.
+    tmux send-keys -t "${W[fresh]}" Space
+    within echoed
+    tmux send-keys -t "${W[fresh]}" C-u
+    within built fresh && BUILT[fresh]=1
+}
+freshen
 assert_eq "$(young)" "${W[fresh]}" "precondition: every window but one has been quiet for two seconds"
 
 # --- one dry run for all of them
@@ -282,6 +289,7 @@ says() {
     echo "no line for it"
 }
 run "$TIDY" acme
+dry=$out
 assert_eq "$status $(cat "$T/err")" "0 " "the dry run ends with 0 and without a word on standard error (it took $ms ms)"
 assert_eq "$(numbers)" "$(listed acme)" "one line per window, in the order of the window numbers"
 
@@ -351,6 +359,48 @@ EOF
 }
 assert_eq "$(wrong_use)" "" "a session that is not there, two of them, an option, an empty name, or none outside tmux: status 2 and one line"
 
+# --- the closing form on the same windows, four at a time, from the client
+# that is on the holder. What the dry run keeps has to live, and because of a
+# rule: a window that only had no turn before the time was over would live as
+# well, so every window of a batch has to have had its look, and the batch to
+# end before its time does. A kill is sent for no window that is kept.
+cat > "$T/note" <<'EOF'
+#!/bin/sh
+echo "$1 $2" >> "${0%/*}/points"
+EOF
+chmod +x "$T/note"
+for c in "${CASES[@]}"; do built "$c" || unset "BUILT[$c]"; done
+gen=$(tmux display-message -p '#{start_time}-#{pid}')
+IFS=' ' read -r -a client < <(tmux list-clients -t =acme -F '#{client_name} #{client_pid} #{client_created}')
+batches="" expected="" slowest=0
+for ((i = 0; i < ${#CASES[@]}; i += 4)); do
+    tuples=() closes=0
+    for c in "${CASES[@]:i:4}"; do
+        tuples+=("$(tmux display-message -p -t "$SID:${W[$c]}" '#{window_id}:#{window_index}:#{pane_id}:#{pane_pid}')")
+        [[ $dry != *" ${W[$c]}  close"* ]] || closes=$((closes + 1))
+        # It has been quiet for a while by now.
+        [ "$c" != fresh ] || freshen
+    done
+    : > "$T/points"
+    TMUX_TIDY_TEST_HOOK="$T/note" run "$TIDY" --close "$gen" "${client[@]}" "$SID" "${tuples[@]}"
+    batches+="$(outcome) looks $(grep -c '^scan ' "$T/points") kills $(grep -c '^sent ' "$T/points")"$'\n'
+    expected+="0 [closed $closes, kept $((${#tuples[@]} - closes))] 0 looks ${#tuples[@]} kills $closes"$'\n'
+    [ "$ms" -le "$slowest" ] || slowest=$ms
+done
+assert_eq "$batches" "$expected" "the closing form on every state: each window had its look, and only what the dry run closes got a kill"
+assert_ok "the closing form on every state: no batch ran into its time (the slowest took $slowest ms)" test "$slowest" -lt 2500
+survivors=$(tmux list-windows -t =acme -F '#{window_id}')
+fates() { # each case with its window and what became of it, or with "said" what the dry run said would
+    local c word
+    for c in "${CASES[@]}"; do
+        if [ "${1:-}" = said ]; then word=$(out=$dry says "$c"); word=${word%% *}
+        elif grep -q -x -- "${W[$c]}" <<< "$survivors"; then word=keep
+        else word=close; fi
+        echo "$c ${W[$c]} $word"
+    done
+}
+assert_eq "$(fates)" "$(fates said)" "the closing form on every state: the windows that live are those the dry run keeps, an agent's in front, stopped or in the background among them"
+
 # --- a small project for the rest. Its group is named after the view, as it
 # can be after a restore. Its age does not matter from here on.
 for s in acme acme_1 acme_2 acme_123; do tmux kill-session -t "=$s"; done
@@ -414,8 +464,9 @@ echo \$\$ > "$T/stand-in/pid"
 [ ! -e /proc/\$\$/fd/9 ] || echo look >> "$T/inherited"
 [ "\$LOOK" != hangs ] || exec sleep 30
 [ "\$LOOK" != slow ] || sleep 1
+if [ "\$LOOK" = once ]; then [ ! -e "$T/stand-in/looked" ] || exit 1; : > "$T/stand-in/looked"; fi
 "$HERE/../tmux-tidy-look" | case "\$LOOK" in
-    passes_on|fails|slow) cat ;;
+    passes_on|fails|slow|once) cat ;;
     skips) tail -n +2 ;;
     other_start) awk '{ \$2 = 1; print }' ;;
     not_known) awk '{ \$2 = \$3 = "-"; print }' ;;
@@ -528,7 +579,7 @@ assert_eq "$(env -u TMUX_TIDY_QUIET bash -c 'source "$1"; echo "$TIDY_QUIET"' - 
 teardown
 export TMUX_TIDY_QUIET=2
 CLOSING=(five keys client session rename split mode state respawn link move kill
-    lost max foreign pane leave slow late sessions)
+    holder lost max foreign pane leave slow once late sessions)
 note_panes() { # session
     local pid
     while IFS= read -r pid; do STARTED+=("$(identity "$pid")"); done < <(tmux list-panes -s -t "=$1" -F '#{pane_pid}' 2>/dev/null)
@@ -616,7 +667,8 @@ echo "$1 $w" >> "$T/hooked"
 [ "$1 $w" = "$HOOK_AT" ] || exit 0
 fact() { tmux display-message -p -t "$w" "$1"; }
 in_session() { tmux list-windows -t "=$1" -F '#{window_id}' | grep -c -x -- "$w"; }
-pid=$(fact '#{pane_pid}')
+holder() { tmux display-message -p -t "=$KEY:" '#{session_id}'; }
+pid=$(fact '#{pane_pid}') first_holder=$(holder)
 case $HOOK_DO in
     keys) tmux send-keys -t "$w" -l "> '$T/marker'"; tmux send-keys -t "$w" Enter ;;
     client|session) tmux select-window -t "=${KEY}_1:$w" ;;
@@ -628,6 +680,7 @@ case $HOOK_DO in
     link) tmux link-window -d -s "=$KEY:$w" -t '=bravo:' ;;
     move) tmux move-window -d -s "=$KEY:$w" -t '=bravo:' ;;
     kill) tmux kill-window -t "=$KEY:$w" ;;
+    holder) tmux kill-session -t "=$KEY"; tmux new-session -d -t "=${KEY}_1" -s "$KEY" ;;
     leave) tmux detach-client -t "$CLIENT" ;;
     sleeper) sleep 30 </dev/null >/dev/null 2>&1 & read -r -a stat < "/proc/$!/stat"; echo "$!:${stat[21]}" > "$T/sleeper" ;;
 esac
@@ -644,6 +697,7 @@ there() {
         link) [ "$(in_session "$KEY") $(in_session bravo)" = "1 1" ] ;;
         move) [ "$(in_session "$KEY") $(in_session bravo)" = "0 1" ] ;;
         kill) ! tmux list-windows -a -F '#{window_id}' | grep -q -x -- "$w" ;;
+        holder) [[ "$(holder) $first_holder $(in_session "$KEY")" =~ ^(\$[0-9]+)\ (\$[0-9]+)\ 1$ && ${BASH_REMATCH[1]} != "${BASH_REMATCH[2]}" ]] ;;
         leave) ! tmux list-clients -F '#{client_name}' | grep -q -x -- "$CLIENT" ;;
     esac
 }
@@ -651,8 +705,9 @@ for ((i = 0; i < 40; i++)); do
     if there; then : > "$T/changed"; break; fi
     sleep 0.05
 done
-# Long enough that less than half a second of the three is left after it.
-[ "$HOOK_DO" != late ] || sleep 2.3
+# Long enough that less than half a second of the three is left after it,
+# however little the run had used before.
+[ "$HOOK_DO" != late ] || sleep 2.5
 EOF
 chmod +x "$T/hook"
 hooked() { # change point tuple...: one run in which the hook does that to the second window handled
@@ -727,11 +782,26 @@ LOOK=fails PATH="$T/stand-in:$PATH" close "${tuples[@]}"
 assert_eq "$(said)" "4 [] [tmux-tidy: tmux or the processes could not be read, nothing closed] free $all" "close: the look fails"
 SHIM_LIE=if-shell close "${tuples[@]}"
 assert_eq "$(said)" "0 [closed 0, kept 5] [] free $all" "close: a window tmux calls closed is still there"
-SHIM_LIE=if-shell SHIM_FAIL='list-windows -a' close "${tuples[@]}" @99999:9:%99999:1
+SHIM_LIE=if-shell SHIM_FAIL='list-windows -a -F' close "${tuples[@]}" @99999:9:%99999:1
 assert_eq "$(said)" "0 [closed 5, kept 1] [] free $all" "close: without the listing at the end the answers alone decide"
-SHIM_HANG=if-shell close "${tuples[@]}"
-assert_eq "$(said)" "0 [closed 0, kept 3, not known 2] [] free $all" "close: no kill is answered, and the time is over with windows left"
+# Each kill is waited for a whole second, so two or three can be sent.
+SHIM_HANG=if-shell TMUX_TIDY_TEST_HOOK="$T/hook" close "${tuples[@]}"
+sent=$(grep -c '^sent ' "$T/hooked")
+assert_eq "$(said)" "0 [closed 0, kept $((5 - sent)), not known $sent] [] free $all" "close: no kill is answered"
+assert_ok "close: no kill is answered, and the time is over with windows left" test "$sent" -lt 5
 assert_ok "close: no kill is answered, and it ends all the same (it took $ms ms)" test "$ms" -lt 3500
+# The time can also run out inside a look. That is no failure of tmux or of
+# the look, also when nothing was sent before it.
+LOOK=slow PATH="$T/stand-in:$PATH" close "${tuples[@]/:%/:%9999}"
+assert_eq "$(said)" "0 [closed 0, kept 5] [] free $all" "close: every window has another pane, and the time is over during a look"
+
+# The session of the question ends between the choice of the lock and the
+# reading under it. It is a view here, so the project stays as it was.
+tmux new-session -d -t =acme -s acme_9
+view=$(tmux display-message -p -t =acme_9: '#{session_id}')
+sid=$view SHIM_END=show-option close "${tuples[@]}"
+assert_fail "precondition: the session ended during the run" tmux has-session -t =acme_9
+assert_eq "$(said)" "2 [] [tmux-tidy: there is no session $view, nothing closed] free $all" "close: the session is gone by the time the lock is held"
 
 # A restore of the session plugin, asked for as tmux-attach does.
 tmux set-option -g @continuum-restore on
@@ -841,13 +911,20 @@ after_look move    "closed 4, kept 0, gone 1" "it is moved to another project"
 assert_eq "$(windows bravo | grep -c -x -- "$second")" "1" "after the look: the window that was moved lives in the other project"
 after_look kill    "closed 4, kept 0, gone 1" "someone else closes it" "and is gone"
 
+# With the holder every window of the question is out of reach: the kill of
+# the second one finds none, and the others are not even looked at.
+take acme-holder
+hooked holder looked "${tuples[@]}"
+assert_eq "$(said)" "0 [closed 1, kept 4] [] free ${ids[0]} ${ids[2]} ${ids[3]} ${ids[4]}" "after the look: the holder is replaced by another session of its name"
+
 # The answer about one window is lost. The points show the order as well: by
-# number, and the window the sessions are on last.
+# number, and the window the sessions are on last. And they show that a
+# window is looked at when its turn comes and not before.
 take acme-lost
 SHIM_SWALLOW=$second hooked note sent "${tuples[@]}"
 assert_eq "$(said)" "0 [closed 4, kept 0, not known 1] [] free" "a kill whose answer is lost"
-assert_eq "$(grep -v '^scan ' "$T/hooked" | tr '\n' ' ')" \
-    "$(for i in 1 2 3 4 0; do printf 'looked %s sent %s ' "${ids[i]}" "${ids[i]}"; done)" "the order of closing, and the points of the tests"
+assert_eq "$(tr '\n' ' ' < "$T/hooked")" \
+    "$(for i in 1 2 3 4 0; do printf 'scan %s looked %s sent %s ' "${ids[i]}" "${ids[i]}" "${ids[i]}"; done)" "the order of closing, and no window is looked at before its own turn"
 
 # What the hook leaves running must not hold the lock.
 take acme-foreign
@@ -885,6 +962,13 @@ kept=$(alive | wc -w)
 assert_eq "$(outcome) $lock" "0 [closed $((5 - kept)), kept $kept] 0 free" "a look that takes a second: what was not reached is kept"
 assert_ok "a look that takes a second: at least one window is kept" test "$kept" -ge 1
 assert_ok "a look that takes a second: over in three seconds (it took $ms ms)" test "$ms" -lt 3500
+
+# A look that fails for every window means that nothing is closed (above).
+# Once a window was closed the run may not say so any more.
+rm -f "$T/stand-in/looked"
+take acme-once
+LOOK=once PATH="$T/stand-in:$PATH" close "${tuples[@]}"
+assert_eq "$(said)" "0 [closed 1, kept 4] [] free ${ids[0]} ${ids[2]} ${ids[3]} ${ids[4]}" "every look but the first fails: the rest is kept"
 
 take acme-late
 hooked late looked "${tuples[@]}"
