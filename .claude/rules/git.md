@@ -197,6 +197,11 @@ branch, branch first" behavior.
 - Thank the author of a pull or merge request from outside for their work,
   in a comment on it, before it is merged or closed (2026-12-23, a
   contributor's pull request was merged without a word of thanks).
+- Before merging a change that comes from a tracker story or a ticket, read
+  the story's comments again, replies included, from the last one read. An
+  answer that changes the work goes to the owner before the merge
+  (2026-12-31, a requester's answer posted before a merge was read after it,
+  and the work needed a second merge request).
 - Before merging a change that moves dependency versions or static-analysis
   tooling, make its pipeline judge the merged result: update the branch from
   its target, or confirm `git log HEAD..origin/<target>` is empty, and let
