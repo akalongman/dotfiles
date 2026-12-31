@@ -134,10 +134,21 @@ one link on 2026-11-16 (`deepseek`, `qwen`) and through two in a row on
 says how the session finds one that leads into a protected directory,
 and a bundle built by step 3's rules holds none.
 
-Of a tool output over 2,000 lines or 50 KiB the model gets the two ends;
-the whole is kept in a file under `~/.local/share/opencode` (read),
-which the file-reading tool may not open, as it could on 1.19.0
-(2026-11-13). What a model does then was not looked at.
+What the model gets of something long differs by OpenCode's tool (all
+read). The file-reading tool gives a text file in pages of at most 2,000
+lines or 50 KiB and names the line to go on from, so a long plan needs
+no splitting; only a single line over 50 KiB is cut, to its first 2,000
+characters. `grep` and `glob` give the first 100 results, or as many as
+the model asks for (`grep` at most 50 KiB of them), and say when there
+are more, but have no next page. A shell command's output over 2,000
+lines or 50 KiB loses its middle, so give a reviewer a long diff as a
+file, not as a command to run. The model gets the two ends and the path
+of a file under `~/.local/share/opencode/shell` that holds the whole.
+The file-reading tool, `grep` and `glob` may not open that file (on
+1.19.0, 2026-11-13, the rules let the first do so), and the runner
+refuses its folder as `--allow-dir`; a shell command on the list, `tail`
+for example, can, with its own output cut the same way. What a model
+does with a page or a cut output was not looked at.
 
 A resume always runs at the read level, whatever the level of the first
 attempt; for agy that, too, is an instruction only.
