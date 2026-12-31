@@ -68,32 +68,31 @@ within() { # command: true once it is, or false after five seconds
 # --- what the fixtures start, and its end
 declare -A W PID TTY GROUP
 SHARED_PID="" OUTSIDE_PID=""
-# Everything a pane started is in the pane's own control group, whatever it
-# did to leave the shell, so its processes are found there by their ids.
-# Only groups that held the pane's shell alone are in GROUP. A process that
-# holds /dev/tty must not outlive the test: once its terminal is gone it
-# would keep every window of every project.
-emptied() { # group: kill what is in it; true once nothing is
-    local pids
-    # The whole list first: read while its processes die, it leaves some out.
-    pids=$(cat "$1/cgroup.procs") || return 0
-    # shellcheck disable=SC2086  # one word per process
-    [ -z "$pids" ] || { kill -KILL $pids; return 1; }
-}
+# A process is named by its id and its start time, so that a later process
+# with the same id is not taken for it. One that was gone before its start
+# time was read has none and is not stopped.
+identity() { echo "$1:$(stat_field "$1" 22)"; }
+stop() { [ -n "${1#*:}" ] && [ "$(stat_field "${1%:*}" 22)" = "${1#*:}" ] && kill -KILL "${1%:*}"; }
+# The servers' end ends their panes, and a shell that ends takes along what
+# it started. Two programs here left their pane's session and outlive it: they
+# are stopped by the id and the start time noted when they were started, as is
+# the pane of the second server. Nothing is stopped because it is in a control
+# group or below a process: a group is only read. Only groups that held the
+# pane's shell alone are in GROUP. A process that holds /dev/tty must not
+# outlive the test: once its terminal is gone it would keep every window of
+# every project. The last check of this file lists what is left.
+SHARED_ID="" OUTSIDE_ID="" ORPHAN_ID=""
 teardown() {
-    local group pid
+    local group one
     [ -n "$T" ] || return 0
     {
-        for group in "${GROUP[@]}"; do
-            [ ! -d "$group/below" ] || rmdir "$group/below"
-            within emptied "$group"
-        done
-        for pid in $SHARED_PID $OUTSIDE_PID; do kill -KILL "$pid"; done
+        for group in "${GROUP[@]}"; do [ ! -d "$group/below" ] || rmdir "$group/below"; done
         "$T/bin/tmux" kill-server
         "$T/bin/tmux-shared" kill-server
+        for one in $ORPHAN_ID $OUTSIDE_ID $SHARED_ID; do stop "$one"; done
         wait
     } 2>/dev/null
-    GROUP=() SHARED_PID="" OUTSIDE_PID=""
+    GROUP=() SHARED_PID="" OUTSIDE_PID="" SHARED_ID="" OUTSIDE_ID="" ORPHAN_ID=""
 }
 trap teardown EXIT
 
@@ -122,6 +121,7 @@ open_window unread sh -c 'stty -icanon -echo; exec sleep 300'
 env -u DBUS_SESSION_BUS_ADDRESS "$T/bin/tmux-shared" new-session -d -s bravo -x 80 -y 24 "${IDLE[@]}"
 IFS=' ' read -r SHARED_PID 'TTY[shared]' < <(tmux-shared display-message -p -t '=bravo:' '#{pane_pid} #{pane_tty}')
 W[shared]=@900 PID[shared]=$SHARED_PID
+SHARED_ID=$(identity "$SHARED_PID")
 
 assert_eq "$(members "$(group_of "${PID[idle]}")")" "${PID[idle]} " "precondition: a pane is in a control group of its own"
 assert_eq "$(orphans)" "" "precondition: nothing on this machine holds /dev/tty without a controlling terminal"
@@ -140,8 +140,10 @@ build() { # case
         outside)
             setsid sleep 301 > "${TTY[outside]}" 2>/dev/null < /dev/null &
             OUTSIDE_PID=$!
+            OUTSIDE_ID=$(identity "$OUTSIDE_PID")
             disown "$OUTSIDE_PID" ;; # no notice from bash when it is killed
-        orphan) type_into orphan '(setsid sleep 302 < /dev/tty > /dev/null 2>&1 &)' Enter ;;
+        # It writes down its own id: nothing but the program itself knows it.
+        orphan) type_into orphan "(setsid sh -c 'echo \$\$ > $T/orphan.pid; exec sleep 302' < /dev/tty > /dev/null 2>&1 &)" Enter ;;
         reading) type_into reading 'read x' Enter ;;
         unread) type_into unread abc ;;
         below) mkdir "${GROUP[below]}/below" ;;
@@ -149,7 +151,7 @@ build() { # case
 }
 kid_in_front() { local k; k=$(kid "$1") && [ "$(stat_field "${PID[$1]}" 8)" = "$(stat_field "$k" 5)" ] && [ "$k" != "${PID[$1]}" ]; }
 kid_behind() { local k; k=$(kid "$1") && [ "$(stat_field "$k" 3)" = "$2" ] && [ "$(stat_field "${PID[$1]}" 8)" = "${PID[$1]}" ] && ! waits_for_lines "$1"; }
-orphan_pid() { grep -v -x -- "${PID[orphan]}" "${GROUP[orphan]}/cgroup.procs"; }
+orphan_pid() { cat "$T/orphan.pid" 2>/dev/null; }
 built() { # case: the state is there
     local pid=${PID[$1]} p
     case "$1" in
@@ -167,7 +169,8 @@ built() { # case: the state is there
         orphan)
             p=$(orphan_pid)
             at_prompt orphan && [ "$(cat "/proc/$p/comm" 2>/dev/null)" = sleep ] && [ "$(readlink "/proc/$p/fd/0")" = /dev/tty ] \
-                && [ "$(stat_field "$p" 7)" = 0 ] && [ "$(orphans)" = "$p" ] ;;
+                && [ "$(stat_field "$p" 7)" = 0 ] && [ "$(orphans)" = "$p" ] \
+                && [ "$(group_of "$p")" = "${GROUP[orphan]}" ] && ORPHAN_ID=$(identity "$p") ;;
         reading) waits_for_lines reading && [ -z "$(kid reading)" ] ;;
         unread) [ "$(unread_bytes unread)" = 3 ] && ! waits_for_lines unread ;;
         shared) at_prompt shared && [ "$(group_of "$pid")" = "$(group_of $$)" ] ;;
@@ -206,8 +209,7 @@ assert_eq "$(reasons orphan <<< "$out")" "8.group 8.orphan" "a program with /dev
 for c in "${STATES[@]}"; do
     assert_contains "$(reasons "$c" <<< "$out") " "8.orphan " "a program with /dev/tty open and no controlling terminal: the pane of $c"
 done
-p=$(orphan_pid)
-[ -z "$p" ] || kill -KILL "$p"
+[ -z "$ORPHAN_ID" ] || stop "$ORPHAN_ID"
 orphan_gone() { [ "$(members "${GROUP[orphan]}")" = "${PID[orphan]} " ] && [ -z "$(orphans)" ]; }
 assert_ok "the program that held /dev/tty is gone" within orphan_gone
 
@@ -238,6 +240,7 @@ is idle       "none"                                  "the script's own descript
 # --- the tests' own point: once per line, in their order, after the pane's
 # own facts were read and before the processes are. The command prints and
 # fails, which must not matter.
+ENDED_START=$(stat_field "${PID[ended]}" 22)
 cat > "$T/hook" <<EOF
 #!/usr/bin/env bash
 echo "\$*" >> "$T/hook.log"
@@ -245,7 +248,7 @@ echo noise
 case "\$2" in
     ${W[at_work]}) tmux send-keys -t "\$2" 'sleep 300 &' Enter; until pgrep -P ${PID[at_work]} -x sleep; do sleep 0.05; done ;;
     ${W[in_front]}) tmux send-keys -t "\$2" 'sleep 300' Enter; until pgrep -P ${PID[in_front]} -x sleep; do sleep 0.05; done ;;
-    ${W[ended]}) kill -KILL ${PID[ended]}; while [ -e /proc/${PID[ended]} ] || [ -e ${TTY[ended]} ]; do sleep 0.05; done ;;
+    ${W[ended]}) [ "\$(sed 's/.*) //' /proc/${PID[ended]}/stat | cut -d' ' -f20)" = "$ENDED_START" ] && kill -KILL ${PID[ended]}; while [ -e /proc/${PID[ended]} ] || [ -e ${TTY[ended]} ]; do sleep 0.05; done ;;
 esac
 exit 3
 EOF
