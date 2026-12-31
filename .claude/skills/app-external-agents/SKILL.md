@@ -334,21 +334,29 @@ directory `<run>/material` and write the log and the diff into it.
 
 ```
 git -C <dir> -c diff.relative=false log --no-color --no-decorate --no-show-signature --format='commit %h%nDate: %ad%n%n%w(0,4,4)%B' --name-status <range> > <run>/material/log.txt
-git -C <dir> -c diff.relative=false diff --no-color --no-ext-diff --no-textconv <range> > <run>/material/diff.txt
+git -C <dir> -c diff.relative=false diff --no-color --no-ext-diff --no-textconv --submodule=short <range> > <run>/material/diff.txt
 ```
 
 The flags keep the text the same whatever the owner's git configuration
-says about colour, an external diff, text conversion or relative paths. The
-log's format leaves out who made a commit, because the file goes to the
-provider. A message can still name people, in a `Co-authored-by` or
-`Signed-off-by` line for example: take such lines out of `log.txt`. For
-the commits of a branch that `main` has moved past, the log takes
-`main..HEAD` and the diff `main...HEAD`. For uncommitted changes the diff
-takes `HEAD` in place of the range, and there is no log; an untracked
-file is in no diff, so the prompt names it. A blame (`git blame -s`, which
-leaves the authors out), or a file as it was in an older commit, goes into
-the same directory. When there is a bundle (below), all of these files go
-into it instead.
+says about colour, an external diff, text conversion, submodules or
+relative paths. The log's format leaves out who made a commit, because the
+file goes to the provider. A message can still name people, in a
+`Co-authored-by` or `Signed-off-by` line for example: take such lines out
+of `log.txt`. For the commits of a branch that `main` has moved past, the
+log takes `main..HEAD` and the diff `main...HEAD`. For uncommitted changes
+the diff takes `HEAD` in place of the range, and there is no log; an
+untracked file is in no diff, so the prompt names it. Of a submodule the
+diff shows the old and the new commit and nothing of its files; when those
+are under review, run the commands of this step in the submodule too, with
+these two commits as the range and files of their own to write to. A blame
+(`git blame -s`, which leaves the authors out), or a file as it was in an
+older commit, goes into the same directory. When there is a bundle
+(below), all of these files go into it instead.
+
+A reviewer that works in the project itself, not in a bundle, can still
+read the owner's name and mail address in git's own files
+(`.git/logs/HEAD`, often `.git/config`). The owner accepts that
+(2027-01-01); a bundle keeps them out.
 
 Worked example: a review of the last three commits of `/home/me/shop`
 starts in that directory. `<run>/material` is passed with `--allow-dir`,
@@ -453,9 +461,11 @@ find -H <dir> -mindepth 1 \( -name .git -o -name node_modules -o -name vendor \)
   -o -iname auth.json -o -iname .npmrc -o -iname .yarnrc.yml -o -iname .pypirc -o -iname '*netrc' -o -iname '.*cfg' \
   -o -iname '.my*.cnf' -o -iname 'key*.properties' -o -iname 'wp-config*' -o -iname '*sftp*.json' -o -iname .ftpconfig \
   -o -iname 'appsettings*.json' -o -iname local.settings.json -o -iname launchSettings.json -o -iname 'connectionStrings*.config' \
-  -o -iname 'web*.config' -o -iname app.config -o -iname '*.exe.config' -o -iname '*.dll.config' -o -iname nuget.config \
+  -o -iname 'web*.config' -o -iname 'app*.config' -o -iname '*.exe.config*' -o -iname '*.dll.config' -o -iname nuget.config \
   -o -iname 'application*.properties' -o -iname 'application*.yml' -o -iname 'application*.yaml' -o -ipath '*/.m2/settings*.xml' \
-  -o -ipath '*/sites/*/settings*.php' -o -iname '*vault*.yml' -o -iname '*vault*.yaml' -o -iname .terraformrc -o -iname rclone.conf \
+  -o -iname 'bootstrap*.properties' -o -iname 'bootstrap*.yml' -o -iname 'bootstrap*.yaml' \
+  -o -iname '*.publishsettings' -o -iname '*.pubxml.user' -o -iname '*.SetParameters.xml' \
+  -o -ipath '*/sites/*/settings*.php' -o -iname '*vault*.yml' -o -iname '*vault*.yaml' -o -iname '*vault' -o -iname .terraformrc -o -iname terraform.rc -o -iname rclone.conf \
   -o -iname google-services.json -o -iname GoogleService-Info.plist -o -iname sentry.properties -o -iname .sentryclirc \
   -o -ipath '*/secrets/*' -o -ipath '*/.secrets/*' -o -ipath '*/credentials/*' -o -ipath '*/.ssh/*' -o -ipath '*/.gnupg/*' \
   -o -ipath '*/.aws/*' -o -ipath '*/.docker/config.json' -o -ipath '*/.kube/*' -o -ipath '*/.config/gh/*' \) -print
@@ -479,16 +489,18 @@ What the first command skips stays open to the reviewer: the file-reading
 tool opens a file in `.git`, `node_modules` or `vendor` like any other,
 and `grep` searches one that its `path` names, and in every search of the
 project a `node_modules` or `vendor` that git does not ignore (read). Git's
-own files can hold a login: its configuration, and the reflog, which keeps
-a URL that was typed after `git pull`. The second command prints the path
-of each git configuration file and each reflog under `<dir>`, a
-submodule's included, that holds a URL with a login, the word
-`extraheader`, or a key or variable whose name ends in `pass`, `passwd`,
-`password` or `token`, and never a line of it:
+own files can hold a login: its configuration, the reflog, which keeps a
+URL that was typed after `git pull`, and a file inside `.git` that git's
+`store` helper was told to keep logins in. The second command prints the
+path of each git configuration file, each reflog and each file named
+`credentials` or `.git-credentials` under `<dir>`, a submodule's included,
+that holds a URL with a login, the word `extraheader`, or a key or
+variable whose name ends in `pass`, `passwd`, `password` or `token`, and
+never a line of it:
 
 ```
 find -H <dir> -xtype f \( -name config -o -name config.worktree -o -name .gitmodules -o -name .lfsconfig -o -name '.gitconfig*' \
-  -o -path '*/logs/HEAD' -o -path '*/logs/refs/*' \) \
+  -o -name credentials -o -name .git-credentials -o -path '*/logs/HEAD' -o -path '*/logs/refs/*' \) \
   -exec grep -qiE '://[^/[:space:]]+:[^/[:space:]]+@|https?://[^/[:space:]]+@|extraheader|(pass|passwd|password|token)[[:space:]]*=' {} \; -print
 ```
 
@@ -498,8 +510,8 @@ because a token can stand in its place; the `git@` of an ssh remote does
 not. `find` starts `grep` itself, since in an agent's shell `grep` can be
 a function that skips what git ignores. The command does not find the
 login of a proxy that is written without a scheme, a key of another name
-(`apikey` for example), a login in a file of another name that
-`include.path` points to, or a credentials file inside `.git`.
+(`apikey` for example), or a login in a file of another name that
+`include.path` or the `store` helper's `--file` points to.
 
 What either command could not open is named on standard error, and its
 list is then not complete.

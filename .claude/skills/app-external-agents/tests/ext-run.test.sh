@@ -8948,6 +8948,8 @@ secret=(
     application.properties application-prod.properties application.yml application-prod.yaml .m2/settings.xml .m2/settings-security.xml
     web/sites/default/settings.php web/sites/default/settings.local.php group_vars/all/vault.yml group_vars/prod-vault.yaml
     android/app/google-services.json ios/GoogleService-Info.plist sentry.properties .sentryclirc .terraformrc rclone.conf
+    App.Release.config appSettings.config publish/Shop.exe.config.deploy Shop.publishsettings Properties/PublishProfiles/Prod.pubxml.user
+    publish/Shop.SetParameters.xml bootstrap.yml bootstrap-prod.yaml bootstrap.properties terraform.rc group_vars/all/vault host_vars/prod-vault
 )
 # The names it must not print. From AppSettings.cs on they are what a slightly
 # wider pattern for a settings file would print.
@@ -8959,6 +8961,7 @@ plain=(
     src/AppSettings.cs src/ConnectionStrings.cs .vscode/settings.json packages.config webpack.config.js nginx.conf config/services.json
     src/Application.java config/application.rb config/database.yml src/messages.properties config/settings.xml ios/Info.plist
     config/settings.php web/sites/default/default.settings.php web/sites/default/services.yml docs/vault.md
+    Properties/PublishProfiles/Prod.pubxml publish/parameters.xml css/bootstrap.css bootstrap/app.php terraform/main.tf src/vault.go
 )
 mapfile -t found < <(fenced_lines "$SKILL/SKILL.md" | grep -E '^find .*\.env')
 assert_eq "${#found[@]}" 1 "skill-secrets-listing: SKILL.md shows one command that looks for .env files"
@@ -8990,15 +8993,16 @@ fi
 
 # The command SKILL.md gives for git's own files is run as it stands there
 # too: it prints the path of each configuration file and each reflog that
-# holds a login and nothing of the login. A submodule's files are looked at,
-# a bare repository's, and those under vendor; a project's own logs are not.
+# holds a login and nothing of the login, and that of a file in which git's
+# store helper keeps logins. A submodule's files are looked at, a bare
+# repository's, and those under vendor; a project's own logs are not.
 new_case skill-git-login
 mapfile -t found < <(fenced_lines "$SKILL/SKILL.md" | grep -E '^find .*-exec grep ')
 assert_eq "${#found[@]}" 1 "skill-git-login: SKILL.md shows one command that looks into git's files"
 if [ "${#found[@]}" = 1 ]; then
     assert_contains "${found[0]}" ' <dir> ' "skill-git-login: the command takes a directory"
     d="$CASE/all"
-    for n in url name-only header per-worktree ftp ssh-password smtp token password helper pulled \
+    for n in url name-only header per-worktree ftp ssh-password smtp token password helper pulled stored \
         plain port ssh ssh-port scp other-keys super module vendor/pkg; do fixture_repo "$d/$n"; done
     # what it must find
     git -C "$d/url" remote add origin https://oauth2:DUMMY@host.invalid/x.git
@@ -9027,7 +9031,12 @@ if [ "${#found[@]}" = 1 ]; then
     for f in "$d/pulled/.git/logs/HEAD" "$d/pulled/.git/logs/$b" "$d/super/.git/modules/libs/sub/logs/HEAD" "$d/bare/logs/refs/heads/main"; do
         printf '%s\n' "$pull" >> "$f"
     done
+    # what the store helper writes when it is given a file in the repository
+    for f in "$d/stored/.git/credentials" "$d/stored/.git/.git-credentials" "$d/super/.git/modules/libs/sub/credentials"; do
+        printf 'https://me:DUMMY@host.invalid\n' > "$f"
+    done
     # what it must pass over
+    printf 'username=me\n' > "$d/plain/.git/credentials"
     git -C "$d/plain" remote add origin https://host.invalid/@scope/x.git
     printf 'GET https://DUMMY@host.invalid/ token = DUMMY\n' > "$d/plain/logs/app.log"
     git -C "$d/port" remote add origin https://host.invalid:8443/x.git
@@ -9039,7 +9048,7 @@ if [ "${#found[@]}" = 1 ]; then
     git -C "$d/other-keys" config http.proxy http://proxy.invalid:3128
     want=("$d"/{url,name-only,header,ftp,ssh-password,smtp,token,password,helper,vendor/pkg}/.git/config
         "$d/per-worktree/.git/config.worktree" "$d/tracked/.gitmodules" "$d/tracked/.lfsconfig" "$d/home/.gitconfig"
-        "$d"/super/.git/modules/libs/sub/{config,logs/HEAD}
+        "$d"/super/.git/modules/libs/sub/{config,logs/HEAD,credentials} "$d"/stored/.git/{,.git-}credentials
         "$d/pulled/.git/logs/HEAD" "$d/pulled/.git/logs/$b" "$d/bare/logs/refs/heads/main")
     x="$(bash -c "${found[0]//<dir>/\"\$1\"}" login "$d" 2>&1)"
     assert_eq "$?" 0 "skill-git-login: status"
@@ -9055,12 +9064,16 @@ fi
 # is not ASCII. The names command shows a renamed file under both names, each
 # as the exclusion takes it, and with the exclusion added it names neither
 # file. The log says what was done, not by whom; the message is kept as it is,
-# a line that names a person included, which the text says too.
+# a line that names a person included, which the text says too. Of a submodule
+# the diff shows the commits only, whatever diff.submodule says: the names
+# command does not name its files, so no exclusion could take one out.
 new_case skill-git-material
 mapfile -t found < <(fenced_lines "$SKILL/SKILL.md" | grep -E '^git .* diff .*--name-status')
 assert_eq "${#found[@]}" 1 "skill-git-material: SKILL.md shows one command that names a range's files"
 mapfile -t log < <(fenced_lines "$SKILL/SKILL.md" | grep -E '^git .* log ')
 assert_eq "${#log[@]}" 1 "skill-git-material: SKILL.md shows one command for the log"
+mapfile -t diff < <(fenced_lines "$SKILL/SKILL.md" | grep -E '^git .* diff .*/diff\.txt$')
+assert_eq "${#diff[@]}" 1 "skill-git-material: SKILL.md shows one command for the diff"
 mapfile -t without < <(fenced_lines "$SKILL/SKILL.md" | grep -E '^-- .*:\(top,exclude\)')
 assert_eq "${#without[@]}" 1 "skill-git-material: SKILL.md shows one exclusion"
 d="$CASE/proj"
@@ -9119,6 +9132,29 @@ if [ "${#log[@]}" = 1 ]; then
     assert_contains "$x" $'\tREADME.md' "skill-git-material: and its files"
     assert_lacks "$x" 'Ada Example' "skill-git-material: not the author's name"
     assert_lacks "$x" ada@example.invalid "skill-git-material: not the author's address"
+fi
+if [ "${#found[@]}/${#log[@]}/${#diff[@]}" = 1/1/1 ]; then
+    assert_eq "$(filled "${diff[0]}")" "" "skill-git-material: the diff goes to its file"
+    assert_contains "$(cat "$RUN/material/diff.txt")" $'\n+more' "skill-git-material: and holds what changed"
+    fixture_repo "$CASE/module"
+    d="$CASE/super"
+    fixture_repo "$d"
+    mkdir "$d/config"
+    git -C "$d" -c protocol.file.allow=always submodule --quiet add "$CASE/module" libs/sub 2> /dev/null
+    git -C "$d" commit -q -m 'Add the module'
+    printf 'KEY=DUMMY\n' > "$CASE/module/prod.env"
+    git -C "$CASE/module" add prod.env
+    git -C "$CASE/module" commit -q -m 'Add the settings'
+    git -C "$d/libs/sub" -c protocol.file.allow=always pull -q 2> /dev/null
+    git -C "$d" add libs/sub
+    git -C "$d" commit -q -m 'Move the module'
+    git -C "$d" config diff.submodule diff
+    assert_contains "$(git -C "$d" diff HEAD~1..HEAD)" DUMMY "skill-git-material: a plain diff shows a submodule's file"
+    assert_eq "$(filled "${found[0]}")" $'M\tlibs/sub' "skill-git-material: the names command names the submodule alone"
+    assert_eq "$(filled "${log[0]}")$(filled "${diff[0]}")" "" "skill-git-material: the log and the diff of a submodule"
+    x="$(cat "$RUN/material/log.txt" "$RUN/material/diff.txt")"
+    assert_contains "$x" "+Subproject commit $(git -C "$CASE/module" rev-parse HEAD)" "skill-git-material: they show the submodule's commit"
+    assert_lacks "$x" DUMMY "skill-git-material: and nothing of its files"
 fi
 
 # ---------------------------------------------------------------------------
