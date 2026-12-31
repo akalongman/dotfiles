@@ -128,9 +128,11 @@ to search, and `glob` passes over one it meets on the way (both seen;
 the other two cases are read). And `grep` shows a `.env` file, one that
 git ignores too: a search of the project passes over an ignored file,
 but one that names the file in `path`, or matches it by `include`, does
-not (seen). The runner looks
-for neither such links nor such files; step 3 says how the session finds
-both, and a bundle built by its rules holds none.
+not (seen). Inside an ignored directory `include` finds a file only when
+the pattern matches the directory too, as `*` does and `*.env` does not
+(read). The runner looks for neither such links nor such files; step 3
+says how the session finds both, and a bundle built by its rules holds
+none.
 
 Why there is no shell. Until 2026-12-31 the agent had a list of allowed
 commands, and the list did not hold. It allowed `find *` and denied
@@ -331,18 +333,22 @@ directory `<run>/material` and write the log and the diff into it.
 `HEAD~3..HEAD`:
 
 ```
-git -C <dir> -c diff.relative=false log --no-color --no-decorate --no-show-signature --format=medium --name-status <range> > <run>/material/log.txt
+git -C <dir> -c diff.relative=false log --no-color --no-decorate --no-show-signature --format='commit %h%nDate: %ad%n%n%w(0,4,4)%B' --name-status <range> > <run>/material/log.txt
 git -C <dir> -c diff.relative=false diff --no-color --no-ext-diff --no-textconv <range> > <run>/material/diff.txt
 ```
 
 The flags keep the text the same whatever the owner's git configuration
-says about colour, an external diff, text conversion or relative paths. For
+says about colour, an external diff, text conversion or relative paths. The
+log's format leaves out who made a commit, because the file goes to the
+provider. A message can still name people, in a `Co-authored-by` or
+`Signed-off-by` line for example: take such lines out of `log.txt`. For
 the commits of a branch that `main` has moved past, the log takes
 `main..HEAD` and the diff `main...HEAD`. For uncommitted changes the diff
 takes `HEAD` in place of the range, and there is no log; an untracked
-file is in no diff, so the prompt names it. A blame, or a file as it was
-in an older commit, goes into the same directory. When there is a bundle
-(below), all of these files go into it instead.
+file is in no diff, so the prompt names it. A blame (`git blame -s`, which
+leaves the authors out), or a file as it was in an older commit, goes into
+the same directory. When there is a bundle (below), all of these files go
+into it instead.
 
 Worked example: a review of the last three commits of `/home/me/shop`
 starts in that directory. `<run>/material` is passed with `--allow-dir`,
@@ -368,8 +374,8 @@ Use one when the material lives in the dotfiles work tree (its top is the
 home directory, so an OpenCode run started anywhere in it is refused) or
 inside a protected directory (see step 6), when one file is needed from a
 directory that must not be opened as a whole, for OpenCode when the
-project or an outside directory holds a file with real secrets, a git
-configuration file with a login among them, or a symbolic link that leads
+project or an outside directory holds a file with real secrets, one of
+git's own files with a login among them, or a symbolic link that leads
 into a protected directory (both below), and for agy when a path falls
 outside its file-reading rules. Worked example: a review of this skill.
 Its directory lies in the dotfiles work tree, so the session copies
@@ -435,15 +441,16 @@ and the files that git ignores too:
 
 ```
 find -H <dir> -mindepth 1 \( -name .git -o -name node_modules -o -name vendor \) -prune -o \
-  ! -type d ! -name '*.env.example' \( -iname '*.env*' -o -iname 'env.*' -o -ipath '*/.envs/*' \
+  ! -type d ! -name '*.env.example' \( -iname '*.env*' -o -iname 'env.*' -o -ipath '*/.envs/*' -o -iname '.dev.vars*' \
   -o -iname '*.tfstate*' -o -iname '*.tfvars*' -o -iname '*tfplan*' \
   -o -iname '*.pem*' -o -iname '*.key*' -o -iname '*.p8' -o -iname '*.p12' -o -iname '*.pfx' -o -iname '*.ppk' -o -iname '*.jks' \
   -o -iname '*_rsa*' -o -iname '*_dsa*' -o -iname '*_ecdsa*' -o -iname '*_ed25519*' -o -iname '*.ovpn' -o -iname 'wg*.conf' \
-  -o -iname '*secret*' -o -iname '*credential*' -o -iname '*service*account*.json' -o -iname '*adminsdk*' -o -iname '*kubeconfig*' \
-  -o -iname '*token' -o -iname '*token.json' -o -iname '*token.txt' \
-  -o -iname '.*pass*' -o -iname '*passwd*' -o -iname '*passw*.txt' -o -iname '*vault*pass*' \
+  -o -iname '*[-_]key' -o -iname '*[-_]key.txt' -o -iname '*key.json' -o -iname 'privkey*' \
+  -o -iname '*secret*' -o -iname '*credential*' -o -iname 'creds*' -o -iname '*service*account*.json' -o -iname '*adminsdk*' -o -iname '*kubeconfig*' \
+  -o -iname '*token' -o -iname '*token.json' -o -iname '*token.txt' -o -iname '*tokens.json' -o -iname '*tokens.txt' \
+  -o -iname '.*pass*' -o -iname '*passwd*' -o -iname '*password' -o -iname '*passwords.*' -o -iname '*passw*.txt' -o -iname '*vault*pass*' \
   -o -iname auth.json -o -iname .npmrc -o -iname .yarnrc.yml -o -iname .pypirc -o -iname '*netrc' -o -iname '.*cfg' \
-  -o -iname '.my*.cnf' -o -iname 'key*.properties' -o -iname 'wp-config*' -o -iname '*sftp*.json' \
+  -o -iname '.my*.cnf' -o -iname 'key*.properties' -o -iname 'wp-config*' -o -iname '*sftp*.json' -o -iname .ftpconfig \
   -o -ipath '*/secrets/*' -o -ipath '*/.secrets/*' -o -ipath '*/credentials/*' -o -ipath '*/.ssh/*' -o -ipath '*/.gnupg/*' \
   -o -ipath '*/.aws/*' -o -ipath '*/.docker/config.json' -o -ipath '*/.kube/*' -o -ipath '*/.config/gh/*' \) -print
 ```
@@ -453,44 +460,63 @@ and leaves `.env.example` out. A listed file counts as real unless its
 name and place make it plainly an example (`.env.sample`, a key under
 `tests/fixtures`) or source code that only deals with secrets
 (`CredentialsController.php`, `env.d.ts`), or the owner says otherwise;
-it is never opened to find out. The list goes by name, so a password in
-`config.php` or `database.yml` is not on it: leave out what else you know
-to hold one.
+it is never opened to find out. A source file that may hold the values
+themselves (`wp-config.php`, `secrets.py`) counts as real. So does a link
+that the listing of links printed and whose target has the name of such a
+file, whatever the link itself is called. The list goes by name, so a
+password in `config.php` or `database.yml` is not on it: leave out what
+else you know to hold one.
 
 What the first command skips stays open to the reviewer: the file-reading
 tool opens a file in `.git`, `node_modules` or `vendor` like any other,
-and `grep` searches one that its `path` names (read). Git's configuration
-can hold a login, in the URL of a remote or in an `extraheader` line. The
-second command prints the path of each git configuration file under
-`<dir>` that holds one, a submodule's included, and never a line of it:
+and `grep` searches one that its `path` names, and in every search of the
+project a `node_modules` or `vendor` that git does not ignore (read). Git's
+own files can hold a login: its configuration, and the reflog, which keeps
+a URL that was typed after `git pull`. The second command prints the path
+of each git configuration file and each reflog under `<dir>`, a
+submodule's included, that holds a URL with a login, the word
+`extraheader`, or a key or variable whose name ends in `pass`, `passwd`,
+`password` or `token`, and never a line of it:
 
 ```
-find -H <dir> -xtype f \( -name config -o -name config.worktree -o -name .gitmodules -o -name '.gitconfig*' \) \
-  -exec grep -qiE 'https?://[^/[:space:]]+@|extraheader' {} \; -print
+find -H <dir> -xtype f \( -name config -o -name config.worktree -o -name .gitmodules -o -name .lfsconfig -o -name '.gitconfig*' \
+  -o -path '*/logs/HEAD' -o -path '*/logs/refs/*' \) \
+  -exec grep -qiE '://[^/[:space:]]+:[^/[:space:]]+@|https?://[^/[:space:]]+@|extraheader|(pass|passwd|password|token)[[:space:]]*=' {} \; -print
 ```
 
 A file it prints calls for a bundle, like a listed one; a bundle holds no
 `.git` of the project. A user name alone in an http or https URL counts,
 because a token can stand in its place; the `git@` of an ssh remote does
 not. `find` starts `grep` itself, since in an agent's shell `grep` can be
-a function that skips what git ignores. The command looks at
-configuration only: a URL with a login that was typed after `git pull`
-stays in the reflog, under `.git/logs`, and is not found.
+a function that skips what git ignores. The command does not find the
+login of a proxy that is written without a scheme, nor one in a file of
+another name that `include.path` points to.
 
 What either command could not open is named on standard error, and its
 list is then not complete.
 
 A diff can show what is no longer on disk: the diff of a range that
 deletes a committed `config/prod.env` holds its lines. So look first at
-the names the range touches, with
-`git -C <dir> -c diff.relative=false diff --name-status <range>`. A file
-with secrets among them is left out of both the log and the diff, by this
-between the range and the `>` of each command, with the path from the top
-of the work tree and one `:(top,exclude)` for each file:
+the names the range touches:
+
+```
+git -C <dir> -c core.quotePath=false -c diff.relative=false diff --no-renames --name-status <range>
+```
+
+A file with secrets among them is left out of both the log and the diff,
+by this between the range and the `>` of each command, with the path from
+the top of the work tree and one `:(top,exclude)` for each file:
 
 ```
 -- ':(top)' ':(top,exclude)config/prod.env'
 ```
+
+Of a renamed file leave out both names, which stand here as one deleted
+(`D`) and one added (`A`); the same command with `-M` in place of
+`--no-renames` prints such a pair on one line, `R<n> <old> <new>`, if the
+file kept at least half of its content. Before the diff is written, run
+the names command once more with the exclusion at its end: a file it still
+names is still in the diff.
 
 Worked example: another project, `/home/me/bills`, has a `.env` that git
 ignores, and all four reviewers are asked about its last three commits.
@@ -895,9 +921,11 @@ Files in the run directory, under the prefix `<p>`:
 - `<p>.<phase><n>.earlier.txt`: for OpenCode, what that attempt wrote
   outside its reply: the text before its last tool call, a message lost
   to a broken stream, the earlier of two replies, and all of its text
-  when it ended on a tool call. Any other attempt that did not answer
-  leaves its last message in the trace alone. For agy, the response of that
-  attempt's last result when the attempt did not answer, never published
+  when its last message finished with tool calls (reason `tool-calls`).
+  Any other attempt that did not answer, one that the time limit cut while
+  a tool ran for example, leaves its last message, with the cut parts of
+  the same reply before it, in the trace alone. For agy, the response of
+  that attempt's last result when the attempt did not answer, never published
   as the answer. agy's response is kept as written, and so are
   OpenCode's text parts, joined by a newline with empty ones left out;
   either keeps its trailing newlines, except that a NUL byte is dropped,
@@ -1022,7 +1050,7 @@ with `outcomes`:
 | `limit` | 10 | that the limit was reached without an answer (the message names which limit), the attempts' wall times, and any earlier text, as unpublished text of a failed attempt, which may be cut off, never as the answer |
 | `empty` | 11 | that the CLI ended without an answer, also after the resume, and any earlier text, as unpublished text of a failed attempt, which may be cut off, never as the answer |
 | `denied` | 12 | the denied actions from `denied`, and the last lines of the attempt's standard error verbatim, including where agy says an allow-rule goes; for a refused file read, the rule shape agy's message gives. The skill never adds the rule: the owner decides, and a bundle is the way that needs none. Any earlier text, as unpublished text of a failed attempt, which may be cut off, never as the answer |
-| `usage_limit` | 13 | the message, the reset time (`reset_at`) and the continue command. For Codex the limit is its `hit your usage limit` error and `reset_at` the time it states; for agy it is its quota error (`Individual quota reached` in the result's error, or `RESOURCE_EXHAUSTED (code 429)` on standard error) and `reset_at` the attempt's end plus the `Resets in` duration it states, as a local time. `continue` waits for the owner's word: the runner never waits for a reset, and the session continues only when the owner says so. Before continuing an edit-level run whose status says `fresh_start: true`, compare the working tree with the before snapshot. Any earlier text, as unpublished text of a failed attempt, which may be cut off, never as the answer |
+| `usage_limit` | 13 | the message, the reset time (`reset_at`) and the continue command. For Codex the limit is its `hit your usage limit` error and `reset_at` the time it states; for agy it is its quota error (`Individual quota reached` in the result's error, or `RESOURCE_EXHAUSTED (code 429)` on standard error) and `reset_at` the attempt's end plus the `Resets in` duration it states, as a local time. An OpenCode run never ends so today, because the runner knows no usage-limit error of OpenCode's: such a limit ends the run under another outcome, `cli_failure` for example, and no OpenCode run can be continued yet. `continue` waits for the owner's word: the runner never waits for a reset, and the session continues only when the owner says so. Before continuing an edit-level run whose status says `fresh_start: true`, compare the working tree with the before snapshot. Any earlier text, as unpublished text of a failed attempt, which may be cut off, never as the answer |
 | `cli_failure` | 14 | the message, which carries the CLI's own error, and the last lines of the attempt's standard error verbatim. For agy's result whose status is not `SUCCESS` the message is `agy's result has status <status>: <agy's error>`, the status and the error each made one line of at most 300 characters (the status alone when the result holds no error text); agy can end so with exit status 0 and an empty standard error, and the message is then the only place outside the trace that holds its error. Any earlier text of the attempt (for agy the result's response, which can be a complete answer) is reported as the text of a failed attempt, never as an answer: unpublished, and possibly cut off. When that standard error cannot be read, the outcome still rests on the CLI's exit status, and the message says that the reason could not be read and names the file. After an OpenCode start-up failure nothing is started again by itself: the run may be started again under a new prefix (the full model id in place of the alias, or a new run directory). An error of OpenCode's provider about its key or sign-in ends here too: point the user to "Prerequisite" |
 | `trace_unreadable` | 15 | the message, which says whether a line could not be parsed or the end is missing (agy's result, the finish of OpenCode's last message), and the attempt's standard output file, which holds the trace |
 | `no_handle` | 16 | that the run could not be resumed or continued, the message, and the attempt files. For OpenCode the message can say that the session does not hold this run, and what differs; an answer that a resume or a continue had given by then (the last entry of `attempts` has the verdict `answered`) is in its trace, reported as unpublished text from a session not shown to be this run's, never as the answer |
@@ -1149,7 +1177,7 @@ otherwise left out.
 |---|---|---|---|
 | model | `reported.model`; else `requested.model` followed by "(requested, not reported)" | `reported.model`, which agy reports only when `--model` was passed; else `requested.model` followed by "(requested, not reported)"; without `--model`, `configured_model` followed by "(configured default, not reported)" | `oc_model` followed by "(requested, not reported)" |
 | effort | `reported.effort`; else `requested.effort` followed by "(requested, not reported)" | none: the model id carries it | `requested.effort` as ", variant <value>" after the version, only when it was named |
-| tokens | `tokens.reported`, one value per attempt as Codex printed it, never added up, because whether Codex counts across a resume is not established | `tokens`: `total`, `input`, `output`, `thinking` and `turns`, from the last result event (agy reports a conversation's running total) | `tokens`: `total` (the sum of the next five), `input`, `output`, `reasoning`, `cached`, `cache_written`, `cost` and `steps`, summed over the attempts; a cost of 0, which every finished step of both aliases reported on 2.6.7 (seen), is written `$0 (plan)` |
+| tokens | `tokens.reported`, one value per attempt as Codex printed it, never added up, because whether Codex counts across a resume is not established | `tokens`: `total`, `input`, `output`, `thinking` and `turns`, from the last result event (agy reports a conversation's running total) | `tokens`: `total` (the sum of the next five), `input`, `output`, `reasoning`, `cached`, `cache_written`, `cost` and `steps`, summed over the attempts; for the two aliases a cost of 0, which every finished step of both reported on 2.6.7 (seen), is written `$0 (plan)` |
 | wall | `attempts[].wall`, one value per attempt with its phase when there is more than one | the same | the same |
 | handle | `handle` | the same | the same |
 | version | `versions.preflight`, the version Codex printed above the header of the first attempt; a later attempt's is in `versions.later`, named only when it differs. It is recorded, not checked | none | `versions.preflight`, always an accepted one when an attempt ran; a later attempt's is in `versions.later`, named only when it differs |
@@ -1165,9 +1193,9 @@ After the first line, as they apply:
   run directory, and `earlier_text_bytes`): say that it exists and where.
   Read it before relaying the answer, because a model may have written
   findings in a message before its last one. An OpenCode attempt that
-  did not answer leaves its last message in the trace alone, so look
-  there too. agy's earlier text is the
-  response of an attempt that did not answer, and it can be a complete
+  did not answer leaves its last message in the trace alone, unless that
+  message finished with tool calls, so look there too. agy's earlier text
+  is the response of an attempt that did not answer, and it can be a complete
   answer, as in the run of 2026-11-21: name it as unpublished text of a
   failed attempt, which may be cut off, never as the answer;
 - denied calls, verbatim from `denied` (the attempt, the tool, its input

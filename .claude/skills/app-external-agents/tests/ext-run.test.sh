@@ -8917,6 +8917,7 @@ done
 assert_eq "$(grep -c -F 'OpenCode runs at the read level only' "$SKILL/SKILL.md")" 1 "OpenCode's only level is stated"
 assert_eq "$(grep -c -F 'list of read-only shell commands' "$SKILL/SKILL.md")" 0 "SKILL.md gives OpenCode's read agent no shell list"
 assert_eq "$(grep -c -F "OpenCode's reviewers have no shell" "$SKILL/SKILL.md")" 1 "that OpenCode's reviewers have no shell is stated"
+assert_eq "$(grep -c -F 'git blame -s' "$SKILL/SKILL.md")" 1 "a blame for a reviewer is written without its authors"
 
 # The command SKILL.md gives for listing the files with secrets under a
 # directory is run as it stands there: it prints their paths, the ones git
@@ -8928,18 +8929,21 @@ new_case skill-secrets-listing
 # other pattern matches, so a pattern that is lost or mistyped fails the case;
 # a new pattern brings such a name.
 secret=(
-    .env .env.local .env-prod .env_local .env~ .envrc .ENV prod.env config/prod.env.bak app/local.env env.local .envs/production/django
+    .env .env.local .env-prod .env_local .env~ .envrc .ENV prod.env config/prod.env.bak app/local.env env.local .envs/production/django .dev.vars
     terraform.tfstate terraform.tfstate.backup prod.tfvars prod.auto.tfvars.json tfplan.json
     key.pem server.key server.key.old app.keystore AuthKey.p8 client.p12 client.pfx putty.ppk release.jks android/key.properties
     id_rsa id_dsa id_ecdsa id_ed25519 deploy_rsa office.ovpn wg0.conf
-    secret.yml client_secret_123.json .git-credentials credentials.json service-account.json serviceAccountKey.json shop-adminsdk-1a2b.json
-    .vault-token token.json token.txt .pgpass .vault_pass vault_pass .htpasswd htpasswd passwords.txt kubeconfig prod.kubeconfig
-    auth.json .netrc .npmrc .yarnrc.yml .pypirc .my.cnf .dockercfg wp-config.php .vscode/sftp.json
+    deploy_key private_key signing-key api_key.txt gcp-key.json sa-key.json key.json privkey
+    secret.yml client_secret_123.json .git-credentials credentials.json creds.json service-account.json serviceAccountKey.json shop-adminsdk-1a2b.json
+    .vault-token token.json token.txt tokens.json tokens.txt .pgpass .vault_pass vault_pass .htpasswd htpasswd
+    db_password db-password.txt passwords.txt passwords.csv passwords.json kubeconfig prod.kubeconfig
+    auth.json .netrc .npmrc .yarnrc.yml .pypirc .my.cnf .dockercfg wp-config.php .vscode/sftp.json .ftpconfig
     secrets/db .secrets/db credentials/db .ssh/config .gnupg/ring .aws/config .docker/config.json .kube/config .config/gh/hosts.yml
 )
 # The names it must not print.
 plain=(
     .env.example config/prod.env.example main.c README.txt config.php package.json src/environment.ts src/tokenizer.py src/keyboard.js .eslintrc
+    tokenizer.json keyboard.json src/hotkey.js src/password.js docs/turkey.txt docs/keys.md
     .docker/Dockerfile external-secrets/main.go .git/.env .git/key.pem node_modules/p/.env vendor/q/key.pem src/vendor/r/.env
 )
 mapfile -t found < <(fenced_lines "$SKILL/SKILL.md" | grep -E '^find .*\.env')
@@ -8970,40 +8974,137 @@ if [ "${#found[@]}" = 1 ]; then
     done
 fi
 
-# The command SKILL.md gives for git's own configuration is run as it stands
-# there too: it prints the path of each file that holds a login and nothing of
-# the login. A submodule's file is looked at, and one under vendor.
+# The command SKILL.md gives for git's own files is run as it stands there
+# too: it prints the path of each configuration file and each reflog that
+# holds a login and nothing of the login. A submodule's files are looked at,
+# a bare repository's, and those under vendor; a project's own logs are not.
 new_case skill-git-login
 mapfile -t found < <(fenced_lines "$SKILL/SKILL.md" | grep -E '^find .*-exec grep ')
-assert_eq "${#found[@]}" 1 "skill-git-login: SKILL.md shows one command that looks into git's configuration"
+assert_eq "${#found[@]}" 1 "skill-git-login: SKILL.md shows one command that looks into git's files"
 if [ "${#found[@]}" = 1 ]; then
     assert_contains "${found[0]}" ' <dir> ' "skill-git-login: the command takes a directory"
     d="$CASE/all"
-    for n in url name-only header per-worktree plain ssh scp super module vendor/pkg; do fixture_repo "$d/$n"; done
+    for n in url name-only header per-worktree ftp ssh-password smtp token password helper pulled \
+        plain port ssh ssh-port scp other-keys super module vendor/pkg; do fixture_repo "$d/$n"; done
+    # what it must find
     git -C "$d/url" remote add origin https://oauth2:DUMMY@host.invalid/x.git
     git -C "$d/name-only" remote add origin HTTP://DUMMY@host.invalid/x.git
     git -C "$d/header" remote add origin https://host.invalid/x.git
     git -C "$d/header" config http.https://host.invalid/.extraHeader 'AUTHORIZATION: basic DUMMY'
-    git -C "$d/plain" remote add origin https://host.invalid/@scope/x.git
-    git -C "$d/ssh" remote add origin ssh://git@host.invalid/x.git
-    git -C "$d/scp" remote add origin git@host.invalid:x.git
+    git -C "$d/ftp" remote add origin ftp://me:DUMMY@host.invalid/x.git
+    git -C "$d/ssh-password" remote add origin ssh://me:DUMMY@host.invalid:2222/x.git
+    git -C "$d/smtp" config sendemail.smtpPass DUMMY
+    git -C "$d/token" config github.token DUMMY
+    git -C "$d/password" config git-ftp.password DUMMY
+    git -C "$d/helper" config credential.helper '!f() { echo password=DUMMY; }; f'
     git -C "$d/vendor/pkg" remote add origin https://DUMMY@host.invalid/x.git
     git -C "$d/super" -c protocol.file.allow=always submodule --quiet add "$d/module" libs/sub 2> /dev/null
     git -C "$d/super/libs/sub" remote set-url origin https://oauth2:DUMMY@host.invalid/x.git
-    mkdir -p "$d/tracked" "$d/home" "$d/shared"
+    mkdir -p "$d/tracked" "$d/home" "$d/shared" "$d/bare/logs/refs/heads" "$d/plain/logs"
     printf '[submodule "x"]\n\tpath = x\n\turl = https://DUMMY@host.invalid/x.git\n' > "$d/tracked/.gitmodules"
+    printf '[lfs]\n\turl = https://DUMMY@host.invalid/x.git/info/lfs\n' > "$d/tracked/.lfsconfig"
     printf '[url "https://DUMMY@host.invalid/"]\n\tinsteadOf = https://host.invalid/\n' > "$d/shared/settings"
     ln -s ../shared/settings "$d/home/.gitconfig"
     ln -s ../shared "$d/home/config"
     printf '[http]\n\textraheader = DUMMY\n' > "$d/per-worktree/.git/config.worktree"
+    # the line that git writes for a pull from a URL, in the reflog of HEAD and in the branch's
+    pull="$(printf '%040d %040d Fixture <fixture@example.invalid> 1700000000 +0000\tpull https://oauth2:DUMMY@host.invalid/x.git main: Fast-forward' 1 2)"
+    b="$(git -C "$d/pulled" symbolic-ref HEAD)"
+    for f in "$d/pulled/.git/logs/HEAD" "$d/pulled/.git/logs/$b" "$d/super/.git/modules/libs/sub/logs/HEAD" "$d/bare/logs/refs/heads/main"; do
+        printf '%s\n' "$pull" >> "$f"
+    done
+    # what it must pass over
+    git -C "$d/plain" remote add origin https://host.invalid/@scope/x.git
+    printf 'GET https://DUMMY@host.invalid/ token = DUMMY\n' > "$d/plain/logs/app.log"
+    git -C "$d/port" remote add origin https://host.invalid:8443/x.git
+    git -C "$d/ssh" remote add origin ssh://git@host.invalid/x.git
+    git -C "$d/ssh-port" remote add origin ssh://git@host.invalid:2222/x.git
+    git -C "$d/scp" remote add origin git@host.invalid:x.git
+    git -C "$d/other-keys" config user.email token@example.invalid
+    git -C "$d/other-keys" config credential.helper store
+    git -C "$d/other-keys" config http.proxy http://proxy.invalid:3128
+    want=("$d"/{url,name-only,header,ftp,ssh-password,smtp,token,password,helper,vendor/pkg}/.git/config
+        "$d/per-worktree/.git/config.worktree" "$d/tracked/.gitmodules" "$d/tracked/.lfsconfig" "$d/home/.gitconfig"
+        "$d"/super/.git/modules/libs/sub/{config,logs/HEAD}
+        "$d/pulled/.git/logs/HEAD" "$d/pulled/.git/logs/$b" "$d/bare/logs/refs/heads/main")
     x="$(bash -c "${found[0]//<dir>/\"\$1\"}" login "$d" 2>&1)"
     assert_eq "$?" 0 "skill-git-login: status"
-    assert_eq "$(LC_ALL=C sort <<< "$x")" "$(printf '%s\n' "$d/header/.git/config" "$d/home/.gitconfig" "$d/name-only/.git/config" \
-        "$d/per-worktree/.git/config.worktree" "$d/super/.git/modules/libs/sub/config" "$d/tracked/.gitmodules" "$d/url/.git/config" "$d/vendor/pkg/.git/config")" \
+    assert_eq "$(LC_ALL=C sort <<< "$x")" "$(printf '%s\n' "${want[@]}" | LC_ALL=C sort)" \
         "skill-git-login: the files with a login by path alone, not those of a plain https or an ssh remote"
     assert_lacks "$x" DUMMY "skill-git-login: nothing of a login"
     x="$(bash -c "${found[0]//<dir>/\"\$1\"}" login "$d/ssh" 2>&1)"
     assert_eq "$?/$x" 0/ "skill-git-login: no login, no output, status 0"
+fi
+
+# The commands SKILL.md gives for git's part are run as they stand there, on a
+# range that renames a file with secrets and changes another one, whose name
+# is not ASCII. The names command shows a renamed file under both names, each
+# as the exclusion takes it, and with the exclusion added it names neither
+# file. The log says what was done, not by whom; the message is kept as it is,
+# a line that names a person included, which the text says too.
+new_case skill-git-material
+mapfile -t found < <(fenced_lines "$SKILL/SKILL.md" | grep -E '^git .* diff .*--name-status')
+assert_eq "${#found[@]}" 1 "skill-git-material: SKILL.md shows one command that names a range's files"
+mapfile -t log < <(fenced_lines "$SKILL/SKILL.md" | grep -E '^git .* log ')
+assert_eq "${#log[@]}" 1 "skill-git-material: SKILL.md shows one command for the log"
+mapfile -t without < <(fenced_lines "$SKILL/SKILL.md" | grep -E '^-- .*:\(top,exclude\)')
+assert_eq "${#without[@]}" 1 "skill-git-material: SKILL.md shows one exclusion"
+d="$CASE/proj"
+fixture_repo "$d"
+git -C "$d" config user.name 'Ada Example'
+git -C "$d" config user.email ada@example.invalid
+git -C "$d" config core.quotePath true
+git -C "$d" config diff.renames true
+git -C "$d" config diff.relative true
+cafe=$'config/caf\303\251.env'
+mkdir "$d/config"
+printf 'KEY_%s=DUMMY\n' 1 2 3 4 5 6 7 8 > "$d/config/old.env"
+printf 'KEY=DUMMY\n' > "$d/$cafe"
+git -C "$d" add config
+git -C "$d" commit -q -m 'Add the settings'
+git -C "$d" mv config/old.env config/settings.php
+printf 'KEY_9=DUMMY\n' >> "$d/config/settings.php"
+printf 'MORE=DUMMY\n' >> "$d/$cafe"
+printf 'more\n' >> "$d/README.md"
+git -C "$d" add config README.md
+printf '%s\n' 'Move the settings' '' 'The body says why.' '' 'Co-authored-by: Second Person <second@example.invalid>' > "$CASE/message"
+git -C "$d" commit -q -F "$CASE/message"
+mkdir "$RUN/material"
+filled() { # command [name...]: runs a command of SKILL.md on the range, with its exclusion for the names when there are any; <dir> is a folder below the top
+    local c="$1" n one
+    shift
+    c="${c//<dir>/\"\$1\"}"
+    c="${c//<run>/\"\$2\"}"
+    c="${c//<range>/HEAD~1..HEAD}"
+    if [ "$#" -gt 0 ]; then
+        one="${without[0]##* }"
+        c+=" ${without[0]% *}"
+        for n in "$@"; do c+=" ${one/config\/prod.env/$n}"; done
+    fi
+    bash -c "$c" filled "$d/config" "$RUN" 2>&1
+}
+if [ "${#found[@]}/${#without[@]}" = 1/1 ]; then
+    assert_eq "$(filled "${found[0]}")" "$(printf '%s\t%s\n' M README.md M "$cafe" D config/old.env A config/settings.php)" \
+        "skill-git-material: every name of the range, a renamed file's old and new one, none of them quoted"
+    assert_eq "$(filled "${found[0]}" "$cafe" config/old.env config/settings.php)" $'M\tREADME.md' \
+        "skill-git-material: the exclusion takes each of them out"
+    assert_contains "$(filled "${found[0]}" "$cafe" config/old.env)" $'A\tconfig/settings.php' \
+        "skill-git-material: a second run shows a name that was left in"
+    x="$(filled "${found[0]/--no-renames/-M}")"
+    re=$'\nR[0-9]+\tconfig/old[.]env\tconfig/settings[.]php$'
+    assert_eq "$([[ $x =~ $re ]] && echo yes || echo "$x")" yes "skill-git-material: -M in place of --no-renames prints the pair"
+fi
+if [ "${#log[@]}" = 1 ]; then
+    assert_eq "$(filled "${log[0]}")" "" "skill-git-material: the log goes to its file"
+    x="$(cat "$RUN/material/log.txt")"
+    assert_contains "$x" "commit $(git -C "$d" rev-parse --short HEAD)" "skill-git-material: the log names the commit"
+    assert_contains "$x" "$(git -C "$d" log -1 --format=%ad)" "skill-git-material: and its date"
+    while IFS= read -r l; do
+        assert_line "$x" "    $l" "skill-git-material: and its whole message"
+    done < "$CASE/message"
+    assert_contains "$x" $'\tREADME.md' "skill-git-material: and its files"
+    assert_lacks "$x" 'Ada Example' "skill-git-material: not the author's name"
+    assert_lacks "$x" ada@example.invalid "skill-git-material: not the author's address"
 fi
 
 # ---------------------------------------------------------------------------
